@@ -288,6 +288,24 @@ async def _exchange_business(
                 if value["code"] == 1200:
                     if submission is not None:
                         submission["rejected"] = True
+                    # Only classify explicit upgrade instructions. Never echo the response.
+                    message = value.get("msg")
+                    if isinstance(message, str) and any(
+                        marker in message[:256]
+                        for marker in (
+                            "版本过低",
+                            "版本太低",
+                            "版本已过期",
+                            "请升级",
+                            "请更新至",
+                            "请更新客户端",
+                            "更新到最新",
+                            "升级至最新",
+                            "升级到最新",
+                            "客户端需要升级",
+                        )
+                    ):
+                        raise BusinessError("client_upgrade_required", 1200)
                     raise BusinessError("client_check_failed", 1200)
                 if value["code"] in SECURITY_ERRORS:
                     raise BusinessError(SECURITY_ERRORS[value["code"]], value["code"])

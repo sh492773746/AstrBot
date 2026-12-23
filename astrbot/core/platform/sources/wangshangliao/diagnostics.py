@@ -24,6 +24,7 @@ ERROR_LABELS = frozenset(
         "business_rejected",
         "member_mute_rejected",
         "client_check_failed",
+        "client_upgrade_required",
         "login_rejected_unspecified",
         "secondary_security_code_required",
         "secondary_security_unverified",

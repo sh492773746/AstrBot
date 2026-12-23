@@ -275,8 +275,8 @@
         )
       }}</v-alert>
       <div class="d-flex flex-wrap ga-2">
-        <v-chip size="small" variant="tonal" :color="businessActive === true ? 'success' : businessActive === false ? 'warning' : undefined">
-          {{ businessActive === true ? label('业务运行中', 'Business active') : businessActive === false ? label('业务暂停', 'Business suspended') : label('业务状态待核实', 'Business status unavailable') }}
+        <v-chip size="small" variant="tonal" :color="businessRunning ? 'success' : businessActive === false ? 'warning' : undefined">
+          {{ businessStatus }}
         </v-chip>
         <v-chip size="small" variant="tonal">
           {{ groupsKnown ? `${label('已启用群', 'Enabled groups')} ${enabledGroupOptions.length}` : label('启用群数待核实', 'Enabled-group count unavailable') }}
@@ -396,6 +396,14 @@ const errorMessages = computed(() => {
     captcha_required: [
       "请完成安全验证",
       "Complete the verification.",
+    ],
+    client_check_failed: [
+      "旺商聊客户端校验未通过（1200）。请检查接入器兼容性，勿反复登录。",
+      "Wangshangliao client check failed (1200). Check adapter compatibility instead of signing in repeatedly.",
+    ],
+    client_upgrade_required: [
+      "旺商聊要求升级客户端（1200）。请先更新接入器，再恢复连接。",
+      "Wangshangliao requires a client upgrade (1200). Update the adapter before reconnecting.",
     ],
     nim_kicked: [
       "旺商聊已断开此消息连接。请先核对官方 App 或其他设备的登录情况，再重新登录；不能仅据此判断账号被封。",
@@ -647,6 +655,14 @@ const businessActive = computed(() => typeof props.runtimeStat?.business_active 
   : typeof props.modelValue._business_active === "boolean"
     ? props.modelValue._business_active
     : null);
+const businessRunning = computed(() => businessActive.value === true &&
+  props.runtimeStat?.connection_state === "online" && !businessAuthExpired.value);
+const businessStatus = computed(() => {
+  if (businessRunning.value) return label("业务运行中", "Business active");
+  if (businessActive.value === true) return label("业务已启用", "Business enabled");
+  if (businessActive.value === false) return label("业务暂停", "Business suspended");
+  return label("业务状态待核实", "Business status unavailable");
+});
 const connectionNotice = computed<{
   type: "success" | "info" | "warning" | "error";
   title: string;
