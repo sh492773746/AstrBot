@@ -36,6 +36,9 @@ def make_adapter():
     adapter.refresh_member_mapping = (
         module.WangshangliaoAdapter.refresh_member_mapping.__get__(adapter)
     )
+    adapter._warm_group_members = (
+        module.WangshangliaoAdapter._warm_group_members.__get__(adapter)
+    )
     adapter.get_moderation_members = (
         module.WangshangliaoAdapter.get_moderation_members.__get__(adapter)
     )
@@ -43,6 +46,101 @@ def make_adapter():
         adapter
     )
     return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["online", "socket", "policy", "stopping", "ordinary"])
+async def test_first_push_spans_sync_only_on_the_same_live_socket(monkeypatch, change):
+    adapter = make_adapter()
+    adapter.connection_state = "reconnecting"
+    adapter.groups["5"] = "905"
+
+    async def read(client, group):
+        adapter.connection_state = "online"
+        if change == "socket":
+            adapter.nim = object()
+        elif change == "policy":
+            adapter.config["_business_epoch"] += 1
+        elif change == "stopping":
+            adapter.stopping.set()
+        return {"complete": True, "groupMemberInfo": [{"userId": "2", "nimId": "902"}]}
+
+    monkeypatch.setattr(module, "member_directory", read)
+    if change == "online":
+        await adapter.refresh_member_mapping("5", bounded=True)
+        assert adapter.members["5"] == {"2": "902"}
+    else:
+        with pytest.raises(module.wire.ProtocolError, match="member_identity"):
+            await adapter.refresh_member_mapping("5", bounded=change != "ordinary")
+        assert not adapter.members and not adapter.member_snapshots
+
+
+@pytest.mark.asyncio
+async def test_catalog_first_sync_and_inbound_share_cold_directory(monkeypatch):
+    adapter = make_adapter()
+    adapter.business.request = AsyncMock(
+        return_value={
+            "owner": [],
+            "member": [
+                {"groupId": "5", "groupCloudId": "905"},
+                {"groupId": "6", "groupCloudId": "906"},
+            ],
+        }
+    )
+    adapter.member_refresh_at["6"] = module.time.monotonic()
+    adapter.members["6"] = {"2": "old"}
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def read(client, group):
+        calls.append(group)
+        if group == "5":
+            started.set()
+            await release.wait()
+        return {"complete": True, "groupMemberInfo": [{"userId": "2", "nimId": "902"}]}
+
+    monkeypatch.setattr(module, "member_directory", read)
+    await module.WangshangliaoAdapter.load_groups(adapter, preload=False)
+    assert not calls and not adapter.members
+    warmup = asyncio.create_task(adapter._warm_group_members())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(adapter.refresh_member_mapping("6", bounded=True), 1)
+        assert adapter.members["6"] == {"2": "902"}
+    finally:
+        release.set()
+        await warmup
+    assert calls == ["5", "6"]
+
+
+@pytest.mark.asyncio
+async def test_missing_group_repeated_probes_back_off_and_recover(monkeypatch):
+    adapter = make_adapter()
+    adapter.groups["5"] = "905"
+    clock = [100.0]
+    monkeypatch.setattr(
+        module, "time", SimpleNamespace(monotonic=lambda: clock[0], time=module.time.time)
+    )
+    fetch = AsyncMock(
+        side_effect=module.BusinessError(
+            "business_rejected", 1001, directory_reason="group_missing"
+        )
+    )
+    monkeypatch.setattr(module, "member_directory", fetch)
+    for attempt, hours in enumerate((6, 12, 24, 24), 1):
+        with pytest.raises(module.BusinessError):
+            await adapter.refresh_member_mapping("5", background=True)
+        clock[0] += hours * 3600 - 1
+        with pytest.raises(module.BusinessError):
+            await adapter.refresh_member_mapping("5", background=True)
+        assert fetch.await_count == attempt
+        clock[0] += 1
+    fetch.side_effect = None
+    fetch.return_value = {"complete": True, "groupMemberInfo": [{"userId": "2", "nimId": "902"}]}
+    await adapter.refresh_member_mapping("5", background=True)
+    assert "5" not in adapter.member_refresh_failures
+    assert adapter.members["5"] == {"2": "902"}
 
 
 @pytest.mark.asyncio
@@ -178,6 +276,155 @@ async def test_retry_rejects_replaced_business_identity(monkeypatch):
         await adapter.refresh_member_mapping("5")
     request.assert_awaited_once()
     assert "5" not in adapter.member_snapshots
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", ["automatic", "manual", "role", "team"])
+async def test_missing_group_quarantine_survives_startup_but_allows_recovery(
+    monkeypatch, recovery
+):
+    adapter = make_adapter()
+    adapter.connection_state = "reconnecting"
+    adapter.groups["5"] = "905"
+    clock = [100.0]
+    monkeypatch.setattr(
+        module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], time=module.time.time),
+    )
+    page = {"complete": True, "groupMemberInfo": [{"userId": "2", "nimId": "902"}]}
+    fetch = AsyncMock(
+        side_effect=[
+            module.BusinessError(
+                "business_rejected", 1001, directory_reason="group_missing"
+            ),
+            page,
+        ]
+    )
+    monkeypatch.setattr(module, "member_directory", fetch)
+    with pytest.raises(module.BusinessError):
+        await adapter.refresh_member_mapping("5", background=True)
+    state = adapter.group_directory_state["5"]
+    assert state["provider_code"] == 1001 and state["reason"] == "group_missing"
+    adapter.nim = object()
+    adapter.connection_state = "online"
+    for seconds in (5, 120, 300, 3600, 21599):
+        clock[0] = 100.0 + seconds
+        with pytest.raises(module.BusinessError) as caught:
+            await adapter.refresh_member_mapping("5", background=True)
+        assert caught.value.retry_after == 21600 - seconds
+        assert adapter.group_directory_state["5"] is state
+    assert fetch.await_count == 1
+    if recovery == "automatic":
+        clock[0] += 1
+    elif recovery == "role":
+        adapter.config["_open_native_roles"] = {"5": "GROUP_ROLE_ADMIN"}
+    elif recovery == "team":
+        adapter.groups["5"] = "915"
+    assert (
+        await adapter.refresh_member_mapping("5", background=recovery != "manual")
+        == page
+    )
+    assert fetch.await_count == 2 and "5" not in adapter.member_refresh_failures
+    assert adapter.group_directory_state["5"]["complete"]
+
+
+@pytest.mark.asyncio
+async def test_roster_1001_is_coalesced_and_recovers_with_a_fresh_snapshot(monkeypatch):
+    adapter = make_adapter()
+    clock = [100.0]
+    monkeypatch.setattr(
+        module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], time=module.time.time),
+    )
+    page = {"complete": True, "groupMemberInfo": [{"userId": "2", "nimId": "902"}]}
+    fetch = AsyncMock(return_value=page)
+    monkeypatch.setattr(module, "member_directory", fetch)
+    await adapter.refresh_member_mapping("5")
+    fetch.side_effect = module.BusinessError("business_rejected", 1001)
+    for attempt, delay in enumerate((60, 120, 240, 300, 300), 1):
+        results = await asyncio.gather(
+            *(adapter.refresh_member_mapping("5", background=True) for _ in range(8)),
+            return_exceptions=True,
+        )
+        assert all(
+            isinstance(r, module.BusinessError) and r.number == 1001 for r in results
+        )
+        assert results[-1].retry_after == delay
+        assert fetch.await_count == attempt + 1
+        assert "5" not in adapter.member_snapshots
+        assert not adapter.group_directory_state["5"]["complete"]
+        assert adapter.diagnostics.emit.call_count == attempt
+        clock[0] += delay
+    fetch.side_effect = None
+    assert await adapter.refresh_member_mapping("5", background=True) == page
+    assert "5" not in adapter.member_refresh_failures
+    adapter.diagnostics.emit.assert_called_with(
+        "member_directory", "recovered", group="5"
+    )
+
+
+@pytest.mark.asyncio
+async def test_roster_1001_manual_probe_does_not_bypass_rate_limit_or_cross_scope(
+    monkeypatch,
+):
+    adapter = make_adapter()
+    clock = [100.0]
+    monkeypatch.setattr(
+        module,
+        "time",
+        SimpleNamespace(monotonic=lambda: clock[0], time=module.time.time),
+    )
+    page = {"complete": True, "groupMemberInfo": [{"userId": "2", "nimId": "902"}]}
+    fetch = AsyncMock(
+        side_effect=[
+            module.BusinessError("business_rejected", 1001),
+            page,
+            page,
+            module.BusinessError(
+                "business_rejected", 1001, directory_reason="rate_limited"
+            ),
+            page,
+        ]
+    )
+    monkeypatch.setattr(module, "member_directory", fetch)
+    with pytest.raises(module.BusinessError):
+        await adapter.refresh_member_mapping("5", background=True)
+    assert await adapter.refresh_member_mapping("6") == page
+    clock[0] += 4
+    with pytest.raises(module.BusinessError):
+        await adapter.refresh_member_mapping("5", background=True)
+    assert await adapter.refresh_member_mapping("5") == page
+    with pytest.raises(module.BusinessError):
+        await adapter.refresh_member_mapping("5")
+    clock[0] += 4
+    with pytest.raises(module.BusinessError) as caught:
+        await adapter.refresh_member_mapping("5", max_age=120)
+    assert caught.value.retry_after == 56
+    adapter.config["_business_epoch"] += 1
+    assert await adapter.refresh_member_mapping("5") == page
+    assert fetch.await_count == 5
+
+
+@pytest.mark.asyncio
+async def test_roster_1001_only_explicit_busy_gets_one_retry(monkeypatch):
+    adapter = make_adapter()
+    pause = AsyncMock()
+    monkeypatch.setattr(module.asyncio, "sleep", pause)
+    page = {"complete": True, "groupMemberInfo": [{"userId": "2", "nimId": "902"}]}
+    fetch = AsyncMock(
+        side_effect=[
+            module.BusinessError(
+                "business_rejected", 1001, directory_reason="temporary"
+            ),
+            page,
+        ]
+    )
+    monkeypatch.setattr(module, "member_directory", fetch)
+    assert await adapter.refresh_member_mapping("5") == page
+    pause.assert_awaited_once_with(1)
+    assert fetch.await_count == 2
 
 
 @pytest.mark.asyncio

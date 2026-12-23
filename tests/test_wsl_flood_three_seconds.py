@@ -5,6 +5,31 @@ import pytest
 from astrbot.builtin_stars.wangshangliao_moderation.flood import FloodWindows
 
 
+@pytest.mark.parametrize("offsets", [(0, 2, 5, 8, 10), (0, 4, 8, 12, 16, 20, 24, 30)])
+@pytest.mark.parametrize(
+    "change", ["sent", "seen", "video", "duplicate", "group", "sender", "none"]
+)
+def test_image_threshold_needs_distinct_same_member_images_on_both_clocks(
+    offsets, change
+):
+    windows = FloodWindows()
+    for n, offset in enumerate(offsets):
+        last = n == len(offsets) - 1
+        now = 1792656000 + offset
+        event = windows.observe(
+            "1",
+            "6" if last and change == "group" else "5",
+            str(n - 1 if last and change == "duplicate" else n),
+            {
+                "sender": "3" if last and change == "sender" else "2",
+                "kind": "video" if change == "video" and n == 1 else "image",
+                "recall_route": {"time": now * 1000 + int(last and change == "sent")},
+            },
+            now + (0.001 if last and change == "seen" else 0),
+        )
+    assert event["category"] == ("message_flood" if change == "none" else "")
+
+
 @pytest.mark.parametrize(
     ("received_offsets", "sent_offsets", "expected_rapid", "expected_category"),
     [
@@ -41,6 +66,9 @@ def test_rapid_flood_requires_both_three_second_windows(
 
     assert evidence["live"] is True
     assert evidence["rapid"] == expected_rapid
+    if kind in {"image", "sticker"} and len(received_offsets) == 5:
+        assert evidence["image_window"] == 10
+        expected_category = "message_flood"
     assert evidence["category"] == expected_category
     assert evidence["messages"] == (
         [str(n) for n in range(len(received_offsets))] if expected_category else []

@@ -1,9 +1,12 @@
 """Single-video confirmations, isolation, cleanup and uncertain-outcome fences."""
 
 import asyncio
+import hashlib
 import json
 import shutil
+import sqlite3
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -35,7 +38,9 @@ def flow(tmp_path, monkeypatch, prepared):
     item = SimpleNamespace(vod_id=123, title="短视频精选推荐")
     fetch = AsyncMock(return_value=(item, prepared.data))
 
-    async def prepare(data, directory, *, max_bytes):
+    async def prepare(
+        data, directory, *, max_bytes, allow_compression=False, split_oversize=False
+    ):
         (directory / "video.mp4").write_bytes(prepared.data)
         (directory / "cover.jpg").write_bytes(prepared.thumbnail)
         return prepared
@@ -76,6 +81,118 @@ async def call(flow, operation="preview_video", *, refresh_authority=None, **cha
         flow.post,
         refresh_authority=refresh_authority,
     )
+
+
+@pytest.fixture
+def split_flow(monkeypatch, flow, prepared):
+    async def too_large(*args, **kwargs):
+        assert kwargs["split_oversize"]
+        raise ProtocolError("video_size_limit")
+
+    async def split(directory, **limits):
+        parts = []
+        for index in range(3):
+            target = directory / f"part-{index}"
+            target.mkdir()
+            data = prepared.data + bytes([index])
+            (target / "video.mp4").write_bytes(data)
+            (target / "cover.jpg").write_bytes(prepared.thumbnail)
+            parts.append(
+                native_video.prepared_video_metadata(
+                    replace(
+                        prepared, data=data, digest=hashlib.sha256(data).hexdigest()
+                    )
+                )
+            )
+        return parts
+
+    async def upload(client, clip, *, authorize):
+        assert flow.send.await_count == 0
+        return native_video.VideoAsset(
+            "43506527",
+            str(1234567890 + clip.data[-1]),
+            clip.digest,
+            len(clip.data),
+            clip.width,
+            clip.height,
+            clip.duration,
+        )
+
+    monkeypatch.setattr(delivery, "prepare_video", too_large)
+    monkeypatch.setattr(delivery, "prepare_video_segments", split)
+    flow.upload.side_effect = upload
+    return flow
+
+
+@pytest.mark.asyncio
+async def test_split_stops_after_unknown_without_replaying_or_leaking_files(split_flow):
+    preview = await call(split_flow)
+    assert len(preview["metadata"]["parts"]) == 3
+    assert split_flow.upload.await_count == 0
+    split_flow.send.side_effect = ["accepted", "unknown"]
+    result = await call(split_flow, "send_video", token=preview["token"])
+    assert result["state"] == "unknown"
+    assert result["error"] == "video_partial_delivery"
+    assert result["parts_accepted"] == 1
+    assert split_flow.upload.await_count == 3
+    assert [c.args[3] for c in split_flow.send.await_args_list] == [
+        f"video-relay/{preview['id']}/1",
+        f"video-relay/{preview['id']}/2",
+    ]
+    with video_relay.database(split_flow.path) as db:
+        job = db.execute("SELECT state,error,metadata FROM relay_video_jobs").fetchone()
+        assert job["state"] == "unknown"
+        assert job["error"] == "video_partial_delivery"
+        assert json.loads(job["metadata"])["parts_accepted"] == 1
+        assert (
+            db.execute("SELECT state FROM relay_publications").fetchone()[0]
+            == "unknown"
+        )
+    assert not (split_flow.path.parent / "video-relay-cache" / preview["id"]).exists()
+    with pytest.raises(ApiError):
+        await call(split_flow, "send_video", token=preview["token"])
+    assert split_flow.send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_changed_last_split_part_prevents_all_message_sends(split_flow):
+    preview = await call(split_flow)
+    directory = split_flow.path.parent / "video-relay-cache" / preview["id"]
+    (directory / "part-2" / "video.mp4").write_bytes(b"changed")
+    await call(split_flow, "send_video", token=preview["token"])
+    split_flow.send.assert_not_awaited()
+    assert not directory.exists()
+
+
+@pytest.mark.asyncio
+async def test_busy_send_scope_between_parts_does_not_replay_an_accepted_part(
+    split_flow,
+):
+    preview = await call(split_flow)
+    busy_checks = 0
+
+    async def check_scope():
+        nonlocal busy_checks
+        if split_flow.send.await_count == 1 and busy_checks < 2:
+            busy_checks += 1
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+            raise error
+
+    split_flow.post.side_effect = check_scope
+    result = await call(split_flow, "send_video", token=preview["token"])
+    assert busy_checks == 2
+    assert result["state"] == "accepted"
+    assert [c.args[3] for c in split_flow.send.await_args_list] == [
+        f"video-relay/{preview['id']}/{n}" for n in range(1, 4)
+    ]
+    with video_relay.database(split_flow.path) as db:
+        assert (
+            db.execute(
+                "SELECT json_extract(metadata,'$.parts_accepted') FROM relay_video_jobs"
+            ).fetchone()[0]
+            == 3
+        )
 
 
 @pytest.mark.asyncio
@@ -463,6 +580,49 @@ async def test_expiration_cleans_preview_and_quarantines_interrupted_submission(
 
 
 @pytest.mark.asyncio
+async def test_sweeper_does_not_expire_live_preparation(flow):
+    async def long_preparation(*args, **kwargs):
+        with video_relay.database(flow.path) as db:
+            job_id = db.execute("SELECT id FROM relay_video_jobs").fetchone()[0]
+            db.execute("UPDATE relay_video_jobs SET updated=?", (time.time() - 300,))
+        directory = flow.path.parent / "video-relay-cache" / job_id
+        assert directory.is_dir()
+        await delivery.expire_previews(flow.path)
+        assert directory.is_dir()
+        with video_relay.database(flow.path) as db:
+            assert db.execute("SELECT state FROM relay_video_jobs").fetchone()[0] == (
+                "preparing"
+            )
+        return flow.fetch.return_value
+
+    flow.fetch.side_effect = long_preparation
+    preview = await call(flow)
+    assert preview["state"] == "prepared"
+    result = await call(flow, "send_video", token=preview["token"])
+    assert result["state"] == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_active_cancellation_leaves_cleanup_to_the_preparing_worker(flow):
+    async def cancel_during_preparation(*args, **kwargs):
+        result = await call(flow, "cancel_active")
+        directory = flow.path.parent / "video-relay-cache" / result["id"]
+        await delivery.expire_previews(flow.path)
+        assert directory.is_dir()
+        return flow.fetch.return_value
+
+    flow.fetch.side_effect = cancel_during_preparation
+    with pytest.raises(ApiError) as exc:
+        await call(flow)
+    assert exc.value.data["code"] == "video_operation_expired"
+    with video_relay.database(flow.path) as db:
+        row = db.execute("SELECT state,cleanup_state FROM relay_video_jobs").fetchone()
+        assert tuple(row) == ("cancelled", "deleted")
+    flow.upload.assert_not_awaited()
+    flow.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_accepted_source_is_skipped_without_cross_group_deduplication(flow):
     preview = await call(flow)
     await call(flow, "send_video", token=preview["token"])
@@ -581,14 +741,39 @@ async def test_cancelled_upload_records_unknown_and_reclaims_local_files(flow):
 
 
 @pytest.mark.asyncio
+async def test_sweeper_does_not_quarantine_live_upload(flow):
+    preview = await call(flow)
+    directory = flow.path.parent / "video-relay-cache" / preview["id"]
+
+    async def long_upload(*args, **kwargs):
+        with video_relay.database(flow.path) as db:
+            db.execute("UPDATE relay_video_jobs SET updated=?", (time.time() - 300,))
+        await delivery.expire_previews(flow.path)
+        assert directory.is_dir()
+        with video_relay.database(flow.path) as db:
+            assert db.execute("SELECT state FROM relay_video_jobs").fetchone()[0] == (
+                "uploading"
+            )
+            assert db.execute("SELECT state FROM relay_publications").fetchone()[0] == (
+                "pending"
+            )
+        return flow.upload.return_value
+
+    flow.upload.side_effect = long_upload
+    result = await call(flow, "send_video", token=preview["token"])
+    assert result["state"] == "accepted"
+    flow.send.assert_awaited_once()
+    assert not directory.exists()
+
+
+@pytest.mark.asyncio
 async def test_late_upload_cannot_publish_a_quarantined_job(flow):
     preview = await call(flow)
     asset = flow.upload.return_value
 
     async def late_upload(*args, **kwargs):
         with video_relay.database(flow.path) as db:
-            db.execute("UPDATE relay_video_jobs SET updated=?", (time.time() - 601,))
-        await delivery.expire_previews(flow.path)
+            db.execute("UPDATE relay_video_jobs SET state='unknown'")
         return asset
 
     flow.upload.side_effect = late_upload
@@ -828,3 +1013,103 @@ def test_legacy_accepted_records_migrate_to_persistent_dedup_without_video_bytes
         db.execute("DELETE FROM relay_video_jobs")
     with video_relay.database(path) as db:
         assert db.execute("SELECT COUNT(*) FROM relay_publications").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_buffer_preuploads_without_publishing(flow, monkeypatch):
+    async def action(op, **kw):
+        return await delivery.delivery_control(
+            flow.path,
+            flow.adapter,
+            "1459282",
+            "video-buffer:test",
+            "revision",
+            {"operation": op, "revision": "revision", "version": 1, **kw},
+            flow.guard,
+            flow.post,
+        )
+
+    preview = await action("preview_video")
+    assert preview["expires_at"] > time.time() + 3600
+    flow.upload.assert_awaited_once()
+    flow.send.assert_not_awaited()
+    with video_relay.database(flow.path) as db:
+        assert not db.execute("select 1 from relay_publications").fetchone()
+    monkeypatch.setattr(
+        delivery,
+        "_cached_video",
+        AsyncMock(side_effect=AssertionError("local read on ready request")),
+    )
+    await action("send_video", token=preview["token"])
+    flow.upload.assert_awaited_once()
+    flow.send.assert_awaited_once()
+    assert not (flow.path.parent / "video-relay-cache" / preview["id"]).exists()
+    with pytest.raises(delivery.ApiError):
+        await action("send_video", token=preview["token"])
+    flow.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_restart_buffer_rotation(flow):
+    async def action(op, **kw):
+        return await delivery.delivery_control(
+            flow.path,
+            flow.adapter,
+            "1459282",
+            "video-buffer:test",
+            "revision",
+            {"operation": op, "revision": "revision", "version": 1, **kw},
+            flow.guard,
+            flow.post,
+        )
+
+    preview = await action("preview_video")
+    async with delivery.AsyncDatabase(
+        lambda: video_relay.database(flow.path), write=True
+    ) as db:
+        restored = await delivery.recover_buffer(
+            db, "43506527", "test", "revision", ["1459282"]
+        )
+    assert len(restored) == 1
+    key, new = restored[0]
+    assert key == ("test", "1459282", 1, "revision") and new["id"] == preview["id"]
+    with pytest.raises(delivery.ApiError):
+        await action("send_video", token=preview["token"])
+    await action("send_video", token=new["token"])
+    flow.upload.assert_awaited_once()
+    flow.send.assert_awaited_once()
+    async with delivery.AsyncDatabase(
+        lambda: video_relay.database(flow.path), write=True
+    ) as db:
+        assert not await delivery.recover_buffer(
+            db, "43506527", "test", "revision", ["1459282"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_other_group_buffer_does_not_block(flow):
+    with video_relay.database(flow.path) as db:
+        db.execute(
+            "INSERT INTO relay_video_jobs(id,account,group_id,actor,revision,version,token_digest,expires,state,created,updated) VALUES('other','43506527','123','video-buffer:test','revision',1,'',0,'preparing',?,?)",
+            (time.time(), time.time()),
+        )
+
+    async def prepare():
+        return await delivery.delivery_control(
+            flow.path,
+            flow.adapter,
+            "1459282",
+            "video-buffer:test",
+            "revision",
+            {"operation": "preview_video", "revision": "revision", "version": 1},
+            flow.guard,
+            flow.post,
+        )
+
+    with video_relay.database(flow.path) as db:
+        db.execute("UPDATE relay_video_jobs SET group_id='1459282' WHERE id='other'")
+    with pytest.raises(delivery.ApiError):
+        await prepare()
+    with video_relay.database(flow.path) as db:
+        db.execute("UPDATE relay_video_jobs SET group_id='123' WHERE id='other'")
+    assert (await prepare())["state"] == "prepared"

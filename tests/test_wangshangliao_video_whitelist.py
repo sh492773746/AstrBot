@@ -48,9 +48,11 @@ async def test_non_whitelisted_videos_are_recalled_once_without_warning_or_mute(
         for n in range(8):
             payload = await ingest(bot, str(100 + n), "", kind="video")
             assert payload["_ingress_content"]["category"] == "restricted_video"
-        for _ in range(8):
+        for _ in range(12):
             await runtime.step()
-            await asyncio.gather(*runtime.workers.values())
+            await asyncio.gather(*runtime.workers.values(), *runtime.recall_workers.values())
+            if len(bot.calls) == 8:
+                break
         assert len(bot.calls) == 8 and all(c[0] == "recall" for c in bot.calls)
         bot.execute_moderation.assert_not_awaited()
         await policy.handle(bot, "5", "107", payload)
@@ -175,6 +177,9 @@ async def test_protected_changed_or_unknown_video_is_not_retried(
         else:
             bot.nim.request.side_effect = TimeoutError()
         await runtime.execute(("fixture", "1", "5", "2"), bot, "100", payload, None)
+        if runtime.recalls:
+            await runtime.step()
+            await asyncio.gather(*runtime.recall_workers.values())
         await policy.handle(bot, "5", "100", payload)
         if change == "unknown":
             assert bot.nim.request.await_count == 1

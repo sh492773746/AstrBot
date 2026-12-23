@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +13,10 @@ import pytest
 from astrbot.builtin_stars.wangshangliao_moderation import activity_store, dashboard
 from astrbot.builtin_stars.wangshangliao_moderation.lottery_rules import (
     validate_reserved_members,
+)
+from astrbot.core.platform.sources.wangshangliao.directory import (
+    member_account_ids,
+    member_directory,
 )
 from tests.test_wangshangliao_activities import configure, event, latest
 from tests.test_wangshangliao_activities import setup as setup
@@ -74,28 +79,86 @@ async def test_reserved_member_receives_selected_tier_and_plan_is_frozen(setup):
 
 
 @pytest.mark.asyncio
-async def test_missing_reserved_member_blocks_without_falling_back(setup):
-    service, adapter, _, _, now, _ = setup
+@pytest.mark.parametrize("reason", ["no_entry", "left", "identity_changed", "inactive"])
+@pytest.mark.parametrize("open_enrollment", [False, True])
+async def test_missing_reservation_goes_to_a_random_valid_entrant(
+    setup, reason, open_enrollment
+):
+    service, adapter, roster, _, now, _ = setup
     caller = await configure(setup, capacity=3)
     with activity_store.database(adapter) as db:
         db.execute(
             "UPDATE lottery_settings SET total_amount=10000,packet_mode='tiered',"
-            "capacity=3,winners=3,prize_tiers=?,reserved_members=?",
+            "capacity=3,winners=3,prize_tiers=?,reserved_members=?,open_enrollment=?",
             (
                 json.dumps([{"amount": 5000, "count": 1}]),
                 json.dumps([reservation("4", "904", 5000)]),
+                int(open_enrollment),
             ),
         )
     await service.command(caller, "5", "开启抽奖", "")
     for uid in ("2", "3"):
         await service.command(event(adapter, uid, private=False), "5", "参加抽奖", "")
+    if reason != "no_entry":
+        await service.command(event(adapter, "4", private=False), "5", "参加抽奖", "")
+        if reason == "left":
+            roster.pop("4")
+        elif reason == "identity_changed":
+            roster["4"]["nimId"] = "9904"
+        else:
+            roster["4"]["accountState"] = "ACCOUNT_STATE_DISABLED"
+    before = latest(adapter)
+    assert before["status"] == "open" and before["results"] == "[]"
     now[0] += 61
     await service.tick(adapter)
     row = latest(adapter)
-    assert row["status"] == "blocked"
-    assert row["error"] == "lottery_reserved_member_unavailable"
-    assert row["results"] == "[]"
-    assert adapter.send_reply_text.await_count == 1
+    assert row["status"] == "finished" and row["total"] == 2
+    winners = json.loads(row["results"])
+    assert {w["uid"] for w in winners} == {"2", "3"}
+    assert not any(w.get("reserved") for w in winners)
+    assert sum(w["amount"] == 5000 for w in winners) == 1
+    assert sum(w["amount"] for w in winners) + row["unclaimed_amount"] == 10000
+    assert row["packet_amounts"] == before["packet_amounts"]
+    assert row["reserved_members"] == before["reserved_members"]
+    await service.tick(adapter)
+    assert latest(adapter)["results"] == row["results"]
+    assert adapter.send_reply_text.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full", [False, True])
+async def test_reservations_do_not_create_entries_or_award_twice(setup, full):
+    service, adapter, _, _, now, _ = setup
+    caller = await configure(setup, capacity=2)
+    with activity_store.database(adapter) as db:
+        db.execute(
+            "UPDATE lottery_settings SET total_amount=6000,packet_mode='tiered',"
+            "capacity=2,winners=2,prize_tiers=?,reserved_members=?,draw_on_full=?",
+            (
+                json.dumps(
+                    [{"amount": 5000, "count": 1}, {"amount": 1000, "count": 1}]
+                ),
+                json.dumps([reservation(), reservation("4", "904", 1000)]),
+                int(full),
+            ),
+        )
+    await service.command(caller, "5", "开启抽奖", "")
+    await service.command(event(adapter, "2", private=False), "5", "参加抽奖", "")
+    await service.tick(adapter)
+    assert latest(adapter)["status"] == "open"
+    if full:
+        await service.command(event(adapter, "3", private=False), "5", "参加抽奖", "")
+    else:
+        now[0] += 61
+    await service.tick(adapter)
+    row = latest(adapter)
+    assert row["status"] == "finished"
+    winners = json.loads(row["results"])
+    assert len(winners) == row["total"] == (2 if full else 1)
+    assert {w["uid"]: w["amount"] for w in winners} == (
+        {"2": 5000, "3": 1000} if full else {"2": 5000}
+    )
+    assert row["unclaimed_amount"] == (0 if full else 1000)
 
 
 @pytest.mark.asyncio
@@ -225,6 +288,69 @@ async def test_exact_member_search_precedes_broad_name_matches(
     assert response.json()["data"]["members"] == [
         {"member": "2", "peer": "1002", "name": "Member 2"}
     ]
+
+
+@pytest.mark.asyncio
+async def test_native_number_search_keeps_colliding_uid_and_excludes_bots(
+    page_app, headers, monkeypatch
+):
+    app, page, _, _, _ = page_app
+    monkeypatch.setattr(dashboard, "is_managed_account", lambda uid: uid == "4")
+    roster = {
+        uid: {
+            "userId": uid,
+            "nimId": f"10{uid}",
+            "userNick": "同名",
+            "accountId": number,
+            "accountState": "ACCOUNT_STATE_GOOD",
+        }
+        for uid, number in (("2", 987654321), ("987654321", "555"), ("4", "456"))
+    }
+    page.plugin = SimpleNamespace(
+        open_service=SimpleNamespace(active=True, roster=AsyncMock(return_value=roster))
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture"
+    ) as client:
+        async def search(query):
+            response = await client.get(
+                f"{PREFIX}/lottery-members",
+                params={"bot_id": "fixture", "group_id": "5", "query": query},
+                headers=headers,
+            )
+            assert response.status_code == 200
+            return response.json()["data"]["members"]
+
+        assert await search("987654321") == [
+            {"member": "2", "name": "同名", "peer": "102", "account_id": "987654321"},
+            {"member": "987654321", "name": "同名", "peer": "10987654321", "account_id": "555"},
+        ]
+        assert [m["member"] for m in await search("555")] == ["987654321"]
+        assert await search("456") == []
+        assert await search("987654") == []
+        roster["2"]["accountId"] = "555"
+        assert await search("555") == []
+        assert all("account_id" not in m for m in await search("同名"))
+
+
+@pytest.mark.asyncio
+async def test_changed_native_number_across_pages_does_not_change_identity():
+    row = {"userId": "2", "nimId": "102", "accountId": 11111}
+    client = SimpleNamespace(
+        request=AsyncMock(side_effect=[
+            {"groupMemberInfo": [row], "nextCursor": "next"},
+            {"groupMemberInfo": [dict(row, accountId="22222")]},
+        ])
+    )
+    result = await member_directory(client, "5")
+    assert result["complete"]
+    assert result["groupMemberInfo"] == [{"userId": "2", "nimId": "102"}]
+
+
+@pytest.mark.parametrize("bad", [None, True, 0, -1, 123.0, "１２３", "a", "1" * 21])
+def test_invalid_account_number_is_not_inferred_from_names_or_transport(bad):
+    row = {"userId": "2", "nimId": "102", "userName": "999", "accountId": bad}
+    assert member_account_ids([row]) == {}
 
 
 @pytest.mark.asyncio
@@ -368,6 +494,110 @@ async def test_unknown_publication_keeps_activity_settings_frozen(
     assert response.status_code == 409
 
 
+@pytest.mark.asyncio
+async def test_active_draw_only_allows_verified_reservation_changes(page_app, headers):
+    app, page, service, _, _ = page_app
+    adapter = service.list_bots()["bots"][0]
+    native = page._adapter("fixture")
+    page.plugin = SimpleNamespace(
+        open_service=SimpleNamespace(
+            active=True,
+            roster=AsyncMock(
+                return_value={
+                    "2": {
+                        "nimId": "102",
+                        "groupMemberNick": "指定成员",
+                        "accountState": "ACCOUNT_STATE_GOOD",
+                        "groupRole": "GROUP_ROLE_MEMBER",
+                    }
+                }
+            ),
+        )
+    )
+    tiers = [{"amount": 5000, "count": 1}]
+    with activity_store.database(native) as db:
+        db.execute(
+            "INSERT INTO lottery_settings(account,group_id,prize,packet_mode,"
+            "total_amount,capacity,winners,prize_tiers,contact) "
+            "VALUES(?,?,'活动','tiered',10000,3,3,?,'管理员')",
+            (str(adapter["account_id"]), "5", json.dumps(tiers)),
+        )
+        db.execute(
+            "INSERT INTO lotteries(id,account,group_id,status,created,prize,"
+            "duration,capacity,winners,invite_gate,contact,packet_mode,total_amount,"
+            "prize_tiers,reserved_members,ends) "
+            "VALUES('active',?,?,?,1,'活动',600,3,3,0,'管理员','tiered',10000,?,'[]',?)",
+            (
+                str(adapter["account_id"]),
+                "5",
+                "open",
+                json.dumps(tiers),
+                time.time() + 3600,
+            ),
+        )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture"
+    ) as client:
+        params = {"bot_id": "fixture", "group_id": "5"}
+        current = (
+            await client.get(f"{PREFIX}/activities", params=params, headers=headers)
+        ).json()["data"]
+        assert current["lottery"]["packet_mode"] == "tiered", current["lottery"]
+        assert current["current_lottery"]["packet_mode"] == "tiered"
+        lottery = {
+            "current_only": True,
+            "prize": current["lottery"]["prize"],
+            "winners": current["lottery"]["winners"],
+            "duration_minutes": current["lottery"]["duration_minutes"],
+            "capacity": current["lottery"]["capacity"],
+            "invite_gate": current["lottery"]["invite_gate"],
+            "contact": current["lottery"]["contact"],
+            "total_amount": current["lottery"]["total_amount"],
+            "packet_mode": current["lottery"]["packet_mode"],
+            "by_invites": current["lottery"]["by_invites"],
+            "remarks": current["lottery"]["remarks"],
+            "entry_phrase": current["lottery"]["entry_phrase"],
+            "prize_tiers": current["lottery"]["prize_tiers"],
+            "start_at": current["lottery"]["start_at"],
+            "luckiest_bonus": current["lottery"]["luckiest_bonus"],
+            "integer_packets": current["lottery"]["integer_packets"],
+            "draw_on_full": current["lottery"]["draw_on_full"],
+            "open_enrollment": current["lottery"]["open_enrollment"],
+            "reserved_members": [{"member": "2", "peer": "102", "amount": "50.00"}],
+        }
+        saved = await client.post(
+            f"{PREFIX}/activities",
+            headers=headers,
+            json={**params, "revision": current["revision"], "lottery": lottery},
+        )
+        assert saved.status_code == 200, saved.text
+        current = (
+            await client.get(f"{PREFIX}/activities", params=params, headers=headers)
+        ).json()["data"]
+        assert current["current_lottery"]["reserved_members"] == [
+            {
+                "member": "2",
+                "peer": "102",
+                "name": "指定成员",
+                "amount": "50.00",
+            }
+        ]
+        with activity_store.database(native) as db:
+            assert json.loads(
+                db.execute("SELECT reserved_members FROM lotteries").fetchone()[0]
+            ) == [reservation("2", "102", 5000) | {"name": "指定成员"}]
+        frozen = await client.post(
+            f"{PREFIX}/activities",
+            headers=headers,
+            json={
+                **params,
+                "revision": current["revision"],
+                "lottery": {**lottery, "prize": "Changed"},
+            },
+        )
+        assert frozen.status_code == 409
+
+
 def test_current_lottery_snapshot_uses_one_query_without_exposing_internal_fields(
     page_app, monkeypatch
 ):
@@ -411,5 +641,12 @@ def test_current_lottery_snapshot_uses_one_query_without_exposing_internal_field
         "results",
         "account",
         "session",
-        "reserved_members",
     }.intersection(state["current_lottery"])
+    assert state["current_lottery"]["reserved_members"] == [
+        {
+            "member": "2",
+            "peer": "102",
+            "name": "Private member",
+            "amount": "50.00",
+        }
+    ]

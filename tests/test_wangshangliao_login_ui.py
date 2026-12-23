@@ -398,6 +398,12 @@ async def test_business_badges_follow_runtime_without_mutating_login_config():
             await expect(page.get_by_text("业务运行中", exact=True)).to_be_visible()
             await expect(page.get_by_text("已启用群 1", exact=True)).to_be_visible()
             await expect(page.get_by_text("业务暂停", exact=True)).to_have_count(0)
+            await page.evaluate(
+                "window.setWslFixtureRuntime({business_active:true,enabled_groups:['1516387'],"
+                "connection_state:'error',current_error:'client_check_failed'})"
+            )
+            await expect(page.get_by_text("业务已启用", exact=True)).to_be_visible()
+            await expect(page.get_by_text("业务运行中", exact=True)).to_have_count(0)
             await expect(
                 page.get_by_text(
                     "真龙国际满点招商（大海传媒江哥团队） · 管理员 (1516387)",
@@ -551,6 +557,22 @@ async def test_connection_notices_distinguish_current_state_and_historical_error
             "Connection stopped; action required",
             "登录冲突",
             "sign-in conflict",
+        ),
+        (
+            "error",
+            "client_check_failed",
+            "连接已停止，需要处理",
+            "Connection stopped; action required",
+            "客户端校验未通过（1200）",
+            "client check failed (1200)",
+        ),
+        (
+            "error",
+            "client_upgrade_required",
+            "连接已停止，需要处理",
+            "Connection stopped; action required",
+            "要求升级客户端（1200）",
+            "requires a client upgrade (1200)",
         ),
         (
             "error",

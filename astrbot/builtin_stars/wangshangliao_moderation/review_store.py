@@ -58,12 +58,6 @@ class ReviewStore:
                             ON content_violations(account,group_id,observed DESC);
                         CREATE INDEX IF NOT EXISTS content_sender_window
                             ON content_violations(account,group_id,sender,version,observed);
-                        CREATE TABLE IF NOT EXISTS semantic_reviews(
-                            account TEXT,group_id TEXT,message TEXT,result TEXT NOT NULL,
-                            provider TEXT NOT NULL,created REAL NOT NULL,
-                            PRIMARY KEY(account,group_id,message));
-                        CREATE INDEX IF NOT EXISTS semantic_group_created
-                            ON semantic_reviews(account,group_id,created DESC);
                         CREATE TABLE IF NOT EXISTS flood_batches(
                             operation TEXT PRIMARY KEY,account TEXT,group_id TEXT,
                             sender TEXT,peer TEXT,revision TEXT,trigger TEXT,
@@ -96,8 +90,6 @@ class ReviewStore:
                             account TEXT PRIMARY KEY,flood_before REAL NOT NULL);
                         CREATE INDEX IF NOT EXISTS content_retention
                             ON content_violations(account,observed);
-                        CREATE INDEX IF NOT EXISTS semantic_retention
-                            ON semantic_reviews(account,created);
                         CREATE INDEX IF NOT EXISTS flood_retention
                             ON flood_batches(account,last_seen);
                         CREATE INDEX IF NOT EXISTS action_retention
@@ -275,7 +267,6 @@ class ReviewStore:
             raise ValueError("review_retention_scope")
         tables = (
             "content_violations",
-            "semantic_reviews",
             "moderation_action_audit",
             "flood_batches",
         )
@@ -547,6 +538,8 @@ class ReviewStore:
 
     def claim(self, account, group, mid, sender, since, now):
         """Atomically claim legacy warning processing and its prior history."""
+        from .content_rules import FIXED_MUTE_CATEGORIES
+
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -555,6 +548,7 @@ class ReviewStore:
             ).fetchone()
             if row[0] != "observed":
                 return row, None
+            fixed_categories = ",".join("?" for _ in FIXED_MUTE_CATEGORIES)
             prior = db.execute(
                 "SELECT COUNT(*),MAX(CASE WHEN warning IN ('accepted','verified') THEN 1 ELSE 0 END) "
                 "FROM content_violations WHERE account=? AND group_id=? AND sender=? "
@@ -562,8 +556,16 @@ class ReviewStore:
                 "AND status IN ('claimed','warned','muted','unknown') "
                 "AND category NOT IN "
                 "('restricted_video','restricted_forward','image_qr','image_digits',"
-                "'consecutive_digits')",
-                (account, group, sender, since, now - 86400, mid),
+                f"{fixed_categories})",
+                (
+                    account,
+                    group,
+                    sender,
+                    since,
+                    now - 86400,
+                    mid,
+                    *FIXED_MUTE_CATEGORIES,
+                ),
             ).fetchone()
             db.execute(
                 "UPDATE content_violations SET status='claimed' WHERE account=? AND group_id=? AND message=?",
@@ -624,7 +626,7 @@ class ReviewStore:
                 "AND v.sender=b.sender AND v.category='message_flood' "
                 "WHERE b.account=? AND b.group_id=? AND b.sender=? AND b.peer=? "
                 "AND b.revision=? AND b.last_seen>=? "
-                "ORDER BY b.last_seen DESC LIMIT 1",
+                "ORDER BY b.last_seen DESC,b.rowid DESC LIMIT 1",
                 (account, group, sender, peer, revision, received_at - 30),
             ).fetchone()
             return bool(
@@ -679,10 +681,17 @@ class ReviewStore:
             prior = db.execute(
                 "SELECT operation,mute_status,trigger FROM flood_batches "
                 "WHERE account=? AND group_id=? AND sender=? AND peer=? AND revision=? "
-                "AND last_seen>=? ORDER BY last_seen DESC LIMIT 1",
+                "AND last_seen>=? ORDER BY last_seen DESC,rowid DESC LIMIT 1",
                 (account, group, sender, peer, revision, received_at - 30),
             ).fetchone()
-            if prior and prior[1] == "none" and windows:
+            # A warning on a mixed burst must not swallow its fifth image.
+            # An image batch covered by a longer native mute is already handled.
+            warning_only = (
+                prior and prior[1] == "none" and not prior[0].startswith("flood/image/")
+            )
+            if warning_only and operation.startswith("flood/image/"):
+                prior = None
+            elif warning_only and windows:
                 # Reuse old recall reservations, but do not merge new, disjoint
                 # qualifying bursts into one warning for as long as spam continues.
                 if not db.execute(
@@ -758,13 +767,22 @@ class ReviewStore:
                     "AND group_id=? AND last_seen<?)",
                     (account, group, received_at - 86400),
                 )
-            pending = []
-            for message in messages:
-                if db.execute(
-                    "INSERT OR IGNORE INTO flood_recalls VALUES(?,?,?,?,'unknown')",
-                    (account, group, message, operation),
-                ).rowcount:
-                    pending.append(message)
+            # Overlapping windows already own most recalls. Check their exact
+            # primary keys once while the writer is reserved, then insert only
+            # new messages without touching uncertain or completed receipts.
+            reserved = {
+                row[0]
+                for row in db.execute(
+                    "SELECT message FROM flood_recalls WHERE account=? AND group_id=? "
+                    f"AND message IN ({','.join('?' for _ in messages)})",
+                    (account, group, *messages),
+                )
+            }
+            pending = list(dict.fromkeys(m for m in messages if m not in reserved))
+            db.executemany(
+                "INSERT INTO flood_recalls VALUES(?,?,?,?,'unknown')",
+                ((account, group, message, operation) for message in pending),
+            )
             return operation, mute_status, pending
 
     def finish_flood(self, operation, status, *, message=None):
@@ -996,29 +1014,6 @@ class ReviewStore:
                     (account, group, message),
                 ).fetchone()
                 is not None
-            )
-
-    def read_review(self, account, group, mid):
-        """Read a frozen semantic decision for this message only."""
-        with self.connect() as db:
-            return db.execute(
-                "SELECT result FROM semantic_reviews WHERE account=? AND group_id=? AND message=?",
-                (account, group, mid),
-            ).fetchone()
-
-    def save_review(self, account, group, mid, result, provider_id):
-        """Persist audit evidence; this method cannot execute a platform action."""
-        with self.connect() as db:
-            db.execute(
-                "INSERT OR IGNORE INTO semantic_reviews VALUES(?,?,?,?,?,?)",
-                (
-                    account,
-                    group,
-                    mid,
-                    json.dumps(result, ensure_ascii=False),
-                    provider_id,
-                    time.time(),
-                ),
             )
 
 

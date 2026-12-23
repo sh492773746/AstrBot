@@ -233,7 +233,7 @@ class AutomaticWhitelist:
                 }
             qualified = {
                 uid: (name, count)
-                for uid, name, count, _stamp in ranked[:20]
+                for uid, name, count, _stamp in ranked[:30]
                 if count > 100 and uid in activity[date]
             }
             entries = []

@@ -231,16 +231,14 @@ async def test_stale_conversations_never_replay_commands_or_wake_ai(
     plugin = object.__new__(main.Main)
     plugin.commands = SimpleNamespace(run=AsyncMock())
     plugin._select_route_provider = Mock()
-    model = AsyncMock()
     handler = AsyncMock()
-    monkeypatch.setattr(main, "assess", model)
+    assert not hasattr(main, "assess")
     monkeypatch.setattr(main, "handle", handler)
     await plugin.moderate(event)
     assert event.is_stopped()
     plugin.commands.run.assert_not_awaited()
     plugin._select_route_provider.assert_not_called()
     event.platform.send_reply_text.assert_not_awaited()
-    model.assert_not_awaited()
     handler.assert_not_awaited()
 
 
@@ -303,7 +301,7 @@ async def test_retired_private_bare_commands_stop_silently_before_plugins(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["参加抽奖", "抽奖状态"])
-async def test_lottery_command_replies_follow_group_command_recall(monkeypatch, text):
+async def test_lottery_command_replies_stay_visible(monkeypatch, text):
     event = native_event(text)
     plugin = object.__new__(main.Main)
     plugin.commands = Commands()
@@ -316,7 +314,7 @@ async def test_lottery_command_replies_follow_group_command_recall(monkeypatch, 
     plugin.commands.activities.command.assert_awaited_once()
     assert event.get_extra("wsl_keep_reply") is True
     assert event.platform.send_reply_text.await_count == 1
-    assert event.platform.send_reply_text.await_args.kwargs["auto_recall"] is True
+    assert not event.platform.send_reply_text.await_args.kwargs.get("auto_recall")
 
 
 @pytest.mark.asyncio
@@ -341,9 +339,8 @@ async def test_bare_public_rank_without_mention_never_calls_model_or_moderation(
     plugin = object.__new__(main.Main)
     plugin.commands = Commands()
     plugin.commands.rankings.read = AsyncMock(return_value="Today fixture")
-    model = AsyncMock(side_effect=AssertionError("Unexpected model call"))
     handle = AsyncMock(side_effect=AssertionError("Unexpected moderation"))
-    monkeypatch.setattr(main, "assess", model)
+    assert not hasattr(main, "assess")
     monkeypatch.setattr(main, "handle", handle)
     monkeypatch.setattr(
         "astrbot.core.platform.astr_message_event.AstrMessageEvent.send", AsyncMock()
@@ -358,7 +355,6 @@ async def test_bare_public_rank_without_mention_never_calls_model_or_moderation(
     assert event.platform.send_reply_text.await_count == 1
     assert "Today fixture" in event.platform.send_reply_text.await_args.args[2]
     assert event.platform.send_reply_text.await_args.kwargs["auto_recall"] is True
-    model.assert_not_awaited()
     handle.assert_not_awaited()
     event.platform.execute_moderation.assert_not_awaited()
 
@@ -395,9 +391,8 @@ async def test_private_only_group_commands_are_consumed_without_reply_or_action(
     plugin.commands = Commands()
     plugin.commands.activities.command = AsyncMock()
     plugin.commands.schedules = SimpleNamespace(command=AsyncMock())
-    model = AsyncMock()
     audit = AsyncMock()
-    monkeypatch.setattr(main, "assess", model)
+    assert not hasattr(main, "assess")
     monkeypatch.setattr(main, "handle", audit)
     await plugin.moderate(event)
     assert event.is_stopped()
@@ -405,7 +400,6 @@ async def test_private_only_group_commands_are_consumed_without_reply_or_action(
     event.platform.execute_moderation.assert_not_awaited()
     plugin.commands.activities.command.assert_not_awaited()
     plugin.commands.schedules.command.assert_not_awaited()
-    model.assert_not_awaited()
     audit.assert_not_awaited()
     assert not plugin.commands.selections
 

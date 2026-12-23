@@ -2,12 +2,62 @@
 
 import asyncio
 import time
+from collections.abc import Iterable, Mapping
 
+from .business import BusinessError
+from .business_http import lookup_seconds
 from .wire import ProtocolError
+
+MUTE_LIST_SECONDS = 3.0
+
+
+def _account_number(value: object) -> str:
+    if type(value) not in (int, str):
+        return ""
+    number = str(value)
+    if not (1 <= len(number) <= 20 and number.isascii() and number.isdigit()):
+        return ""
+    return number if int(number) > 0 else ""
+
+
+def member_account_ids(
+    rows: Iterable[dict], *, peers: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Index unambiguous public account numbers for one complete roster.
+
+    Args:
+        rows: Authenticated member rows from a single group.
+        peers: Current transport bindings when reading a cached roster.
+
+    Returns:
+        Business UID to display-only account number, never an action identity.
+    """
+    by_uid: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    for row in rows:
+        uid = _account_number(row.get("userId"))
+        number = _account_number(row.get("accountId"))
+        if not uid or not number:
+            continue
+        if owners.setdefault(number, uid) != uid:
+            owners[number] = ""
+        if peers is not None and (
+            not peers.get(uid) or str(row.get("nimId") or "") != str(peers[uid])
+        ):
+            continue
+        if by_uid.setdefault(uid, number) != number:
+            by_uid[uid] = ""
+    return {uid: num for uid, num in by_uid.items() if num and owners[num] == uid}
 
 
 async def muted_member_ids(
-    adapter, group: str, *, authorize=None, expected_member=None, expected_members=None
+    adapter,
+    group: str,
+    *,
+    authorize=None,
+    expected_member=None,
+    expected_members=None,
+    directory=None,
 ) -> set[str]:
     """Read the current native mute list without inferring historical state.
 
@@ -17,6 +67,7 @@ async def muted_member_ids(
         authorize: Synchronous account and management guard.
         expected_member: Optional business/transport identity pair fixed by preview.
         expected_members: Optional identities bound to one read-only group snapshot.
+        directory: Fresh complete native roster from the same authorization check.
 
     Returns:
         Unique business identities currently muted by the platform.
@@ -33,17 +84,19 @@ async def muted_member_ids(
         authorize()
     if nim is None or not team:
         raise ProtocolError("mute_list_unavailable")
-    # This also runs inside HTTP authorization: do not acquire the adapter's
-    # refresh lock, which another task may hold while waiting for the HTTP lock.
-    roster = await member_directory(business, group)
+    if directory is None:
+        # Do not acquire the adapter's refresh lock from HTTP authorization.
+        directory = await member_directory(business, group)
     if authorize is not None:
         authorize()
+    if directory.get("complete") is not True:
+        raise ProtocolError("mute_list_incomplete")
     if (
         expected_member is not None
         and sum(
             (str(row.get("userId")), str(row.get("nimId"))) == expected_member
             and row.get("groupRole") == "GROUP_ROLE_MEMBER"
-            for row in roster.get("groupMemberInfo", [])
+            for row in directory.get("groupMemberInfo", [])
         )
         != 1
     ):
@@ -51,11 +104,15 @@ async def muted_member_ids(
     if expected_members is not None:
         identities = {
             str(row.get("userId")): str(row.get("nimId", ""))
-            for row in roster.get("groupMemberInfo", [])
+            for row in directory.get("groupMemberInfo", [])
         }
         if any(identities.get(uid) != peer for uid, peer in expected_members.items()):
             raise ProtocolError("mute_list_identity")
-    data = await nim.get_team_muted_members(str(team))
+    try:
+        async with asyncio.timeout(lookup_seconds(MUTE_LIST_SECONDS)):
+            data = await nim.get_team_muted_members(str(team))
+    except TimeoutError:
+        raise BusinessError("mute_list_timeout") from None
     if authorize is not None:
         authorize()
     if (
@@ -67,11 +124,10 @@ async def muted_member_ids(
             or getattr(adapter, "group_catalog", {}).get(group, {}).get("team")
         )
         != team
-        or not roster.get("complete")
     ):
         raise ProtocolError("mute_list_incomplete")
     members, peers = set(), set()
-    for item in roster.get("groupMemberInfo", []):
+    for item in directory.get("groupMemberInfo", []):
         uid, peer = str(item["userId"]), str(item.get("nimId", ""))
         if not peer or peer in peers:
             raise ProtocolError("mute_list_identity")
@@ -136,6 +192,11 @@ async def member_directory(client, group: str, *, require_mapping: bool = True) 
                 for k in ("nimId", "groupRole", "role")
             ):
                 raise ProtocolError("member_identity")
+            if uid in members and _account_number(
+                members[uid].get("accountId")
+            ) != _account_number(normalized.get("accountId")):
+                # A changing public number must not invalidate the action roster.
+                normalized.pop("accountId", None)
             members[uid], peers[peer] = normalized, uid
         info = page.get("pageInfo") or {}
         if not isinstance(info, dict):

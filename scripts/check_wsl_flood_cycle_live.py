@@ -47,7 +47,7 @@ def protected():
     root = ROOT / "data"
     result = {}
     store = root / "plugin_data/wangshangliao_open/open-service.sqlite3"
-    for table in ("tenants", "business_rules", "group_ai"):
+    for table in ("tenants", "business_rules"):
         values = rows(
             store,
             f"SELECT * FROM {table} WHERE group_id<>? ORDER BY account,group_id",

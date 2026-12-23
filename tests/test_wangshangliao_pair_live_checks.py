@@ -186,7 +186,6 @@ async def checks(tmp_path, monkeypatch):
     for module in (pair, rejoin, names):
         monkeypatch.setattr(module, "ROOT", tmp_path / "application")
         monkeypatch.setattr(module, "sqlite3", database_api)
-    monkeypatch.setattr(menu, "ROOT", tmp_path / "application")
     monkeypatch.setattr(menu, "rows", denied)
     monkeypatch.setattr(menu, "Vault", denied)
     monkeypatch.setattr(pair, "CONTROL", tmp_path / "pair-control")

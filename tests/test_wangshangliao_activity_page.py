@@ -425,16 +425,17 @@ async def test_split_pages_lottery_fields_and_current_unmute(
                     ).to_have_count(0)
                     await page.get_by_label("活动名称", exact=True).fill("玩家福利测试")
                     await page.get_by_label("领奖联系人", exact=True).fill("测试管理")
+                    await page.get_by_label("红包类型", exact=True).select_option(
+                        "lucky"
+                    )
                     await page.get_by_label("总金额（元）", exact=True).fill("10.01")
+                    await page.get_by_label("开奖方式", exact=True).select_option("duration")
                     await page.get_by_label("参加人数", exact=True).fill("3")
                     note = "必须带活动头像\n昵称带江哥福利 <仅作文字展示>"
                     await page.get_by_label("抽奖备注", exact=False).fill(note)
                     await expect(
                         page.get_by_label("抽奖备注", exact=False)
                     ).to_have_attribute("maxlength", "500")
-                    await page.get_by_label("红包类型", exact=True).select_option(
-                        "lucky"
-                    )
                     await page.get_by_role(
                         "checkbox", name="是否按照邀请进行抽奖", exact=True
                     ).check()
@@ -446,10 +447,10 @@ async def test_split_pages_lottery_fields_and_current_unmute(
                         "checkbox", name="是否按照邀请进行抽奖", exact=True
                     ).uncheck()
                     await page.get_by_role(
-                        "button", name="保存抽奖参数", exact=True
+                        "button", name="保存草稿", exact=True
                     ).click()
                     await expect(
-                        page.get_by_text("活动参数已保存", exact=True)
+                        page.get_by_text("草稿已保存，本期活动未修改", exact=True)
                     ).to_be_visible()
                     last = [
                         body
@@ -520,6 +521,76 @@ async def test_split_pages_lottery_fields_and_current_unmute(
                     await page.screenshot(
                         path=str(output / f"lottery-{width}.png"), full_page=True
                     )
+                    await page.get_by_label("红包类型", exact=True).select_option(
+                        "tiered"
+                    )
+                    open_enrollment = page.get_by_role(
+                        "checkbox", name="全群报名（不限人数）", exact=True
+                    )
+                    await open_enrollment.check()
+                    await expect(
+                        page.get_by_label("红包份数（中奖名额）", exact=True)
+                    ).to_have_value("3")
+                    await expect(
+                        page.get_by_label("参加人数", exact=True)
+                    ).to_have_count(0)
+                    await expect(
+                        page.get_by_label("开奖方式", exact=True).locator('option[value="full"]')
+                    ).to_have_count(0)
+                    await page.get_by_label("开奖方式", exact=True).select_option("duration")
+                    await expect(
+                        page.get_by_label("报名时长（分钟）", exact=True)
+                    ).to_be_visible()
+                    await expect(
+                        page.get_by_role("checkbox", name="是否按照邀请进行抽奖")
+                    ).to_have_count(0)
+                    await page.get_by_role(
+                        "button", name="添加档位", exact=True
+                    ).click()
+                    await page.get_by_label("每份金额（元）", exact=True).fill("3")
+                    await page.get_by_role(
+                        "button", name="保存草稿", exact=True
+                    ).click()
+                    await expect(
+                        page.get_by_text("草稿已保存，本期活动未修改", exact=True)
+                    ).to_be_visible()
+                    await expect(open_enrollment).to_be_checked()
+                    await page.get_by_role(
+                        "button", name="开启活动", exact=True
+                    ).click()
+                    confirmation = page.get_by_role("dialog", name="确认发布抽奖")
+                    await expect(confirmation).to_contain_text(
+                        "报名上限：不限 · 中奖名额：3"
+                    )
+                    await expect(confirmation).to_contain_text(
+                        "开奖（北京时间）：开始后 10 分钟"
+                    )
+                    await confirmation.get_by_role(
+                        "button", name="返回", exact=True
+                    ).click()
+                    await expect(confirmation).not_to_be_visible()
+                    assert not any(
+                        endpoint == "lottery-control" for _, endpoint, _ in calls
+                    )
+                    with sqlite3.connect(page_app[4] / "activities.sqlite3") as db:
+                        db.execute(
+                            "UPDATE lotteries SET open_enrollment=1, packet_mode='tiered' WHERE id=?",
+                            (f"finished-{width}",),
+                        )
+                    await page.get_by_role(
+                        "button", name="刷新活动状态", exact=True
+                    ).click()
+                    await expect(
+                        page.locator("dl div").filter(
+                            has=page.get_by_text("报名人数", exact=True)
+                        )
+                    ).to_contain_text("1 / 不限")
+                    await expect(
+                        page.get_by_text("本期红包份数", exact=True)
+                    ).to_be_visible()
+                    assert await page.evaluate(
+                        "document.documentElement.scrollWidth <= innerWidth"
+                    )
                     await page.get_by_role("tab", name="邀请奖励", exact=True).click()
                     await expect(
                         page.get_by_label("总金额（元）", exact=True)
@@ -531,7 +602,7 @@ async def test_split_pages_lottery_fields_and_current_unmute(
                         "button", name="保存邀请奖励", exact=True
                     ).click()
                     await expect(
-                        page.get_by_text("活动参数已保存", exact=True)
+                        page.get_by_text("邀请奖励已保存", exact=True)
                     ).to_be_visible()
                     last = [
                         body

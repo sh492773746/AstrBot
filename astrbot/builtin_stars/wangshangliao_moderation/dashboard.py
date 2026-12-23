@@ -8,6 +8,7 @@ import sqlite3
 import time
 import unicodedata
 from contextlib import closing
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from pydantic import ValidationError
@@ -22,6 +23,7 @@ from astrbot.core.platform.sources.wangshangliao.diagnostics import (
     ERROR_LABELS,
     Diagnostics,
 )
+from astrbot.core.platform.sources.wangshangliao.directory import member_account_ids
 from astrbot.core.platform.sources.wangshangliao.event import is_managed_account
 from astrbot.core.platform.sources.wangshangliao.identity import account_nickname
 from astrbot.core.platform.sources.wangshangliao.policy import validate_policy
@@ -39,9 +41,11 @@ from astrbot.core.platform.sources.wangshangliao.storage import instance_dir
 from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
 from astrbot.dashboard.api.auth import require_scope
 from astrbot.dashboard.responses import ApiError, ok
+from astrbot.utils.text_redaction import redact_reply
 
 from .activities import clean as clean_activity_text
 from .activity_store import database as activity_database
+from .call_control import GroupCallControl
 from .cashback_store import CashbackError
 from .lottery_rules import (
     DEFAULT_ENTRY_PHRASE,
@@ -50,7 +54,13 @@ from .lottery_rules import (
     validate_luckiest_bonus,
     validate_reserved_members,
 )
-from .lottery_time import beijing_time, parse_start_at
+from .lottery_time import (
+    BEIJING,
+    beijing_time,
+    parse_draw_at,
+    parse_start_at,
+    validate_draw_time,
+)
 from .recall_audit import read_native_audit
 from .settings import business_revision, validate_settings
 
@@ -66,7 +76,6 @@ POLICY_FIELDS = {
     "recall_enabled",
     "progressive_mute",
     "cooldown_seconds",
-    "semantic",
     "mute_keywords",
     "kick_keywords",
 }
@@ -89,6 +98,7 @@ class DashboardPage:
 
     def __init__(self, context):
         self.context = context
+        self.call_control = GroupCallControl(self)
         self.active = False
         self.save_lock = asyncio.Lock()
         self.directory_lock = asyncio.Lock()
@@ -113,6 +123,8 @@ class DashboardPage:
             ("speech-report", self.speech_report, "GET"),
             ("video-relay", self.video_relay, "GET"),
             ("video-relay", self.video_relay, "POST"),
+            ("group-call", self.group_call, "GET"),
+            ("group-call", self.group_call, "POST"),
             ("cashback-logs", self.cashback_logs, "GET"),
             ("cashier", self.cashier, "POST"),
             ("invitations", self.invitations, "GET"),
@@ -120,6 +132,8 @@ class DashboardPage:
             ("activities", self.save_activities, "POST"),
             ("lottery-members", self.lottery_members, "GET"),
             ("lottery-control", self.lottery_control, "POST"),
+            ("lottery-claims", self.lottery_claims, "GET"),
+            ("lottery-claims", self.reject_claim_write, "POST"),
             ("schedule", self.schedule, "GET"),
             ("schedule", self.pause_schedule, "POST"),
             ("groups", self.groups, "GET"),
@@ -262,11 +276,6 @@ class DashboardPage:
                 "settings_changed",
                 "activation_changed",
                 "request_rejected",
-                "quota_changed",
-                "group_ai_changed",
-                "ai_profile_changed",
-                "billing_changed",
-                "billing_price_changed",
                 "business_rules_changed",
                 "business_confirmation_invalid",
                 "welcome_changed",
@@ -274,31 +283,6 @@ class DashboardPage:
             }:
                 raise ApiError(
                     "开放服务设置或参数已变化，请刷新核对后重新保存。", status_code=409
-                ) from None
-            if str(exc) in {"ai_config_missing", "ai_persona_missing"}:
-                raise ApiError(
-                    "固定配置或人格已不存在，请联系服务端核实，不会自动切换到其他业务。",
-                    status_code=409,
-                ) from None
-            if str(exc) in {"ai_profile_binding_fixed", "ai_profile_missing"}:
-                raise ApiError(
-                    "本业务使用固定专属配置和人格；请先创建专用配置，不能切换到其他业务。",
-                    status_code=409,
-                ) from None
-            if str(exc) in {"ai_runner_unsupported", "provider_unavailable"}:
-                raise ApiError(
-                    "请选择本地对话配置和已启用的HTTPS兼容聊天模型，不支持代理工作流。",
-                    status_code=409,
-                ) from None
-            if str(exc) in {"ai_profile_invalid", "ai_persona_oversized"}:
-                raise ApiError(
-                    "AI配置参数无效或人格过长，请核对数值范围及所选人格。",
-                    status_code=409,
-                ) from None
-            if str(exc) == "manager_required":
-                raise ApiError(
-                    "只能给该群已核验且获授权的管理员授予套餐，请先核对名单。",
-                    status_code=409,
                 ) from None
             if body["action"] == "member_blacklist" and str(exc) in {
                 "operation_revoked",
@@ -310,7 +294,7 @@ class DashboardPage:
                     "请确认机器人是本群管理员、群已开通且未暂停，然后刷新核对。",
                     status_code=409,
                 ) from None
-            billing_messages = {
+            control_messages = {
                 "welcome_arguments": "欢迎语参数无效，请刷新当前群页面后重试。",
                 "raid_arguments": "防袭群参数无效，请刷新当前群页面后重试。",
                 "raid_protection_changed": "本轮防护已结束或已变化，请刷新状态后重新预览。",
@@ -338,7 +322,6 @@ class DashboardPage:
                 "test_blacklist_unresolved": "黑名单验收已挂起：之前操作尚未核实，请检查原始回执和群成员状态，不会自动重试。",
                 "mute_member_changed": "成员身份或群角色已变化，本次未解禁，请刷新名单。",
                 "member_no_longer_muted": "该成员已不在当前禁言名单中，请刷新。",
-                "ai_admission_unavailable": "仅可升级未暂停的已开通仅规则群，请核对本群状态及服务开关后重新预览。",
                 "confirmation_invalid": "确认已过期、已使用或群配置及成员身份已变化，请重新预览。",
                 "manager_native_role_required": "只能选择本群的群主或群管理员。普通成员不能获得群管理授权，请刷新名单后重新选择。",
                 "tenant_rules_refresh": "本群已有组合规则，请刷新页面后重新保存，避免覆盖已有规则。",
@@ -352,18 +335,14 @@ class DashboardPage:
                 ),
                 "finance_directory_unavailable": "群成员身份暂时无法核验，本次没有授予财务权限，请稍后刷新。",
                 "member_directory_rejected": "旺商聊暂时拒绝读取本群成员名单，无法核实管理员和目标身份。本次未使用旧名单继续操作；请稍后刷新，仍失败请联系机器人负责人检查成员接口。",
+                "member_directory_group_missing": "旺商聊成员接口提示群不存在（1001）。请在客户端核对群号和机器人是否仍在群内。原配置已保留，恢复后可手动刷新。",
+                "member_directory_group_dissolved": "旺商聊成员接口提示群已解散（1001）。请在客户端核对群状态。原配置已保留，恢复后可手动刷新。",
                 "finance_test_window_required": "请先为指定测试账号和测试群打开受控测试窗口。",
                 "finance_test_changed": "测试结账状态已变化，请刷新后重试。",
                 "test_lottery_not_due": "红包抽奖尚未到设定开奖时间，请到时再执行；不会提前公布或占用开奖回执。",
-                "manager_quota_retired_use_plans": "旧增额入口已停用，请刷新页面后在AI套餐中授予Plus或Pro。",
-                "billing_contact_required": "请先填写统一升级客服名称和联系方式。",
-                "billing_confirmation_invalid": "套餐确认已过期、已使用或内容变化，请重新预览。",
-                "billing_money_invalid": "金额格式不正确，请输入最多六位小数的非负人民币金额。",
-                "billing_grant_invalid": "套餐授予参数无效，请核对套餐和实际收款金额。",
-                "billing_price_invalid": "计费依据不完整，请核对输入输出价格、倍率、全部计费Token上界和核验记录。",
             }
-            if str(exc) in billing_messages:
-                raise ApiError(billing_messages[str(exc)], status_code=409) from None
+            if str(exc) in control_messages:
+                raise ApiError(control_messages[str(exc)], status_code=409) from None
             if str(exc) == "production_account_forbidden":
                 raise ApiError(
                     "该账号正在生产使用，不能绑定到开放服务。", status_code=409
@@ -623,6 +602,7 @@ class DashboardPage:
             from .group_management import native_manager_ids
 
             eligible = native_manager_ids(roster.get("groupMemberInfo", []), account)
+            account_ids = member_account_ids(roster.get("groupMemberInfo", []))
             return ok(
                 {
                     "version": management.versions.get(key, 0),
@@ -631,6 +611,11 @@ class DashboardPage:
                     "members": [
                         {
                             "id": str(m["userId"]),
+                            **(
+                                {"account_id": account_ids[str(m["userId"])]}
+                                if str(m["userId"]) in account_ids
+                                else {}
+                            ),
                             "name": str(
                                 m.get("groupMemberNick")
                                 or m.get("userNick")
@@ -663,6 +648,10 @@ class DashboardPage:
         if auth.via != "jwt":
             raise ApiError("请使用管理面板登录账号", status_code=403)
         return request._request.app.state.services.bots
+
+    async def group_call(self):
+        """Control one bounded native call for the authenticated robot group."""
+        return await self.call_control.handle()
 
     async def video_relay(self):
         """Manage relay drafts and explicit single-video previews and delivery.
@@ -899,7 +888,7 @@ class DashboardPage:
         """Return public bot settings and runtime state, never credentials.
 
         Returns:
-            Dashboard response containing configured instances and models.
+            Dashboard response containing configured instances.
         """
         service = await self.authorize()
         adapters = {
@@ -997,19 +986,20 @@ class DashboardPage:
                         )
                         if field in config
                     },
-                    "ai_routes": {
-                        "groups": copy.deepcopy(
-                            config.get("ai_routes", {}).get("groups", {})
-                        )
-                    },
                     "proactive_send": copy.deepcopy(config.get("proactive_send", {})),
                     "developer_test": copy.deepcopy(config.get("developer_test", {})),
                     "nickname": account_nickname(adapter, config),
                     "revision": revision(config),
                     "state": stats.get("connection_state", "stopped"),
                     "current_error": (
-                        "nim_kicked"
-                        if stats.get("current_error") == "nim_kicked"
+                        stats["current_error"]
+                        if stats.get("connection_state") != "online"
+                        and stats.get("current_error")
+                        in (
+                            "nim_kicked",
+                            "client_check_failed",
+                            "client_upgrade_required",
+                        )
                         else ""
                     ),
                     "last_connected_at": stats.get("last_connected_at"),
@@ -1018,14 +1008,9 @@ class DashboardPage:
                     "group_names": names,
                 }
             )
-        providers = [
-            {"id": provider.meta().id, "model": provider.get_model()}
-            for provider in self.context.get_all_providers()
-        ]
         return ok(
             {
                 "bots": bots,
-                "providers": providers,
                 "open_mode": (
                     "integrated"
                     if getattr(getattr(self, "plugin", None), "open_service", None)
@@ -1133,14 +1118,9 @@ class DashboardPage:
                     "card_auto",
                     "card_suffix",
                     "reply",
-                    "customer_provider_id",
                 }
                 or (group and group not in current.get("enabled_groups", []))
                 or (not group and group_settings)
-                or (
-                    "customer_provider_id" in group_settings
-                    and not isinstance(group_settings["customer_provider_id"], str)
-                )
                 or any(
                     type(group_settings[field]) is not bool
                     for field in ("auto_kick", "card_auto", "reply")
@@ -1181,13 +1161,6 @@ class DashboardPage:
                     moderation.setdefault(field, {})[group] = group_settings[field]
             if "reply" in group_settings:
                 config.setdefault("reply_groups", {})[group] = group_settings["reply"]
-            if "customer_provider_id" in group_settings:
-                routes = config.setdefault("ai_routes", {})
-                routes.setdefault("groups", {})[group] = group_settings[
-                    "customer_provider_id"
-                ]
-                routes.setdefault("groups", {}).pop("", None)
-                config["ai_routes"] = routes
             try:
                 validate_settings(
                     {key: config[key] for key in BUSINESS_FIELDS if key in config}
@@ -1201,26 +1174,6 @@ class DashboardPage:
                     raise ValueError(
                         "请启用机器人群管并授权本群修改普通成员群名片，再开启自动规范"
                     )
-                semantic = moderation.get("semantic", {})
-                if semantic.get("enabled") and not moderation.get(
-                    "content_rules_since"
-                ):
-                    moderation["content_rules_since"] = time.time()
-                if semantic.get("enabled") and semantic.get("provider_id"):
-                    if semantic["provider_id"] not in {
-                        provider.meta().id
-                        for provider in self.context.get_all_providers()
-                    }:
-                        raise ValueError("moderation_provider_unavailable")
-                provider_ids = {
-                    provider.meta().id for provider in self.context.get_all_providers()
-                }
-                routes = config.get("ai_routes", {})
-                if any(
-                    provider_id and provider_id not in provider_ids
-                    for provider_id in routes.get("groups", {}).values()
-                ):
-                    raise ValueError("customer_provider_unavailable")
                 from astrbot.core.platform.sources.wangshangliao.runtime_policy import (
                     runtime,
                 )
@@ -1476,7 +1429,7 @@ class DashboardPage:
                 or int(member) <= 0
             )
         ):
-            raise ApiError("请输入64字以内的名称或有效成员UID", status_code=400)
+            raise ApiError("请输入64字以内的名称、旺商号或有效成员UID", status_code=400)
         try:
             config = service.get_bot(bot_id)["bot"]
         except ValueError:
@@ -1491,7 +1444,9 @@ class DashboardPage:
             raise ApiError("请选择已启用机器人的当前群", status_code=400)
         guard = self._scope_guard(service, config, group, adapter)
         guard()
-        names = {uid: uid for uid in getattr(adapter, "members", {}).get(group, {})}
+        peers = getattr(adapter, "members", {}).get(group, {})
+        names = {uid: uid for uid in peers}
+        account_ids = {}
         snapshot = getattr(adapter, "member_snapshots", {}).get(group)
         if (
             isinstance(snapshot, tuple)
@@ -1500,9 +1455,14 @@ class DashboardPage:
             and isinstance(snapshot[2], dict)
             and snapshot[2].get("complete") is True
         ):
-            for row in snapshot[2].get("groupMemberInfo", []):
+            rows = snapshot[2].get("groupMemberInfo", [])
+            if query or member:
+                account_ids = member_account_ids(rows, peers=peers)
+            for row in rows:
                 uid = str(row.get("userId", ""))
-                if uid in names:
+                if uid in names and (
+                    not row.get("nimId") or str(row["nimId"]) == str(peers[uid])
+                ):
                     names[uid] = str(
                         row.get("groupMemberNick")
                         or row.get("userNick")
@@ -1518,6 +1478,7 @@ class DashboardPage:
                 member=member,
                 query=query,
                 names=names,
+                account_ids=account_ids,
             )
         except (sqlite3.Error, OSError):
             raise ApiError(
@@ -1609,7 +1570,6 @@ class DashboardPage:
         ):
             raise ApiError("目标群未启用", status_code=400)
         result = {
-            "reviews": [],
             "sanctions": [],
             "counts": [],
             "rules": [],
@@ -1637,26 +1597,6 @@ class DashboardPage:
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     )
                 }
-                if "semantic_reviews" in tables:
-                    for row in await db.fetchall(
-                        "SELECT message,result,provider,created FROM semantic_reviews "
-                        "WHERE account=? AND group_id=? ORDER BY created DESC LIMIT 50",
-                        (account, group),
-                    ):
-                        assessment = json.loads(row["result"])
-                        if not isinstance(assessment, dict):
-                            raise ValueError("invalid_review")
-                        result["reviews"].append(
-                            {
-                                "message": row["message"],
-                                "provider": row["provider"],
-                                "created": row["created"],
-                                **{
-                                    key: assessment.get(key)
-                                    for key in ("decision", "category", "reason")
-                                },
-                            }
-                        )
                 if "automatic_mutes" in tables:
                     result["counts"] = [
                         dict(row)
@@ -2040,6 +1980,17 @@ class DashboardPage:
         guard()
         return ok(result)
 
+    @staticmethod
+    def _lottery_search_key(value):
+        normalized = unicodedata.normalize("NFKC", value).casefold()
+        return "".join(
+            char
+            for char in normalized
+            if not char.isspace()
+            and unicodedata.category(char) != "Cf"
+            and char not in ("\ufe0e", "\ufe0f")
+        )
+
     async def lottery_members(self):
         """Search current group members for optional fixed-tier reservations.
 
@@ -2055,8 +2006,19 @@ class DashboardPage:
         bot_id = request.query.get("bot_id", "")
         group = request.query.get("group_id", "")
         query = request.query.get("query", "").strip()
-        if not 1 <= len(query) <= 64 or any(not char.isprintable() for char in query):
-            raise ApiError("请输入1至64字的当前群成员名称或UID", status_code=400)
+        needle = self._lottery_search_key(query)
+        if (
+            not needle
+            or len(query) > 64
+            or any(
+                not char.isprintable()
+                and unicodedata.category(char) not in {"Cf", "Zs"}
+                for char in query
+            )
+        ):
+            raise ApiError(
+                "请输入1至64字的当前群成员名称、旺商号或UID", status_code=400
+            )
         try:
             config = service.get_bot(bot_id)["bot"]
         except ValueError:
@@ -2088,9 +2050,18 @@ class DashboardPage:
                 status_code=503,
             ) from None
         guard()
-        needle = unicodedata.normalize("NFKC", query).casefold()
         matches = []
-        candidates = ((query, members[query]),) if query in members else members.items()
+        account_ids = member_account_ids(members.values())
+        exact = [
+            uid
+            for uid, number in account_ids.items()
+            if number == needle and uid in members
+        ]
+        if needle in members and needle not in exact:
+            exact.append(needle)
+        candidates = (
+            ((uid, members[uid]) for uid in exact) if exact else members.items()
+        )
         for uid, member in candidates:
             peer = str(member.get("nimId", ""))
             if (
@@ -2111,14 +2082,25 @@ class DashboardPage:
                 str(member.get(field) or "").strip()
                 for field in ("groupMemberNick", "userNick", "userName", "name")
             ]
-            if query != uid and not any(
-                needle in unicodedata.normalize("NFKC", name).casefold()
-                for name in names
-                if name
+            if not exact and not any(
+                needle in self._lottery_search_key(name) for name in names if name
             ):
                 continue
-            name = clean_activity_text(next((name for name in names if name), uid))
-            matches.append({"member": uid, "peer": peer, "name": name})
+            matched_name = next(
+                (
+                    name
+                    for name in names
+                    if name and needle in self._lottery_search_key(name)
+                ),
+                None,
+            )
+            name = clean_activity_text(
+                matched_name or next((name for name in names if name), uid)
+            )
+            match = {"member": uid, "peer": peer, "name": name}
+            if uid in account_ids:
+                match["account_id"] = account_ids[uid]
+            matches.append(match)
             if len(matches) > 20:
                 raise ApiError("匹配超过20位，请输入更完整的名称", status_code=400)
         await self.authorize()
@@ -2139,13 +2121,20 @@ class DashboardPage:
         }
         packet_fields = {"total_amount", "packet_mode", "by_invites"}
         optional_fields = {
+            "draft_only",
+            "current_only",
             "remarks",
             "entry_phrase",
+            "entry_reply",
             "prize_tiers",
             "start_at",
+            "draw_at",
             "luckiest_bonus",
             "integer_packets",
             "draw_on_full",
+            "open_enrollment",
+            "reminder_minutes",
+            "settlement_hours",
             "reserved_members",
         }
         if (
@@ -2193,9 +2182,9 @@ class DashboardPage:
                 "invite_gate": 0,
             },
         )
-        for flag in ("integer_packets", "draw_on_full"):
+        for flag in ("integer_packets", "draw_on_full", "open_enrollment"):
             if flag in lottery and type(lottery[flag]) is not bool:
-                raise ApiError("整数元及满员开奖开关须为布尔值", status_code=400)
+                raise ApiError("抽奖开关须为布尔值", status_code=400)
         prize = self._activity_text(lottery["prize"], "奖品")
         contact = self._activity_text(lottery["contact"], "领奖联系人")
         remarks = (
@@ -2205,15 +2194,42 @@ class DashboardPage:
             if "remarks" in lottery
             else None
         )
+        entry_reply = None
+        if "entry_reply" in lottery:
+            value = lottery["entry_reply"]
+            if not isinstance(value, str):
+                raise ApiError("报名成功回复须为文字", status_code=400)
+            entry_reply = self._activity_text(
+                value.strip(), "报名成功回复", multiline=True
+            )
+            if entry_reply and not redact_reply(entry_reply).strip():
+                raise ApiError("报名成功回复须包含可显示的文字", status_code=400)
         start_at = lottery.get("start_at")
         if "start_at" in lottery:
             try:
-                parse_start_at(start_at, future=True)
+                parse_start_at(start_at, future=not lottery.get("current_only"))
             except ValueError as exc:
                 raise ApiError(str(exc), status_code=400) from None
             start_at = start_at.replace(" ", "T")
+        try:
+            requested_draw = parse_draw_at(lottery.get("draw_at", ""))
+            if lottery.get("draw_at") and requested_draw <= 0:
+                raise ValueError("开奖时间已过，请重新选择开奖日期和时间")
+        except ValueError as exc:
+            raise ApiError(str(exc), status_code=400) from None
         winners = self._bounded_int(lottery["winners"], 1, 100, "中奖人数")
         duration = self._bounded_int(lottery["duration_minutes"], 1, 10080, "倒计时")
+        if any(
+            flag in lottery and lottery[flag] is not True
+            for flag in ("draft_only", "current_only")
+        ) or {"draft_only", "current_only"} <= set(lottery):
+            raise ApiError("草稿保存参数无效", status_code=400)
+        interval = lottery.get("reminder_minutes", 0)
+        hours = lottery.get("settlement_hours", 8)
+        if type(hours) is not int or not 1 <= hours <= 24:
+            raise ValueError("自动结算时间必须为1至24小时的整数")
+        if type(interval) is not int or interval not in (0, 1, 3, 5):
+            raise ValueError("口令播报仅支持关闭或每1、3、5分钟")
         capacity = self._bounded_int(lottery["capacity"], 0, 10000, "参与上限")
         invite_gate = self._bounded_int(lottery["invite_gate"], 0, 10000, "邀请门槛")
         packet_mode = lottery.get("packet_mode", "prize")
@@ -2330,21 +2346,9 @@ class DashboardPage:
                     )
         except ValueError as exc:
             raise ApiError(str(exc), status_code=400) from None
-        if reserved_members and packet_mode != "tiered":
-            raise ApiError("指定档位成员仅支持分档拼手气", status_code=400)
-        if reserved_members and tiers is not None:
-            try:
-                validate_reserved_members(
-                    [{**reserved, "name": ""} for reserved in reserved_members],
-                    tiers,
-                )
-            except ValueError as exc:
-                raise ApiError(str(exc), status_code=400) from None
         if packet_mode != "prize":
             if not 1 <= capacity <= 100 or total_amount < capacity:
-                raise ApiError(
-                    "红包参加人数须为1至100，每人至少0.01元", status_code=400
-                )
+                raise ApiError("红包份数须为1至100，每份至少0.01元", status_code=400)
             winners = capacity
         elif capacity and winners > capacity:
             raise ApiError("中奖人数不能大于参与上限", status_code=400)
@@ -2436,15 +2440,160 @@ class DashboardPage:
                             "活动配置已被修改，请刷新后重新编辑", status_code=409
                         )
                     active = await db.fetchone(
-                        "SELECT 1 FROM lotteries WHERE account=? AND group_id=? "
+                        "SELECT * FROM lotteries WHERE account=? AND group_id=? "
                         "AND status IN ('scheduled','schedule_blocked','announcing','open',"
                         "'blocked','drawing','notice_unknown','result_unknown')",
                         (account, group),
                     )
+                    if lottery.get("draft_only") is True:
+                        # Draft writes must never target an existing round.
+                        active = None
+                    if lottery.get("current_only") is True:
+                        if active is None:
+                            raise ApiError("当前没有可修改的抽奖", status_code=409)
+                        if active["status"] not in {
+                            "scheduled",
+                            "schedule_blocked",
+                            "open",
+                            "blocked",
+                        }:
+                            raise ApiError(
+                                "抽奖正在开奖或回执未知，不能修改指定成员",
+                                status_code=409,
+                            )
+                        expected = active["reserved_members"]
+                        if (
+                            "draw_at" in lottery
+                            and requested_draw != active["fixed_ends"]
+                        ):
+                            raise ApiError("本期开奖时间已冻结", status_code=409)
+                        if resolved_reserved_members is None:
+                            raise ApiError("请提交本期指定成员名单", status_code=400)
+                        frozen = {
+                            "prize": active["prize"],
+                            "winners": active["winners"],
+                            "duration_minutes": active["duration"] // 60,
+                            "capacity": active["capacity"],
+                            "invite_gate": active["invite_gate"],
+                            "contact": active["contact"],
+                            "total_amount": f"{Decimal(active['total_amount']) / 100:.2f}",
+                            "packet_mode": active["packet_mode"],
+                            "by_invites": bool(active["by_invites"]),
+                            "remarks": active["remarks"],
+                            "entry_phrase": active["entry_phrase"],
+                            "entry_reply": active["entry_reply"],
+                            "start_at": active["start_at"],
+                            "luckiest_bonus": f"{Decimal(active['luckiest_bonus']) / 100:.2f}",
+                            "integer_packets": bool(active["integer_packets"]),
+                            "draw_on_full": bool(active["draw_on_full"]),
+                            "open_enrollment": bool(active["open_enrollment"]),
+                            "prize_tiers": [
+                                {
+                                    "amount": f"{Decimal(tier['amount']) / 100:.2f}",
+                                    "count": tier["count"],
+                                }
+                                for tier in json.loads(active["prize_tiers"])
+                            ],
+                        }
+                        submitted = {
+                            "prize": prize,
+                            "winners": winners,
+                            "duration_minutes": duration,
+                            "capacity": capacity,
+                            "invite_gate": invite_gate,
+                            "contact": contact,
+                            "total_amount": f"{amount:.2f}",
+                            "packet_mode": packet_mode,
+                            "by_invites": by_invites,
+                            "remarks": current["lottery"]["remarks"]
+                            if remarks is None
+                            else remarks,
+                            "entry_phrase": current["lottery"]["entry_phrase"]
+                            if entry_phrase is None
+                            else entry_phrase,
+                            "entry_reply": active["entry_reply"]
+                            if entry_reply is None
+                            else entry_reply,
+                            "start_at": current["lottery"]["start_at"]
+                            if start_at is None
+                            else start_at,
+                            "luckiest_bonus": current["lottery"]["luckiest_bonus"]
+                            if luckiest_bonus is None
+                            else f"{Decimal(luckiest_bonus) / 100:.2f}",
+                            "integer_packets": lottery.get(
+                                "integer_packets", current["lottery"]["integer_packets"]
+                            ),
+                            "draw_on_full": lottery.get(
+                                "draw_on_full", current["lottery"]["draw_on_full"]
+                            ),
+                            "open_enrollment": lottery.get(
+                                "open_enrollment", current["lottery"]["open_enrollment"]
+                            ),
+                            "prize_tiers": current["lottery"]["prize_tiers"]
+                            if tiers is None
+                            else [
+                                {
+                                    "amount": f"{Decimal(tier['amount']) / 100:.2f}",
+                                    "count": tier["count"],
+                                }
+                                for tier in tiers
+                            ],
+                        }
+                        if any(
+                            submitted.get(key) != value for key, value in frozen.items()
+                        ):
+                            raise ApiError(
+                                "本期只允许修改指定成员；其他活动参数保持冻结",
+                                status_code=409,
+                            )
+                        tiers = json.loads(active["prize_tiers"])
+                        validate_reserved_members(resolved_reserved_members, tiers)
+                        updated = await db.execute(
+                            "UPDATE lotteries SET reserved_members=? WHERE id=? "
+                            "AND account=? AND group_id=? AND reserved_members=? "
+                            "AND (status IN ('scheduled','schedule_blocked') OR "
+                            "(status='open' AND (draw_on_full=1 OR "
+                            "ends>(julianday('now')-2440587.5)*86400) "
+                            "AND (open_enrollment=1 OR capacity=0 OR "
+                            "(SELECT COUNT(*) FROM lottery_entries "
+                            "WHERE lottery=lotteries.id)<capacity)))",
+                            (
+                                json.dumps(
+                                    resolved_reserved_members, ensure_ascii=True
+                                ),
+                                active["id"],
+                                account,
+                                group,
+                                expected,
+                            ),
+                        )
+                        if not updated:
+                            raise ApiError(
+                                "报名已截止、已满或本期名单已变化，请刷新核对",
+                                status_code=409,
+                            )
+                        await self.authorize()
+                        result = await asyncio.to_thread(
+                            self._activity_snapshot,
+                            adapter,
+                            copy.deepcopy(config),
+                            group,
+                        )
+                        guard()
+                        return ok(result)
                     lottery_values = {
                         "prize": prize,
                         "winners": winners,
                         "duration_minutes": duration,
+                        "draw_at": lottery.get(
+                            "draw_at", current["lottery"]["draw_at"]
+                        ),
+                        "reminder_minutes": lottery.get(
+                            "reminder_minutes", current["lottery"]["reminder_minutes"]
+                        ),
+                        "settlement_hours": lottery.get(
+                            "settlement_hours", current["lottery"]["settlement_hours"]
+                        ),
                         "capacity": capacity,
                         "invite_gate": invite_gate,
                         "contact": contact,
@@ -2457,6 +2606,9 @@ class DashboardPage:
                         "entry_phrase": current["lottery"]["entry_phrase"]
                         if entry_phrase is None
                         else entry_phrase,
+                        "entry_reply": current["lottery"]["entry_reply"]
+                        if entry_reply is None
+                        else entry_reply,
                         "start_at": current["lottery"]["start_at"]
                         if start_at is None
                         else start_at,
@@ -2468,6 +2620,9 @@ class DashboardPage:
                         ),
                         "draw_on_full": lottery.get(
                             "draw_on_full", current["lottery"]["draw_on_full"]
+                        ),
+                        "open_enrollment": lottery.get(
+                            "open_enrollment", current["lottery"]["open_enrollment"]
                         ),
                         "prize_tiers": current["lottery"]["prize_tiers"]
                         if tiers is None
@@ -2506,12 +2661,70 @@ class DashboardPage:
                         }
                         for reserved in lottery_values["reserved_members"]
                     ]
+                    editing_reservations = bool(
+                        active
+                        and resolved_reservations
+                        != [
+                            {
+                                "member": reserved["member"],
+                                "peer": reserved["peer"],
+                                "name": reserved["name"],
+                                "amount": int(Decimal(reserved["amount"]) * 100),
+                            }
+                            for reserved in current["lottery"]["reserved_members"]
+                        ]
+                    )
+                    if (
+                        resolved_reservations
+                        and not (
+                            active["packet_mode"]
+                            if editing_reservations
+                            else packet_mode
+                        )
+                        == "tiered"
+                    ):
+                        raise ApiError("指定档位成员仅支持分档拼手气", status_code=400)
+                    if editing_reservations:
+                        if active["packet_mode"] != "tiered":
+                            raise ApiError(
+                                "当前活动不是分档拼手气，不能修改指定成员",
+                                status_code=409,
+                            )
+                        resolved_tiers = [
+                            {
+                                "amount": tier["amount"],
+                                "count": tier["count"],
+                            }
+                            for tier in json.loads(active["prize_tiers"])
+                        ]
+                    elif reserved_members and tiers is not None:
+                        validate_reserved_members(
+                            [{**reserved, "name": ""} for reserved in reserved_members],
+                            resolved_tiers,
+                        )
                     if "lottery" in body:
                         try:
+                            fixed_ends = parse_draw_at(lottery_values["draw_at"])
+                            if not active and fixed_ends:
+                                validate_draw_time(
+                                    fixed_ends,
+                                    parse_start_at(
+                                        lottery_values["start_at"], future=True
+                                    ),
+                                    lottery_values["draw_on_full"],
+                                )
                             validate_luckiest_bonus(
                                 int(Decimal(lottery_values["luckiest_bonus"]) * 100),
                                 packet_mode,
                             )
+                            if lottery_values["open_enrollment"] and (
+                                packet_mode != "tiered"
+                                or lottery_values["draw_on_full"]
+                                or by_invites
+                            ):
+                                raise ValueError(
+                                    "全群报名仅支持不设邀请门槛的定时分档抽奖"
+                                )
                             if packet_mode == "prize" and (
                                 lottery_values["integer_packets"]
                                 or lottery_values["draw_on_full"]
@@ -2525,17 +2738,33 @@ class DashboardPage:
                                 raise ValueError("整数元红包的额外奖励也须为整元")
                             if packet_mode != "prize":
                                 packet_plan(
-                                    total_amount,
-                                    capacity,
-                                    packet_mode,
+                                    active["total_amount"]
+                                    if editing_reservations
+                                    else total_amount,
+                                    active["capacity"]
+                                    if editing_reservations
+                                    else capacity,
+                                    active["packet_mode"]
+                                    if editing_reservations
+                                    else packet_mode,
                                     resolved_tiers,
                                     generate=False,
-                                    integer_packets=lottery_values["integer_packets"],
+                                    integer_packets=bool(active["integer_packets"])
+                                    if editing_reservations
+                                    else lottery_values["integer_packets"],
                                 )
                                 validate_reserved_members(
                                     resolved_reservations, resolved_tiers
                                 )
-                                if resolved_reservations and packet_mode != "tiered":
+                                if (
+                                    resolved_reservations
+                                    and (
+                                        active["packet_mode"]
+                                        if editing_reservations
+                                        else packet_mode
+                                    )
+                                    != "tiered"
+                                ):
                                     raise ValueError("指定档位成员仅支持分档拼手气")
                             elif resolved_tiers:
                                 raise ValueError("奖品抽奖不能设置红包金额档位")
@@ -2547,7 +2776,8 @@ class DashboardPage:
                         "lottery" in body
                         and active
                         and any(
-                            current["lottery"][key] != value
+                            key != "reserved_members"
+                            and current["lottery"][key] != value
                             for key, value in lottery_values.items()
                         )
                     ):
@@ -2555,40 +2785,112 @@ class DashboardPage:
                             "抽奖进行中，当前期参数已冻结；请结束后再修改",
                             status_code=409,
                         )
+                    if (
+                        active
+                        and active["status"]
+                        not in {
+                            "scheduled",
+                            "schedule_blocked",
+                            "announcing",
+                            "open",
+                            "blocked",
+                        }
+                        and lottery_values["reserved_members"]
+                        != current["lottery"]["reserved_members"]
+                    ):
+                        raise ApiError(
+                            "抽奖正在保存结果或结果回执未知，不能修改指定成员",
+                            status_code=409,
+                        )
                     if "lottery" in body:
-                        await db.execute(
-                            "INSERT OR IGNORE INTO lottery_settings(account,group_id) "
-                            "VALUES(?,?)",
-                            (account, group),
-                        )
-                        await db.execute(
-                            "UPDATE lottery_settings SET prize=?,winners=?,duration=?,"
-                            "capacity=?,invite_gate=?,contact=?,total_amount=?,packet_mode=?,"
-                            "by_invites=?,remarks=?,entry_phrase=?,prize_tiers=?,start_at=?,luckiest_bonus=?,"
-                            "integer_packets=?,draw_on_full=?,reserved_members=? "
-                            "WHERE account=? AND group_id=?",
-                            (
-                                prize,
-                                winners,
-                                duration * 60,
-                                capacity,
-                                invite_gate,
-                                contact,
-                                total_amount,
-                                packet_mode,
-                                int(by_invites),
-                                lottery_values["remarks"],
-                                lottery_values["entry_phrase"],
-                                json.dumps(resolved_tiers),
-                                lottery_values["start_at"],
-                                int(Decimal(lottery_values["luckiest_bonus"]) * 100),
-                                int(lottery_values["integer_packets"]),
-                                int(lottery_values["draw_on_full"]),
-                                json.dumps(resolved_reservations, ensure_ascii=True),
-                                account,
-                                group,
-                            ),
-                        )
+                        if (
+                            active
+                            and lottery_values["reserved_members"]
+                            != current["lottery"]["reserved_members"]
+                        ):
+                            frozen_tiers = json.loads(active["prize_tiers"])
+                            if active["packet_mode"] == "tiered":
+                                validate_reserved_members(
+                                    resolved_reservations, frozen_tiers
+                                )
+                            elif resolved_reservations:
+                                raise ApiError(
+                                    "当前活动不是分档拼手气，不能修改指定成员",
+                                    status_code=409,
+                                )
+                            updated = await db.execute(
+                                "UPDATE lotteries SET reserved_members=? WHERE id=? "
+                                "AND account=? AND group_id=? "
+                                "AND (status IN ('scheduled','schedule_blocked') OR "
+                                "(status='open' AND (draw_on_full=1 OR "
+                                "ends>(julianday('now')-2440587.5)*86400) "
+                                "AND (open_enrollment=1 OR capacity=0 OR "
+                                "(SELECT COUNT(*) FROM lottery_entries "
+                                "WHERE lottery=lotteries.id)<capacity)))",
+                                (
+                                    json.dumps(
+                                        resolved_reservations, ensure_ascii=True
+                                    ),
+                                    active["id"],
+                                    account,
+                                    group,
+                                ),
+                            )
+                            if not updated:
+                                raise ApiError(
+                                    "报名已截止、已满或活动状态已变化，指定成员未保存，请刷新核对",
+                                    status_code=409,
+                                )
+                        if not active or active["status"] in {
+                            "scheduled",
+                            "schedule_blocked",
+                            "open",
+                            "blocked",
+                        }:
+                            await db.execute(
+                                "INSERT OR IGNORE INTO lottery_settings(account,group_id) "
+                                "VALUES(?,?)",
+                                (account, group),
+                            )
+                        if not active or active["status"] == "open":
+                            await db.execute(
+                                "UPDATE lottery_settings SET fixed_ends=?,"
+                                "prize=?,winners=?,duration=?,reminder_minutes=?,settlement_hours=?,"
+                                "capacity=?,invite_gate=?,contact=?,total_amount=?,packet_mode=?,"
+                                "by_invites=?,remarks=?,entry_phrase=?,entry_reply=?,prize_tiers=?,start_at=?,luckiest_bonus=?,"
+                                "integer_packets=?,draw_on_full=?,open_enrollment=?,reserved_members=? "
+                                "WHERE account=? AND group_id=?",
+                                (
+                                    fixed_ends,
+                                    prize,
+                                    winners,
+                                    duration * 60,
+                                    lottery_values["reminder_minutes"],
+                                    lottery_values["settlement_hours"],
+                                    capacity,
+                                    invite_gate,
+                                    contact,
+                                    total_amount,
+                                    packet_mode,
+                                    int(by_invites),
+                                    lottery_values["remarks"],
+                                    lottery_values["entry_phrase"],
+                                    lottery_values["entry_reply"],
+                                    json.dumps(resolved_tiers),
+                                    lottery_values["start_at"],
+                                    int(
+                                        Decimal(lottery_values["luckiest_bonus"]) * 100
+                                    ),
+                                    int(lottery_values["integer_packets"]),
+                                    int(lottery_values["draw_on_full"]),
+                                    int(lottery_values["open_enrollment"]),
+                                    json.dumps(
+                                        resolved_reservations, ensure_ascii=True
+                                    ),
+                                    account,
+                                    group,
+                                ),
+                            )
                     if "invite_rate" in body:
                         await db.execute(
                             "INSERT INTO invite_rules(account,group_id,rate) VALUES(?,?,?) "
@@ -2601,6 +2903,36 @@ class DashboardPage:
                 )
                 guard()
                 return ok(result)
+
+    async def lottery_claims(self):
+        """Read published results and manual receipts in the selected group."""
+        from .lottery_claims import list_claims
+
+        service = await self.authorize()
+        bot_id = request.query.get("bot_id", "")
+        group = request.query.get("group_id", "")
+        selected = request.query.get("lottery_id", "")
+        try:
+            config = service.get_bot(bot_id)["bot"]
+        except ValueError:
+            raise ApiError("旺商聊实例不存在", status_code=404) from None
+        adapter = self._adapter(bot_id)
+        if not adapter or not group:
+            raise ApiError("请选择已上线的群聊", status_code=409)
+        guard = self._scope_guard(service, config, group, adapter)
+        guard()
+        try:
+            result = await list_claims(adapter, group, selected, guard)
+        except ProtocolError:
+            raise ApiError("未找到本群对应的领奖记录", status_code=404) from None
+        await self.authorize()
+        guard()
+        return ok(result)
+
+    async def reject_claim_write(self):
+        """Do not let older compiled pages mistake the generic fallback for a receipt."""
+        await self.authorize()
+        raise ApiError("领奖记录只读，活动到期自动结算。", status_code=405)
 
     async def lottery_control(self):
         """Control a saved round using explicit dashboard authority.
@@ -2840,18 +3172,30 @@ class DashboardPage:
                         "SELECT * FROM lotteries WHERE id=? AND account=? AND group_id=?",
                         (body["lottery_id"], adapter.account, group),
                     )
-                    if not row or row["status"] not in {
+                    if (
+                        not row
+                        or not current["current_lottery"]
+                        or (current["current_lottery"]["id"] != body["lottery_id"])
+                    ):
+                        raise ApiError("本期已变化，未取消其他活动", status_code=409)
+                    if row["status"] not in {
                         "scheduled",
                         "schedule_blocked",
                         "open",
                         "blocked",
                         "cancelled",
+                        "finished",
                     }:
                         raise ApiError(
-                            "活动已结束、正在开奖或回执不明，不能取消或重抽",
+                            {
+                                "drawing": "本期正在开奖，不能取消",
+                                "announcing": "正在发送活动公告，请稍后核对",
+                                "notice_unknown": "活动公告回执不明，不能取消",
+                                "result_unknown": "开奖结果回执不明，不能取消或重抽",
+                            }.get(row["status"], "当前活动状态不允许取消"),
                             status_code=409,
                         )
-                    changed = row["status"] != "cancelled"
+                    changed = row["status"] not in {"cancelled", "finished"}
                     if changed:
                         await db.execute(
                             "UPDATE lotteries SET status='cancelled',unclaimed_amount=CASE "
@@ -2859,6 +3203,8 @@ class DashboardPage:
                             (row["id"],),
                         )
                 result = "活动已取消；未分配金额记未支出，不自动付款或退款。"
+                if row["status"] == "finished":
+                    result = "本期已开奖，无需取消。"
                 if changed and row["status"] in {"open", "blocked"}:
                     await adapter.send_reply_text(
                         group,
@@ -3140,12 +3486,17 @@ class DashboardPage:
             "by_invites": False,
             "remarks": "",
             "entry_phrase": "参与抽奖",
+            "entry_reply": "",
             "prize_tiers": [],
             "reserved_members": [],
             "start_at": "",
+            "draw_at": "",
             "luckiest_bonus": "0.00",
             "integer_packets": False,
             "draw_on_full": False,
+            "open_enrollment": False,
+            "reminder_minutes": 0,
+            "settlement_hours": 8,
         }
         invitation = {
             "rate": "0.00",
@@ -3184,6 +3535,17 @@ class DashboardPage:
                                 "prize": row["prize"],
                                 "winners": row["winners"],
                                 "duration_minutes": row["duration"] // 60,
+                                "draw_at": datetime.fromtimestamp(
+                                    row["fixed_ends"], BEIJING
+                                ).strftime("%Y-%m-%dT%H:%M:%S")
+                                if "fixed_ends" in row.keys() and row["fixed_ends"]
+                                else "",
+                                "reminder_minutes": row["reminder_minutes"]
+                                if "reminder_minutes" in row.keys()
+                                else 0,
+                                "settlement_hours": row["settlement_hours"]
+                                if "settlement_hours" in row.keys()
+                                else 8,
                                 "capacity": row["capacity"],
                                 "invite_gate": row["invite_gate"],
                                 "contact": row["contact"],
@@ -3213,9 +3575,15 @@ class DashboardPage:
                                 "draw_on_full": bool(row["draw_on_full"])
                                 if "draw_on_full" in row.keys()
                                 else False,
+                                "open_enrollment": bool(row["open_enrollment"])
+                                if "open_enrollment" in row.keys()
+                                else False,
                                 "entry_phrase": row["entry_phrase"]
                                 if "entry_phrase" in row.keys()
                                 else DEFAULT_ENTRY_PHRASE,
+                                "entry_reply": row["entry_reply"]
+                                if "entry_reply" in row.keys()
+                                else "",
                                 "prize_tiers": [
                                     {
                                         "amount": f"{Decimal(tier['amount']) / 100:.2f}",
@@ -3331,7 +3699,31 @@ class DashboardPage:
                                 )
                             }
                             packet_columns = set(row.keys())
-                            for flag in ("integer_packets", "draw_on_full"):
+                            current["fixed_ends"] = (
+                                row["fixed_ends"]
+                                if "fixed_ends" in packet_columns
+                                else 0
+                            )
+                            current["entry_reply"] = (
+                                row["entry_reply"]
+                                if "entry_reply" in packet_columns
+                                else ""
+                            )
+                            current["settlement_hours"] = (
+                                row["settlement_hours"]
+                                if "settlement_hours" in packet_columns
+                                else 8
+                            )
+                            current["reminder_minutes"] = (
+                                row["reminder_minutes"]
+                                if "reminder_minutes" in packet_columns
+                                else 0
+                            )
+                            for flag in (
+                                "integer_packets",
+                                "draw_on_full",
+                                "open_enrollment",
+                            ):
                                 current[flag] = (
                                     bool(row[flag]) if flag in packet_columns else False
                                 )
@@ -3354,6 +3746,16 @@ class DashboardPage:
                                         for tier in json.loads(row["prize_tiers"])
                                     ],
                                 )
+                            if "reserved_members" in packet_columns:
+                                current["reserved_members"] = [
+                                    {
+                                        "member": reserved["member"],
+                                        "peer": reserved["peer"],
+                                        "name": reserved["name"],
+                                        "amount": f"{Decimal(reserved['amount']) / 100:.2f}",
+                                    }
+                                    for reserved in json.loads(row["reserved_members"])
+                                ]
                             if {
                                 "total_amount",
                                 "packet_mode",

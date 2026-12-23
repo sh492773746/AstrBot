@@ -12,36 +12,56 @@ from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from astrbot.api import logger
+from astrbot.core.platform.sources.wangshangliao.actions import ActionRequest
 from astrbot.core.platform.sources.wangshangliao.database import (
     AsyncDatabase,
     account_guard,
 )
+from astrbot.core.platform.sources.wangshangliao.directory import member_account_ids
 from astrbot.core.platform.sources.wangshangliao.event import is_managed_account
+from astrbot.core.platform.sources.wangshangliao.policy import authorize_action
 from astrbot.core.platform.sources.wangshangliao.storage import instance_dir
 from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
 
-from .activity_store import database
+from .activity_store import DUE_CLAIMS, database, settle_claims
+from .lottery_claims import claim_command
 from .lottery_rules import (
     DEFAULT_ENTRY_PHRASE,
     PACKET_LABELS,
+    credit_tier_amount,
+    matches_entry_phrase,
     packet_plan,
     validate_entry_phrase,
     validate_luckiest_bonus,
     validate_reserved_members,
 )
-from .lottery_time import START_GRACE_SECONDS, beijing_time, parse_start_at
+from .lottery_time import (
+    START_GRACE_SECONDS,
+    beijing_time,
+    parse_start_at,
+    settlement_text,
+    validate_draw_time,
+)
 from .observability import record
 from .policy import require_group_admin
 
-PUBLIC_COMMANDS = {
+LOTTERY_SEND_WINDOW_SECONDS = 90
+LOTTERY_ROSTER_INTERVAL_SECONDS = 2 * 60 * 60
+
+LOTTERY_PUBLIC_COMMANDS = {
+    "我要领奖",
     "参加抽奖",
+    "抽奖口令",
     "抽奖状态",
+}
+PUBLIC_COMMANDS = LOTTERY_PUBLIC_COMMANDS | {
     "我的邀请",
     "邀请奖励",
     "我的邀请明细",
     "邀请统计说明",
 }
-ADMIN_COMMANDS = {
+LOTTERY_ADMIN_COMMANDS = {
     "抽奖奖励",
     "中奖人数",
     "抽奖倒计时",
@@ -55,6 +75,8 @@ ADMIN_COMMANDS = {
     "中奖名单",
     "抽奖记录",
     "抽奖设置",
+}
+ADMIN_COMMANDS = LOTTERY_ADMIN_COMMANDS | {
     "设置邀请奖励",
     "开启邀请统计",
     "暂停邀请统计",
@@ -64,6 +86,26 @@ ADMIN_COMMANDS = {
     "邀请记录",
     "邀请统计",
 }
+
+
+async def prepare_command_recall(event, command: str) -> None:
+    """Keep lottery replies independent of cleanup for the sender's command.
+
+    Args:
+        event: Native group event before command dispatch.
+        command: Canonical command, including resolved custom entry phrases.
+    """
+    action = command.partition(" ")[0]
+    if action in LOTTERY_PUBLIC_COMMANDS or action in LOTTERY_ADMIN_COMMANDS:
+        event.set_extra("wsl_lottery_reply", True)
+    if action == "抽奖口令":
+        event.set_extra("wsl_lottery_hint", True)
+    elif action not in {"参加抽奖", "我要领奖"}:
+        from astrbot.core.platform.sources.wangshangliao.reply_recall import (
+            schedule_command,
+        )
+
+        await schedule_command(event)
 
 
 def clean(value, limit=128, *, multiline=False):
@@ -119,7 +161,7 @@ class GroupActivities:
         if event.is_private_chat():
             return ""
         text = getattr(event, "message_str", "").strip()
-        if not text or len(text) > 33:
+        if not text or len(text) > 128:
             return ""
         adapter, group = event.platform, event.get_group_id()
         key = (adapter.config["id"], adapter.account, group)
@@ -143,7 +185,7 @@ class GroupActivities:
             self.entry_phrases[key] = (now + 30, phrase)
         else:
             phrase = cached[1]
-        return "参加抽奖" if text == phrase else ""
+        return "参加抽奖" if matches_entry_phrase(text, phrase) else ""
 
     @staticmethod
     def invitation_tracking_notice(rule):
@@ -273,12 +315,14 @@ class GroupActivities:
         ):
             raise ProtocolError("activity_proactive_not_authorized")
 
-    async def roster(self, adapter, group):
+    async def roster(self, adapter, group, *, signup_uid=None, recheck=False):
         """Return a complete, uniquely mapped current membership snapshot.
 
         Args:
             adapter: Authenticated native adapter.
             group: Enabled business group ID.
+            signup_uid: Entrant whose current transport binding must match.
+            recheck: Revalidate a multipart publication after its initial fresh check.
 
         Returns:
             Members indexed by business UID.
@@ -288,7 +332,27 @@ class GroupActivities:
         """
         self.authorize(adapter, group)
         account = adapter.account
-        page = await adapter.get_moderation_members(group)
+        if (signup_uid or recheck) and getattr(
+            adapter, "supports_signup_snapshot", False
+        ) is True:
+            page = await adapter.get_moderation_members(group, max_age=1)
+            self.authorize(adapter, group)
+            if adapter.account != account:
+                raise ProtocolError("activity_roster_incomplete")
+            if (
+                signup_uid
+                and page.get("complete")
+                and not any(
+                    str(item.get("userId")) == signup_uid
+                    and item.get("accountState") == "ACCOUNT_STATE_GOOD"
+                    and str(item.get("nimId"))
+                    == adapter.members.get(group, {}).get(signup_uid)
+                    for item in page.get("groupMemberInfo", [])
+                )
+            ):
+                page = await adapter.get_moderation_members(group)
+        else:
+            page = await adapter.get_moderation_members(group)
         self.authorize(adapter, group)
         if adapter.account != account or not page.get("complete"):
             raise ProtocolError("activity_roster_incomplete")
@@ -330,7 +394,7 @@ class GroupActivities:
             Plain command result; no cash payout is performed.
         """
         adapter = event.platform
-        if action in {"参加抽奖", "立即开奖"} and test_window is None:
+        if action in {"参加抽奖", "抽奖口令", "立即开奖"} and test_window is None:
             fixture = getattr(adapter, "_lottery_test_fixture", None)
             if fixture and group == "1459282":
                 test_window = fixture[1]
@@ -352,7 +416,7 @@ class GroupActivities:
             not authorized or not (event.is_private_chat() or group_management)
         ):
             return "无权限"
-        if action == "参加抽奖" and event.is_private_chat():
+        if action in {"参加抽奖", "抽奖口令"} and event.is_private_chat():
             return "请在活动群发送“参加抽奖”。"
         db_guard = account_guard(
             adapter,
@@ -366,6 +430,12 @@ class GroupActivities:
                 test_window=test_window,
             ),
         )
+        if action == "我要领奖":
+            db_guard()
+            if precondition is not None:
+                await precondition()
+            db_guard()
+            return await claim_command(self, event, group, argument, db_guard)
         async with self.lock(adapter, group):
             db_guard()
             if precondition is not None:
@@ -374,6 +444,7 @@ class GroupActivities:
             self.authorize(adapter, group)
             if action in {
                 "参加抽奖",
+                "抽奖口令",
                 "抽奖状态",
                 "我的邀请",
                 "邀请奖励",
@@ -535,8 +606,7 @@ class GroupActivities:
                         f"lottery-cancel/{adapter.account}/{row['id']}",
                         "⚠️ 本次抽奖已取消。"
                         + (
-                            f"\n未领取退回（未支出）：{Decimal(row['total_amount']) / 100:.2f} 元。"
-                            "\n仅记录未支出，不代表已发生真实扣款或退款。"
+                            f"\n本期{Decimal(row['total_amount']) / 100:.2f}元红包未发放。"
                             if row["packet_mode"] != "prize"
                             and row["packet_amounts"] != "[]"
                             else ""
@@ -569,12 +639,14 @@ class GroupActivities:
             Bounded text, without disclosing other members' balances publicly.
         """
         adapter, uid = event.platform, str(event.get_sender_id())
-        if action == "参加抽奖" and test_window is None:
+        if action in {"参加抽奖", "抽奖口令"} and test_window is None:
             fixture = getattr(adapter, "_lottery_test_fixture", None)
             if fixture and group == "1459282":
                 test_window = fixture[1]
         test_entrant = (
-            test_window is not None and action == "参加抽奖" and uid == "23691273"
+            test_window is not None
+            and action in {"参加抽奖", "抽奖口令"}
+            and uid == "23691273"
         )
         test_lottery = ""
 
@@ -631,14 +703,22 @@ class GroupActivities:
                 if settings["packet_mode"] != "prize"
                 else ""
             )
+            timing = (
+                f"开奖：报满{settings['capacity']}人"
+                if settings["draw_on_full"]
+                else f"开奖：{beijing_time(settings['fixed_ends'])}"
+                if settings["fixed_ends"]
+                else f"倒计时：{settings['duration'] // 60} 分钟"
+            )
             return (
                 f"下期抽奖设置\n奖品：{settings['prize'] or '未设置'}\n"
                 f"{money}\n"
-                f"中奖人数：{settings['winners']}\n倒计时：{settings['duration'] // 60} 分钟\n"
-                f"参与上限：{settings['capacity'] or '不限'}\n"
+                f"中奖人数：{settings['winners']}\n{timing}\n"
+                f"参与上限：{'不限' if settings['open_enrollment'] else settings['capacity'] or '不限'}\n"
                 f"邀请门槛：{settings['invite_gate']} 人\n"
                 f"领奖联系人：{settings['contact'] or '未设置'}"
                 f"\n报名口令：{settings['entry_phrase']}"
+                f"\n报名成功回复：{settings['entry_reply'] or '默认'}"
                 + (
                     f"\n人气王额外奖励：{Decimal(settings['luckiest_bonus']) / 100:.2f} 元"
                     "（红包最高者；并列随机选1人，不占原奖池）"
@@ -659,7 +739,28 @@ class GroupActivities:
         async with AsyncDatabase(
             lambda: database(adapter), write=False, guard=db_guard
         ) as db:
-            if action == "中奖名单" and argument:
+            if action == "抽奖口令":
+                # Never advertise a draft, a scheduled round or an expired phrase.
+                row = await db.fetchone(
+                    "SELECT rowid AS number,* FROM lotteries WHERE account=? AND group_id=? "
+                    "AND status='open' ORDER BY rowid DESC LIMIT 1",
+                    (adapter.account, group),
+                )
+                if not row or (not row["draw_on_full"] and time.time() >= row["ends"]):
+                    return "当前没有开放报名的抽奖。"
+                phrase = row["entry_phrase"]
+                if not matches_entry_phrase(getattr(event, "message_str", ""), phrase):
+                    if not row["open_enrollment"] and row["capacity"]:
+                        entries = await db.fetchone(
+                            "SELECT COUNT(*) FROM lottery_entries WHERE lottery=?",
+                            (row["id"],),
+                        )
+                        if entries[0] >= row["capacity"]:
+                            return "本次报名名额已满。"
+                    return f"抽奖规则关键词是：{phrase}\n（此条消息不算参与抽奖成功）"
+                # A matching phrase still goes through every entry check.
+                action = "参加抽奖"
+            elif action == "中奖名单" and argument:
                 if not re.fullmatch(r"[1-9][0-9]{0,9}", argument):
                     return "格式：中奖名单 <抽奖期数>；不填查询最新一期。"
                 row = await db.fetchone(
@@ -673,19 +774,29 @@ class GroupActivities:
                     "ORDER BY rowid DESC LIMIT 1",
                     (adapter.account, group),
                 )
-            rule = await db.fetchone(
-                "SELECT * FROM invite_rules WHERE account=? AND group_id=?",
-                (adapter.account, group),
-            )
-            own = await db.fetchone(
-                "SELECT COUNT(*),COALESCE(SUM(c.amount),0),"
-                "COALESCE(SUM(CASE WHEN s.left_at=0 THEN 1 ELSE 0 END),0),"
-                "COALESCE(SUM(CASE WHEN s.left_at>0 THEN 1 ELSE 0 END),0) "
-                "FROM invite_credits c LEFT JOIN invite_seen s "
-                "ON s.account=c.account AND s.group_id=c.group_id AND s.member=c.member "
-                "WHERE c.account=? AND c.group_id=? AND c.inviter=?",
-                (adapter.account, group, uid),
-            )
+            rule = None
+            own = (0, 0, 0, 0)
+            if action == "参加抽奖":
+                if row and row["by_invites"]:
+                    own = await db.fetchone(
+                        "SELECT COUNT(*) FROM invite_credits "
+                        "WHERE account=? AND group_id=? AND inviter=?",
+                        (adapter.account, group, uid),
+                    )
+            else:
+                rule = await db.fetchone(
+                    "SELECT * FROM invite_rules WHERE account=? AND group_id=?",
+                    (adapter.account, group),
+                )
+                own = await db.fetchone(
+                    "SELECT COUNT(*),COALESCE(SUM(c.amount),0),"
+                    "COALESCE(SUM(CASE WHEN s.left_at=0 THEN 1 ELSE 0 END),0),"
+                    "COALESCE(SUM(CASE WHEN s.left_at>0 THEN 1 ELSE 0 END),0) "
+                    "FROM invite_credits c LEFT JOIN invite_seen s "
+                    "ON s.account=c.account AND s.group_id=c.group_id AND s.member=c.member "
+                    "WHERE c.account=? AND c.group_id=? AND c.inviter=?",
+                    (adapter.account, group, uid),
+                )
             own_invitees = ()
             if action == "我的邀请明细":
                 own_invitees = await db.fetchall(
@@ -866,16 +977,31 @@ class GroupActivities:
             winners = json.loads(row["results"])
             if row["status"] not in {"finished", "result_unknown"}:
                 return "尚未开奖。"
-            return self.result_text(row, winners)[0]
-        async with AsyncDatabase(
-            lambda: database(adapter), write=False, guard=db_guard
-        ) as db:
-            count = (
-                await db.fetchone(
-                    "SELECT COUNT(*) FROM lottery_entries WHERE lottery=?", (row["id"],)
-                )
-            )[0]
+            settlement = ""
+            if row["status"] == "finished" and winners:
+                async with AsyncDatabase(
+                    lambda: database(adapter), guard=db_guard
+                ) as db:
+                    claim = await db.fetchone(
+                        "SELECT c.published,a.completed FROM lottery_claim_rounds c "
+                        "LEFT JOIN lottery_claim_archives a ON a.lottery=c.lottery "
+                        "WHERE c.lottery=?",
+                        (row["id"],),
+                    )
+                if claim:
+                    deadline = claim["published"] + row["settlement_hours"] * 3600
+                    settlement = settlement_text(deadline, claim["completed"])
+            return self.result_text(row, winners, settlement=settlement)[0]
         if action == "抽奖状态":
+            async with AsyncDatabase(
+                lambda: database(adapter), write=False, guard=db_guard
+            ) as db:
+                count = (
+                    await db.fetchone(
+                        "SELECT COUNT(*) FROM lottery_entries WHERE lottery=?",
+                        (row["id"],),
+                    )
+                )[0]
             now = time.time()
             labels = {
                 "scheduled": "待定时发布，尚未开放报名",
@@ -908,7 +1034,7 @@ class GroupActivities:
                     if row["draw_on_full"]
                     else f"剩余：{max(0, int(row['ends'] - now))} 秒\n"
                 )
-                + f"领奖联系人：{row['contact']}"
+                + f"领奖请联系{row['contact']}"
                 f"\n报名口令：{row['entry_phrase']}"
                 + (
                     f"\n人气王额外奖励：{Decimal(row['luckiest_bonus']) / 100:.2f} 元"
@@ -927,7 +1053,7 @@ class GroupActivities:
                     else ""
                 )
                 + (
-                    f"\n未领取退回（未支出）：{Decimal(row['unclaimed_amount']) / 100:.2f} 元"
+                    f"\n剩余红包：{Decimal(row['unclaimed_amount']) / 100:.2f} 元"
                     if row["packet_mode"] != "prize"
                     and row["packet_amounts"] != "[]"
                     and row["status"]
@@ -943,7 +1069,7 @@ class GroupActivities:
             return "当前没有开放报名的抽奖。"
         phrase = row["entry_phrase"]
         entered = getattr(event, "message_str", DEFAULT_ENTRY_PHRASE).strip()
-        if entered != phrase and not (
+        if not matches_entry_phrase(entered, phrase) and not (
             phrase == DEFAULT_ENTRY_PHRASE
             and entered
             in {"参加抽奖", "/参加抽奖", "参与抽奖", "/" + DEFAULT_ENTRY_PHRASE}
@@ -964,7 +1090,9 @@ class GroupActivities:
             and stamp / 1000 >= row["ends"]
         ):
             return "报名消息已过期，请在活动期间重新发送“参加抽奖”。"
-        members = await self.roster(adapter, group)
+        members = await self.roster(
+            adapter, group, signup_uid=None if test_window is not None else uid
+        )
         member = members.get(uid)
         if not member or member.get("accountState") != "ACCOUNT_STATE_GOOD":
             return "成员身份未确认，不能参加抽奖。"
@@ -1016,7 +1144,11 @@ class GroupActivities:
                     "SELECT COUNT(*) FROM lottery_entries WHERE lottery=?", (row["id"],)
                 )
             )[0]
-            if row["capacity"] and count >= row["capacity"]:
+            if (
+                not row["open_enrollment"]
+                and row["capacity"]
+                and count >= row["capacity"]
+            ):
                 return "本次报名名额已满。"
             if row["by_invites"] and own[0] < row["invite_gate"]:
                 return f"本次需有效邀请{row['invite_gate']}人；你当前为{own[0]}人。"
@@ -1034,11 +1166,16 @@ class GroupActivities:
                     ),
                 )
             )
-        event.set_extra("wsl_lottery_entry_result", True)
-        return (
-            self.announcement_text(row, ends=row["ends"])
-            + f"\n\n已参与人数：{count + 1}"
-            + f"\n{display_name + '，' if display_name else ''}参加抽奖成功。"
+        reply = row["entry_reply"].strip().replace("{人数}", str(count + 1))
+        if reply:
+            event.set_extra("wsl_lottery_entry_reply", reply)
+        event.set_extra(
+            "wsl_lottery_entry_result",
+            (uid, str(member["nimId"]), display_name or "群友", count + 1),
+        )
+        return reply or (
+            f"已参与人数：{count + 1}\n"
+            f"{display_name + '，' if display_name else ''}参加抽奖成功。"
         )
 
     async def start(self, event, group, *, test_window=None):
@@ -1154,11 +1291,22 @@ class GroupActivities:
             try:
                 phrase = validate_entry_phrase(settings["entry_phrase"])
                 starts = parse_start_at(settings["start_at"], future=True)
+                fixed_ends = settings["fixed_ends"]
+                validate_draw_time(fixed_ends, starts, settings["draw_on_full"])
+                if fixed_ends and test_window is not None:
+                    raise ValueError("受控短时验收不支持固定开奖时间")
                 validate_luckiest_bonus(
                     settings["luckiest_bonus"], settings["packet_mode"]
                 )
                 if settings["integer_packets"] and settings["luckiest_bonus"] % 100:
                     raise ValueError("整数元红包的额外奖励也须为整元")
+                if settings["open_enrollment"] and (
+                    settings["packet_mode"] != "tiered"
+                    or settings["draw_on_full"]
+                    or settings["by_invites"]
+                    or test_window is not None
+                ):
+                    raise ValueError("全群报名仅支持不设邀请门槛的定时分档抽奖")
                 if starts and test_window is not None:
                     return "受控短时验收不创建跨窗口定时抽奖。"
                 tiers = json.loads(settings["prize_tiers"])
@@ -1207,8 +1355,8 @@ class GroupActivities:
                     "INSERT INTO lotteries(id,command,account,group_id,owner,session,owner_name,"
                     "prize,winners,duration,capacity,invite_gate,contact,status,ends,created,"
                     "total_amount,packet_mode,by_invites,remarks,packet_amounts,entry_phrase,prize_tiers,"
-                    "reserved_members,start_at,starts,luckiest_bonus,integer_packets,draw_on_full,control_actor)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "reserved_members,start_at,starts,luckiest_bonus,integer_packets,draw_on_full,control_actor,open_enrollment,reminder_minutes,settlement_hours,entry_reply,fixed_ends)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         identifier,
                         command,
@@ -1226,7 +1374,8 @@ class GroupActivities:
                         "scheduled" if starts else "announcing",
                         0
                         if settings["draw_on_full"]
-                        else (starts or time.time()) + settings["duration"],
+                        else fixed_ends
+                        or (starts or time.time()) + settings["duration"],
                         time.time(),
                         settings["total_amount"],
                         settings["packet_mode"],
@@ -1242,6 +1391,11 @@ class GroupActivities:
                         settings["integer_packets"],
                         settings["draw_on_full"],
                         control_actor,
+                        settings["open_enrollment"],
+                        settings["reminder_minutes"] if test_window is None else 0,
+                        settings["settlement_hours"],
+                        settings["entry_reply"],
+                        fixed_ends,
                     ),
                 )
             )
@@ -1251,6 +1405,8 @@ class GroupActivities:
                 + (
                     f"报满{settings['capacity']}人后公布，无倒计时。"
                     if settings["draw_on_full"]
+                    else f"{beijing_time(fixed_ends)}统一开奖。"
+                    if fixed_ends
                     else f"发布成功后{settings['duration'] // 60}分钟统一开奖。"
                 )
                 + "到时重新核对权限；尚未发布，不接受报名。"
@@ -1258,7 +1414,10 @@ class GroupActivities:
         async with AsyncDatabase(lambda: database(adapter), guard=db_guard) as db:
             row = await db.fetchone("SELECT * FROM lotteries WHERE id=?", (identifier,))
         return await self.announce(
-            adapter, row, test_window=test_window, precondition=precondition
+            adapter,
+            row,
+            test_window=test_window,
+            precondition=precondition,
         )
 
     @staticmethod
@@ -1270,10 +1429,14 @@ class GroupActivities:
             ends: Exact public draw time; ignored for full-capacity draws.
 
         Returns:
-            Plain activity text shared by publication and successful entry replies.
+            Plain activity text shared by publication and periodic reminders.
         """
         phrase = settings["entry_phrase"]
         tiers = json.loads(settings["prize_tiers"])
+        credit = credit_tier_amount(settings)
+        open_enrollment = (
+            "open_enrollment" in settings.keys() and settings["open_enrollment"]
+        )
         packet = (
             f"{PACKET_LABELS[settings['packet_mode']]}红包："
             + (
@@ -1282,7 +1445,11 @@ class GroupActivities:
                 else f"{Decimal(settings['total_amount']) / 100:.2f}元"
             )
             + f"｜{settings['capacity']}份"
-            + ("｜每份整数元" if settings["integer_packets"] else "")
+            + (
+                "｜每份整数元"
+                if settings["integer_packets"] and settings["packet_mode"] != "tiered"
+                else ""
+            )
             + "\n"
             if settings["packet_mode"] != "prize"
             else f"中奖名额：{settings['winners']}人\n"
@@ -1310,28 +1477,33 @@ class GroupActivities:
             + (
                 f"开奖：报满{settings['capacity']}人后公布。\n"
                 if settings["draw_on_full"]
+                else f"开奖：{beijing_time(ends)}。\n"
+                if open_enrollment
                 else f"开奖：{beijing_time(ends)}，满员也不提前开奖。\n"
             )
             + gate
             + f"群内发送“{phrase}”即可报名。\n"
+            + ("本群成员均可报名，人数不限。\n" if open_enrollment else "")
             + (
-                "固定金额："
+                "奖品："
                 + "、".join(
-                    f"{tier['count']}份×{Decimal(tier['amount']) / 100:.2f}元"
+                    f"{Decimal(tier['amount']) / 100:f}元"
+                    + ("彩金" if tier["amount"] == credit else "")
+                    + f"×{tier['count']}份"
                     for tier in tiers
                 )
-                + "；其余份额随机分配，固定份额也可能未领取。\n"
+                + ("。\n" if open_enrollment else "；其余红包金额随机。\n")
                 if settings["packet_mode"] == "tiered"
                 else ""
             )
-            + (f"领奖联系人：{settings['contact']}")
+            + f"领奖请联系{settings['contact']}"
             + (
-                f"\n活动备注：\n{clean(settings['remarks'], 500, multiline=True)}"
+                f"\n{clean(settings['remarks'], 500, multiline=True)}"
                 if settings["remarks"]
                 else ""
             )
             + (
-                "\n未领取金额退回（未支出），不重新分摊。"
+                "\n没抽完的红包不再分给其他人。"
                 if settings["packet_mode"] != "prize" and not settings["draw_on_full"]
                 else ""
             )
@@ -1350,6 +1522,7 @@ class GroupActivities:
             A human-readable publication outcome.
         """
         group, identifier = settings["group_id"], settings["id"]
+        fixed_ends = settings["fixed_ends"]
         amounts = json.loads(settings["packet_amounts"])
 
         def authorize():
@@ -1366,9 +1539,14 @@ class GroupActivities:
             )
 
         db_guard = account_guard(adapter, authorize)
-        text = self.announcement_text(settings, ends=time.time() + settings["duration"])
+        text = self.announcement_text(
+            settings, ends=fixed_ends or time.time() + settings["duration"]
+        )
         status = "unknown"
         try:
+            if fixed_ends and fixed_ends <= time.time():
+                status = "expired"
+                return "固定开奖时间已过，未发布。"
             db_guard()
             status = await adapter.send_reply_text(
                 group,
@@ -1382,16 +1560,21 @@ class GroupActivities:
             async with AsyncDatabase(lambda: database(adapter), write=True) as db:
                 updated = await db.execute(
                     "UPDATE lotteries SET status=?,error=?,ends=?,"
-                    "unclaimed_amount=? WHERE id=? AND status='announcing'",
+                    "unclaimed_amount=?,reminder_at=? WHERE id=? AND status='announcing'",
                     (
-                        "open" if status == "accepted" else "notice_unknown",
+                        "open"
+                        if status == "accepted"
+                        else "cancelled"
+                        if status == "expired"
+                        else "notice_unknown",
                         "" if status == "accepted" else status,
                         0
                         if settings["draw_on_full"]
-                        else time.time() + settings["duration"],
+                        else fixed_ends or time.time() + settings["duration"],
                         settings["total_amount"]
                         if amounts and status != "accepted"
                         else 0,
+                        time.time(),
                         identifier,
                     ),
                 )
@@ -1403,11 +1586,144 @@ class GroupActivities:
             + (
                 f"报满{settings['capacity']}人后开奖。群通知已受理；"
                 if settings["draw_on_full"]
+                else f"{beijing_time(fixed_ends)}开奖。群通知已受理；"
+                if fixed_ends
                 else f"{settings['duration'] // 60} 分钟后开奖。群通知已受理；"
             )
             + "发送“抽奖状态”可查询进度。"
             if status == "accepted"
             else "群通知未确认，报名未开启；不会重复发送。"
+        )
+
+    @staticmethod
+    def _append_entry_mentions(text, entries, members):
+        """Bind signup names to current group peers, using UTF-16 message offsets."""
+        if not entries:
+            return text, []
+        header = f"\n已参与人数：{len(entries)}"
+        parts = [text, header]
+        units = len((text + header).encode("utf-16-le")) // 2
+        mentions = []
+        line_bytes = 0
+        seen = set()
+        for entry in entries:
+            uid, peer = entry["member"], entry["peer"]
+            if (
+                not uid
+                or not isinstance(peer, str)
+                or members.get(uid) != peer
+                or not re.fullmatch(r"[1-9][0-9]{0,9}", peer)
+                or int(peer) > 0xFFFFFFFF
+                or peer in seen
+            ):
+                continue
+            seen.add(peer)
+            nick = clean(entry["name"] or "", 48).replace("@", "＠")
+            normalized = unicodedata.normalize("NFKC", nick)
+            if normalized.isdecimal():
+                normalized = str(int(normalized))
+            if not nick or normalized in {uid, peer}:
+                nick = "群友"
+            # Keep each line within the mobile segment budget even for long names.
+            token = f"@{nick} "
+            if len(mentions) % 4 == 0 or line_bytes + len(token.encode()) > 460:
+                parts.append("\n")
+                units += 1
+                line_bytes = 0
+            line_bytes += len(token.encode())
+            end = units + len(token.encode("utf-16-le")) // 2
+            mentions.append(
+                {"uid": int(peer), "nick": nick, "start": units, "end": end}
+            )
+            parts.append(token)
+            units = end
+        return "".join(parts), mentions
+
+    async def remind_entry(self, adapter, row):
+        """Claim a single reminder under the group lock, skipping missed intervals."""
+        minutes = row["reminder_minutes"]
+        now = time.time()
+        if minutes not in (1, 3, 5):
+            return
+        interval = minutes * 60
+        previous = row["reminder_at"]
+        if previous + interval > now or not row["draw_on_full"] and now >= row["ends"]:
+            return
+        # Anchor to the previous slot, not each delayed scheduler wake-up.
+        slot = previous + ((now - previous) // interval) * interval if previous else now
+        # On upgrade the last five-minute reminder already included the roster.
+        # For a new draw, reminder_at initially holds the opening notice time.
+        roster_at = row["roster_reminder_at"] or previous or slot
+        roster_due = (
+            minutes == 5 and slot - roster_at >= LOTTERY_ROSTER_INTERVAL_SECONDS
+        )
+        # Reject stale sends even when a reminder is split into multiple messages.
+        deadline = min(
+            now + LOTTERY_SEND_WINDOW_SECONDS, now + interval - 10, slot + interval
+        )
+        if not row["draw_on_full"]:
+            deadline = min(deadline, row["ends"])
+        group = row["group_id"]
+
+        def authorize():
+            if time.time() >= deadline:
+                raise ProtocolError("lottery_closed")
+            self.authorize(adapter, group, row["owner"], row["session"], posting=True)
+
+        guard = account_guard(adapter, authorize)
+        async with AsyncDatabase(
+            lambda: database(adapter), write=True, guard=guard
+        ) as db:
+            claimed = await db.execute(
+                "UPDATE lotteries SET reminder_at=?,roster_reminder_at=? "
+                "WHERE id=? AND account=? AND group_id=? "
+                "AND status='open' AND reminder_at=? AND reminder_minutes=? "
+                "AND (draw_on_full=1 OR ends>?) "
+                "AND (open_enrollment=1 OR capacity=0 OR "
+                "(SELECT COUNT(*) FROM lottery_entries WHERE lottery=lotteries.id)<capacity)",
+                (
+                    slot,
+                    slot if roster_due else roster_at,
+                    row["id"],
+                    adapter.account,
+                    group,
+                    previous,
+                    minutes,
+                    now,
+                ),
+            )
+            if not claimed:
+                return
+            entries = []
+            if roster_due:
+                entries = await db.fetchall(
+                    "SELECT member,peer,name FROM lottery_entries "
+                    "WHERE lottery=? ORDER BY joined,rowid",
+                    (row["id"],),
+                )
+        guard()
+        text, mentions = self._append_entry_mentions(
+            self.announcement_text(row, ends=row["ends"]),
+            entries,
+            getattr(adapter, "members", {}).get(group, {}),
+        )
+        status = await adapter.send_reply_text(
+            group,
+            f"lottery-reminder/{adapter.account}/{row['id']}/{int(slot)}",
+            text,
+            mentions=mentions or None,
+            proactive=True,
+            auto_recall=False,
+            authorize=guard,
+        )
+        record(
+            adapter,
+            "lottery_reminder",
+            status,
+            str(row["id"]),
+            group=group,
+            failed=status != "accepted",
+            aggregate=False,
         )
 
     async def publish_scheduled(self, adapter, row):
@@ -1439,6 +1755,8 @@ class GroupActivities:
             error = str(exc)
         except Exception:
             error = "scheduled_start_verification_failed"
+        if row["fixed_ends"] and row["fixed_ends"] <= time.time():
+            error = "scheduled_draw_missed"
         async with AsyncDatabase(
             lambda: database(adapter), write=True, guard=guard
         ) as db:
@@ -1448,7 +1766,9 @@ class GroupActivities:
                 (
                     "schedule_blocked" if error else "announcing",
                     error,
-                    0 if row["draw_on_full"] else time.time() + row["duration"],
+                    0
+                    if row["draw_on_full"]
+                    else row["fixed_ends"] or time.time() + row["duration"],
                     row["id"],
                     adapter.account,
                 ),
@@ -1467,12 +1787,13 @@ class GroupActivities:
             return
         await self.announce(adapter, row)
 
-    def result_text(self, row, winners):
+    def result_text(self, row, winners, *, settlement=""):
         """Render frozen activity terms, results and native mention spans.
 
         Args:
             row: Frozen lottery record.
             winners: Persisted winner identities and names.
+            settlement: Beijing deadline or actual settlement for a published round.
 
         Returns:
             Display text and transport mention spans.
@@ -1482,12 +1803,25 @@ class GroupActivities:
         if mode in {"lucky", "tiered"}:
             winners = sorted(winners, key=lambda winner: winner["amount"], reverse=True)
         chance = len(winners) / row["total"] * 100 if row["total"] else 0
-        lines = [
-            clean(row["prize"]),
-            "活动类型：关键词抽奖"
-            + (f"（{PACKET_LABELS[mode]}）" if mode in PACKET_LABELS else ""),
-            f"参与关键词：{clean(row.get('entry_phrase') or DEFAULT_ENTRY_PHRASE)}",
-        ]
+        # Keep the claim instructions in the first mobile segment. Build all
+        # mention offsets below from the complete prefix, in UTF-16 units.
+        lines = []
+        if settlement:
+            lines.extend(
+                [
+                    f"第{row['number']}期 · 开奖结果",
+                    settlement,
+                    f"请用中奖账号在群里发送「我要领奖 {row['number']}」。",
+                ]
+            )
+        lines.extend(
+            [
+                clean(row["prize"]),
+                "活动类型：关键词抽奖"
+                + (f"（{PACKET_LABELS[mode]}）" if mode in PACKET_LABELS else ""),
+                f"参与关键词：{clean(row.get('entry_phrase') or DEFAULT_ENTRY_PHRASE)}",
+            ]
+        )
         starts = row.get("starts") or row.get("created")
         ends = row.get("ends", 0)
         if starts is not None:
@@ -1497,11 +1831,13 @@ class GroupActivities:
         elif ends:
             lines.append(f"定时开奖：{beijing_time(ends)}")
         lines.extend(["距离结束：已开奖", "奖品列表："])
+        credit = credit_tier_amount(row) if mode == "tiered" else None
         if mode == "tiered":
             tiers = json.loads(row.get("prize_tiers", "[]"))
             for tier in sorted(tiers, key=lambda tier: tier["amount"], reverse=True):
                 amount = f"{Decimal(tier['amount']) / 100:.2f}".rstrip("0").rstrip(".")
-                lines.append(f"{amount}元现金红包 × {tier['count']}")
+                label = "彩金" if tier["amount"] == credit else "现金红包"
+                lines.append(f"{amount}元{label} × {tier['count']}")
             remaining = row.get("capacity", 0) - sum(tier["count"] for tier in tiers)
             if remaining > 0:
                 lines.append(f"随机红包 × {remaining}")
@@ -1529,49 +1865,59 @@ class GroupActivities:
         )
         text = "\n".join(lines) + "\n"
         mentions = []
+        units = len(text.encode("utf-16-le")) // 2
+        winner_lines = []
         for winner in winners:
             nick = clean(winner.get("name") or "", 48)
             normalized = unicodedata.normalize("NFKC", nick)
             if normalized.isdecimal():
                 normalized = str(int(normalized))
-            if nick and normalized not in {str(winner["uid"]), str(winner["peer"])}:
-                start = len(text.encode("utf-16-le")) // 2
-                text += f"@{nick} "
+            number = winner.get("account_id", "")
+            internal = {str(winner["uid"]), str(winner["peer"])}
+            if not isinstance(number, str) or not re.fullmatch(r"[0-9]{1,20}", number):
+                number = ""
+            elif not int(number) or str(int(number)) in internal:
+                number = ""
+            if nick and normalized not in internal | {number}:
+                line = f"@{nick} "
                 mentions.append(
                     {
                         "uid": int(winner["peer"]),
                         "nick": nick,
-                        "start": start,
-                        "end": len(text.encode("utf-16-le")) // 2,
+                        "start": units,
+                        "end": units + len(line.encode("utf-16-le")) // 2,
                     }
                 )
             else:
-                text += "未获取昵称 "
+                line = "" if number else "未获取昵称 "
+            if number:
+                line += f"旺商号：{number} · "
             if "amount" in winner:
                 amount = f"{Decimal(winner['amount']) / 100:.2f}".rstrip("0").rstrip(
                     "."
                 )
-            text += (
-                f"获得奖品：{amount}元现金红包\n"
-                if "amount" in winner
-                else f"获得奖品：{clean(row['prize'])}\n"
-            )
+                label = "彩金" if winner["amount"] == credit else "现金红包"
+                line += f"获得奖品：{amount}元{label}\n"
+            else:
+                line += f"获得奖品：{clean(row['prize'])}\n"
             if winner.get("bonus_amount"):
-                text += (
+                line += (
                     f"   人气王额外奖励：{Decimal(winner['bonus_amount']) / 100:.2f} 元；"
                     f"合计：{Decimal(winner['amount'] + winner['bonus_amount']) / 100:.2f} 元（待发放）\n"
                 )
+            winner_lines.append(line)
+            units += len(line.encode("utf-16-le")) // 2
+        text += "".join(winner_lines)
         if (
             row.get("packet_mode") != "prize"
             and row.get("packet_amounts", "[]") != "[]"
         ):
             allocated = sum(winner["amount"] for winner in winners)
             text += (
-                f"\n红包共{row['capacity']}份，本期分配{len(winners)}份"
-                f"（待发放）：{Decimal(allocated) / 100:.2f} 元\n"
-                f"未领取{row['capacity'] - len(winners)}份，"
-                f"退回（未支出）：{Decimal(row['unclaimed_amount']) / 100:.2f} 元\n"
-                "仅为分配与未支出记录，不代表已真实付款或退款。\n"
+                f"\n共{row['capacity']}份红包，抽出{len(winners)}份，"
+                f"待发放{Decimal(allocated) / 100:.2f}元。\n"
+                f"剩余{row['capacity'] - len(winners)}份，"
+                f"共{Decimal(row['unclaimed_amount']) / 100:.2f}元。\n"
             )
         if row.get("luckiest_bonus"):
             bonus = sum(winner.get("bonus_amount", 0) for winner in winners)
@@ -1582,10 +1928,10 @@ class GroupActivities:
                 f"额外奖励未支出：{Decimal(row['luckiest_bonus'] - bonus) / 100:.2f} 元\n"
             )
         if row.get("remarks"):
-            text += f"\n活动备注：\n{clean(row['remarks'], 500, multiline=True)}\n"
-        text += f"\n联系 {clean(row['contact'])} 领取奖品。"
+            text += f"\n{clean(row['remarks'], 500, multiline=True)}\n"
+        text += f"\n领奖请联系{clean(row['contact'])}。"
         if mode in PACKET_LABELS:
-            text += "\n以上红包均待发放，由领奖联系人核实发放。"
+            text += "核对后发放。"
         return text, mentions
 
     async def draw(self, adapter, identifier, *, test_window=None):
@@ -1626,7 +1972,9 @@ class GroupActivities:
         async with AsyncDatabase(
             lambda: database(adapter), write=False, guard=db_guard
         ) as db:
-            row = await db.fetchone("SELECT * FROM lotteries WHERE id=?", (identifier,))
+            row = await db.fetchone(
+                "SELECT rowid AS number,* FROM lotteries WHERE id=?", (identifier,)
+            )
         if (
             not row
             or row["status"] != "open"
@@ -1663,11 +2011,13 @@ class GroupActivities:
         self.authorize(adapter, group, row["owner"], row["session"], posting=True)
         if adapter.config.get("_open_integrated") and row["owner"] not in members:
             raise ProtocolError("activity_owner_revoked")
+        account_ids = member_account_ids(members.values())
         async with AsyncDatabase(
             lambda: database(adapter), write=True, guard=db_guard
         ) as db:
             current = await db.fetchone(
-                "SELECT status,ends FROM lotteries WHERE id=?", (identifier,)
+                "SELECT status,ends,reserved_members FROM lotteries WHERE id=?",
+                (identifier,),
             )
             if not current or current["status"] != "open":
                 return "开奖已处理，不重复抽取。"
@@ -1731,7 +2081,7 @@ class GroupActivities:
             if row["packet_mode"] == "tiered":
                 try:
                     tiers = json.loads(row["prize_tiers"])
-                    reserved_members = json.loads(row["reserved_members"])
+                    reserved_members = json.loads(current["reserved_members"])
                     packet_plan(
                         row["total_amount"],
                         row["capacity"],
@@ -1756,29 +2106,17 @@ class GroupActivities:
                 raise ProtocolError("lottery_bonus_invalid") from None
             random = secrets.SystemRandom()
             reserved_winners = []
+            released_amounts = []
             if reserved_members:
                 valid_by_member = {entry["uid"]: entry for entry in valid}
-                missing = [
-                    reserved
-                    for reserved in reserved_members
-                    if reserved["member"] not in valid_by_member
-                    or valid_by_member[reserved["member"]]["peer"] != reserved["peer"]
-                ]
-                if missing:
-                    await db.execute(
-                        "UPDATE lotteries SET status='blocked',"
-                        "error='lottery_reserved_member_unavailable' "
-                        "WHERE id=? AND status='open'",
-                        (identifier,),
-                    )
-                    names = "、".join(
-                        reserved["name"] or reserved["member"]
-                        for reserved in missing[:3]
-                    )
-                    return f"指定成员未有效报名或身份已变化：{names}。已暂停开奖，请管理员核对。"
-                reserved_winners = [
-                    valid_by_member[reserved["member"]] for reserved in reserved_members
-                ]
+                for reserved in reserved_members:
+                    entrant = valid_by_member.get(reserved["member"])
+                    if entrant is None or entrant["peer"] != reserved["peer"]:
+                        released_amounts.append(reserved["amount"])
+                        continue
+                    entrant["amount"] = reserved["amount"]
+                    entrant["reserved"] = True
+                    reserved_winners.append(entrant)
             winner_count = (
                 min(row["capacity"], len(valid))
                 if row["packet_mode"] != "prize" and fixed_packets
@@ -1794,16 +2132,21 @@ class GroupActivities:
                 remaining_candidates, winner_count - len(reserved_winners)
             )
             random.shuffle(winners)
+            for winner in winners:
+                if winner["uid"] in account_ids:
+                    winner["account_id"] = account_ids[winner["uid"]]
             unclaimed = 0
             if row["packet_mode"] != "prize" and fixed_packets:
-                winner_by_member = {winner["uid"]: winner for winner in winners}
                 remaining_amounts = list(fixed_amounts)
-                for reserved in reserved_members:
-                    try:
-                        remaining_amounts.remove(reserved["amount"])
-                    except ValueError:
-                        raise ProtocolError("lottery_amount_invalid") from None
-                    winner_by_member[reserved["member"]]["amount"] = reserved["amount"]
+                for winner in reserved_winners:
+                    remaining_amounts.remove(winner["amount"])
+                # Even a partially filled draw offers released tiers to random
+                # entrants first. Never pay twice or redivide a frozen packet.
+                if released_amounts:
+                    for amount in released_amounts:
+                        remaining_amounts.remove(amount)
+                    random.shuffle(released_amounts)
+                    remaining_amounts = released_amounts + remaining_amounts
                 unassigned = [winner for winner in winners if "amount" not in winner]
                 for winner, amount in zip(
                     unassigned, remaining_amounts[: len(unassigned)], strict=True
@@ -1848,18 +2191,32 @@ class GroupActivities:
                 )
             )
         frozen = dict(row)
+        frozen["reserved_members"] = current["reserved_members"]
         frozen["total"] = len(valid)
         frozen["unclaimed_amount"] = unclaimed
-        text, mentions = self.result_text(frozen, winners)
+        claimable = bool(
+            winners and test_window is None and adapter.config.get("_open_integrated")
+        )
+        settlement = ""
+        if claimable:
+            # The authoritative clock starts only after the platform accepts this post.
+            settlement = settlement_text(time.time() + row["settlement_hours"] * 3600)
+        text, mentions = self.result_text(frozen, winners, settlement=settlement)
         status = "unknown"
 
+        checked_owner = False
+
         async def authorize_post():
+            nonlocal checked_owner
             db_guard()
             if adapter.config.get("_open_integrated"):
-                current_members = await self.roster(adapter, group)
+                current_members = await self.roster(
+                    adapter, group, recheck=checked_owner
+                )
                 db_guard()
                 if row["owner"] not in current_members:
                     raise ProtocolError("activity_owner_revoked")
+                checked_owner = True
 
         try:
             db_guard()
@@ -1883,13 +2240,100 @@ class GroupActivities:
                         identifier,
                     ),
                 )
+                if updated and status == "accepted" and claimable:
+                    await db.execute(
+                        "INSERT INTO lottery_claim_rounds(lottery,published,notice) "
+                        "VALUES(?,?,'chat_only')",
+                        (identifier, time.time()),
+                    )
         if not updated:
             return "本期抽奖状态已变化，未重新发布结果；请查询“抽奖状态”。"
+        if status == "accepted" and claimable:
+            # The draw is final. A notice failure must never reopen or replay it.
+            await self._publish_result_notice(
+                adapter,
+                group,
+                identifier,
+                self._result_notice_text(text, frozen["number"], settlement),
+                authorize_post,
+            )
         return (
             "已开奖，统一中奖名单已受理。"
             if status == "accepted"
             else "中奖结果已保存，通知未确认；不会重新抽取。"
         )
+
+    @staticmethod
+    def _result_notice_text(text, number, settlement):
+        """Keep full results in chat and never truncate a winner list mid-entry."""
+        if len(text) <= 2000:
+            return text
+        return (
+            f"第{number}期 · 开奖结果\n{settlement}\n"
+            "名单较长，完整结果已发至本群。\n"
+            f"中奖本人请发送「我要领奖 {number}」，联系发奖人核对原账号。"
+        )
+
+    @staticmethod
+    async def _publish_result_notice(adapter, group, identifier, text, authorize):
+        """Publish a notice once, after the chat receipt is durable.
+
+        Args:
+            adapter: Original receiving account.
+            group: Authorized business group.
+            identifier: Frozen draw identifier used for idempotency.
+            text: Public result or a short reference to the complete list.
+            authorize: Revalidate the current owner and group before submission.
+        """
+        try:
+            authorize_action(adapter.config, group, "announce")
+        except ProtocolError:
+            return
+        state = "unknown"
+        try:
+            async with AsyncDatabase(lambda: database(adapter), write=True) as db:
+                claimed = await db.execute(
+                    "UPDATE lottery_claim_rounds SET notice='sending' "
+                    "WHERE lottery=? AND notice='chat_only'",
+                    (identifier,),
+                )
+            if not claimed:
+                return
+        except Exception:
+            logger.warning("Lottery notice could not be reserved; not submitted")
+            return
+        try:
+            request = ActionRequest.bind(
+                adapter,
+                f"lottery-notice/{adapter.account}/{identifier}",
+                "announce",
+                int(group),
+                text=text,
+            )
+            receipt = await adapter.execute_action(request, authorize=authorize)
+            if isinstance(receipt, dict) and receipt.get("status") in (
+                "verified",
+                "accepted",
+                "rejected",
+            ):
+                state = receipt["status"]
+        except Exception:
+            logger.warning("Lottery result notice not confirmed; no automatic retry")
+        finally:
+            record(
+                adapter,
+                "lottery_notice",
+                state,
+                identifier,
+                group=group,
+                failed=state not in {"accepted", "verified"},
+                aggregate=False,
+            )
+            async with AsyncDatabase(lambda: database(adapter), write=True) as db:
+                await db.execute(
+                    "UPDATE lottery_claim_rounds SET notice=? WHERE lottery=? AND notice='sending'",
+                    (state, identifier),
+                )
 
     def sync_invitation_presence(
         self,
@@ -2386,6 +2830,21 @@ class GroupActivities:
                 "AND tracking_enabled=1",
                 (adapter.account,),
             )
+            due_claims = await db.fetchall(DUE_CLAIMS, (adapter.account, time.time()))
+        for claim in due_claims:
+            if not still_active():
+                return
+            try:
+                async with AsyncDatabase(
+                    lambda: database(adapter), write=True, guard=db_guard
+                ) as db:
+                    await db.call(
+                        settle_claims, adapter.account, claim["id"], time.time()
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Lottery auto-settlement deferred: %s", type(exc).__name__
+                )
         for row in rows:
             group = row["group_id"]
             try:
@@ -2422,15 +2881,25 @@ class GroupActivities:
                         async with AsyncDatabase(
                             lambda: database(adapter), write=True, guard=db_guard
                         ) as db:
-                            (
-                                await db.execute(
-                                    "UPDATE lotteries SET status=?,unclaimed_amount=CASE "
-                                    "WHEN ?='notice_unknown' AND packet_amounts!='[]' "
-                                    "THEN total_amount ELSE unclaimed_amount END "
-                                    "WHERE id=? AND status=?",
-                                    (status, status, row["id"], row["status"]),
-                                )
+                            updated = await db.execute(
+                                "UPDATE lotteries SET status=?,unclaimed_amount=CASE "
+                                "WHEN ?='notice_unknown' AND packet_amounts!='[]' "
+                                "THEN total_amount ELSE unclaimed_amount END "
+                                "WHERE id=? AND status=?",
+                                (status, status, row["id"], row["status"]),
                             )
+                            if (
+                                updated
+                                and status == "finished"
+                                and json.loads(row["results"])
+                                and adapter.config.get("_open_integrated")
+                                and not row["prize"].startswith("WSL_TEST_")
+                            ):
+                                await db.execute(
+                                    "INSERT OR IGNORE INTO lottery_claim_rounds(lottery,published,notice) "
+                                    "VALUES(?,?,'chat_only')",
+                                    (row["id"], time.time()),
+                                )
                         record(
                             adapter,
                             "lottery_recovery",
@@ -2450,8 +2919,24 @@ class GroupActivities:
                             )
                         if entered[0] >= row["capacity"]:
                             await self.draw(adapter, row["id"])
+                            continue
                     elif row["ends"] <= time.time():
                         await self.draw(adapter, row["id"])
+                        continue
+                    if row["status"] == "open" and row["reminder_minutes"]:
+                        try:
+                            await self.remind_entry(adapter, row)
+                        except Exception as exc:
+                            # A reminder failure must never block the draw.
+                            record(
+                                adapter,
+                                "lottery_reminder",
+                                "failed",
+                                str(row["id"]),
+                                group=group,
+                                failed=True,
+                                error=type(exc).__name__,
+                            )
                 except Exception as exc:
                     if not still_active():
                         return

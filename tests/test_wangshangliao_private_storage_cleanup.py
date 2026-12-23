@@ -3,28 +3,17 @@
 import inspect
 import json
 import sqlite3
-import time
 from contextlib import closing
-from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
-from astrbot.builtin_stars.wangshangliao_moderation.ai_plans import AIPlans
-from astrbot.builtin_stars.wangshangliao_moderation.conversation_profiles import (
-    DEFAULT,
-    ConversationProfiles,
-)
-from astrbot.builtin_stars.wangshangliao_moderation.knowledge_store import (
-    KnowledgeStore,
-)
 from astrbot.builtin_stars.wangshangliao_moderation.open_store import (
     DEFAULT_RULES,
-    OpenError,
     OpenStore,
 )
 from scripts.cleanup_wsl_private import (
     INTERACTION_TABLES,
+    KNOWLEDGE_TRIGGERS,
     PRIVATE_TABLES,
     cleanup,
     main,
@@ -67,101 +56,19 @@ def accounting(tmp_path):
     store.import_group("99", "5", DEFAULT_RULES, ["1"], "offline")
     tenant = store.tenant("99", "5")
     store.native_role("99", "5", tenant["epoch"], "GROUP_ROLE_ADMIN")
-    plans = AIPlans(store)
-    service = SimpleNamespace(
-        store=store,
-        context=SimpleNamespace(),
-        integrated=False,
-        model={},
-        resolve_model=lambda _: {"model": "offline", "api_key": "never-send"},
-    )
-    profiles = ConversationProfiles(service)
-    return store, plans, profiles
+    return store
 
 
 def test_fresh_and_reopened_stores_never_create_private_tables(accounting):
-    store, plans, _ = accounting
+    store = accounting
     assert not set(PRIVATE_TABLES) & snapshot(store.path).keys()
     assert "support_owner" not in inspect.signature(store.activate).parameters
-    assert "guidance_trial" not in inspect.signature(plans.reserve).parameters
-    for name in ("queue_notices", "claim_notice", "finish_notice"):
-        assert not hasattr(plans, name)
-    assert "notices" not in plans.status()
-    AIPlans(OpenStore(store.path.parent))
+    OpenStore(store.path.parent)
+    assert not any(name.startswith("ai_") for name in snapshot(store.path))
     assert not set(PRIVATE_TABLES) & snapshot(store.path).keys()
     assert {"actor_bindings", "account_labels", "membership_notices"} <= snapshot(
         store.path
     ).keys()
-
-
-@pytest.mark.parametrize("kind", ["consultation", "admin_guidance", "private", None])
-def test_private_profiles_are_rejected_before_storage(accounting, monkeypatch, kind):
-    store, _, profiles = accounting
-    connect = Mock(side_effect=AssertionError("no storage for a retired profile"))
-    monkeypatch.setattr(store, "connect", connect)
-    with pytest.raises(OpenError, match="ai_profile_invalid"):
-        profiles.resolve(kind)
-    with pytest.raises(OpenError, match="ai_profile_invalid"):
-        profiles.save(kind, "", "", 0, DEFAULT, "offline")
-    connect.assert_not_called()
-
-
-def test_group_profile_bindings_limits_inventory_and_cas_remain(accounting):
-    store, _, profiles = accounting
-    profiles.save(
-        "group",
-        "",
-        "",
-        0,
-        {**DEFAULT, "max_tokens": 4096, "history_turns": 20},
-        "offline",
-        rebind=True,
-    )
-    with store.connect(write=True) as db:
-        db.execute(
-            "INSERT INTO ai_profiles VALUES('consultation','99','',1,'NOT JSON')"
-        )
-        db.execute(
-            "INSERT INTO ai_profiles VALUES('admin_guidance','','',1,'NOT JSON')"
-        )
-    default = profiles.resolve("group")
-    assert default["parameters"]["max_completion_tokens"] == 512
-    assert default["history_turns"] == 12
-    assert [row["kind"] for row in profiles.rows()] == ["group"]
-    assert profiles.inventory() == {"configs": [], "personas": []}
-    tenant = store.tenant("99", "5")
-    profiles.save(
-        "group",
-        "99",
-        "5",
-        0,
-        {**DEFAULT, "max_tokens": 120},
-        "1",
-        tenant_version=tenant["version"],
-    )
-    assert profiles.resolve("group", "99", "5")["parameters"] == {
-        "max_completion_tokens": 120
-    }
-    with pytest.raises(OpenError, match="ai_profile_changed"):
-        profiles.save(
-            "group",
-            "99",
-            "5",
-            0,
-            DEFAULT,
-            "1",
-            tenant_version=tenant["version"],
-        )
-    profiles.save(
-        "group",
-        "99",
-        "5",
-        1,
-        None,
-        "1",
-        tenant_version=tenant["version"],
-    )
-    assert profiles.resolve("group", "99", "5")["parameters"] == default["parameters"]
 
 
 def test_activation_has_no_support_import_or_side_effect(tmp_path):
@@ -177,118 +84,8 @@ def test_activation_has_no_support_import_or_side_effect(tmp_path):
     assert not set(PRIVATE_TABLES) & snapshot(store.path).keys()
 
 
-def test_group_billing_reserve_settle_quota_and_unknown_hold_survive(accounting):
-    store, plans, _ = accounting
-    model = {
-        "model": "offline",
-        "base_url": "https://offline.invalid",
-        "api_key": "fake",
-    }
-    payload = {
-        "model": "offline",
-        "max_completion_tokens": 128,
-        "messages": [{"role": "user", "content": "group question"}],
-    }
-    plans.configure(1, "offline", "offline", "1000", "offline")
-    plans.configure_price(
-        store.model_binding(model),
-        "offline",
-        0,
-        {
-            "input_per_million": "0.1",
-            "output_per_million": "0.2",
-            "multiplier": "1",
-            "credit_cny": "1",
-            "input_ceiling": 10000,
-            "output_ceiling": 1024,
-            "all_output_billed_in_limit": True,
-            "evidence": "offline test",
-        },
-        "offline",
-    )
-    tenant = store.tenant("99", "5")
-    pool = plans.snapshot("nim/1001", "1")
-    plans.bind(
-        "99",
-        "5",
-        "1",
-        "nim/1001",
-        0,
-        tenant["version"],
-        pool["version"],
-        "1",
-        guard=lambda: None,
-    )
-    with store.connect(write=True) as db:
-        db.execute(
-            "INSERT INTO group_ai VALUES('99','5',1,?,'',0,'')",
-            (json.dumps({"enabled": True, "daily_limit": 2}),),
-        )
-    now = time.time()
-    quote = plans.quote(model, payload)
-    plans.reserve(
-        "nim/1001",
-        "1",
-        "settled-group",
-        quote,
-        "99",
-        "5",
-        payer_version=1,
-        group_version=1,
-        now=now,
-    )
-    plans.dispatched("settled-group", quote, payload)
-    plans.settle(
-        "settled-group",
-        quote,
-        {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-    )
-    plans.finish("settled-group", "completed")
-    plans.reserve(
-        "nim/1001",
-        "1",
-        "unknown-group",
-        quote,
-        "99",
-        "5",
-        payer_version=1,
-        group_version=1,
-        now=now + 61,
-    )
-    plans.finish("unknown-group", "unknown")
-    with store.connect(write=True) as db:
-        db.execute("CREATE TABLE chat_history(account,sender,messages,updated)")
-        db.execute("INSERT INTO chat_history VALUES('99','nim/1001','private',0)")
-    before = snapshot(store.path, exclude=("chat_history",))
-    targets = [("open", store.path)]
-    preview = cleanup(targets)
-    cleanup(targets, apply=True, offline=True, expect_digest=preview["digest"])
-    assert snapshot(store.path) == before
-    reopened = AIPlans(OpenStore(store.path.parent))
-    assert reopened.snapshot("nim/1001", "1", now=now + 122)["used"] == 2
-    assert reopened.group_pool("99", "5")["uid"] == "1"
-    with pytest.raises(OpenError, match="group_quota"):
-        reopened.reserve(
-            "nim/1001",
-            "1",
-            "over-quota",
-            quote,
-            "99",
-            "5",
-            payer_version=1,
-            group_version=1,
-            now=now + 122,
-        )
-    reopened.prune(now=now + 100 * 86400)
-    with store.connect() as db:
-        unknown = db.execute(
-            "SELECT state,charged_micro FROM ai_charges WHERE request='unknown-group'"
-        ).fetchone()
-    assert tuple(unknown) == ("unknown", quote["reserved_micro"])
-
-
 def test_private_capability_removed_without_touching_group_confirmations(accounting):
-    store, _, _ = accounting
+    store = accounting
     with store.connect(write=True) as db:
         db.executemany(
             "INSERT INTO capabilities(digest,kind) VALUES(?,?)",
@@ -311,15 +108,13 @@ def test_private_capability_removed_without_touching_group_confirmations(account
 
 
 def test_maintenance_does_not_access_private_storage(accounting, monkeypatch):
-    store, plans, _ = accounting
+    store = accounting
     with store.connect(write=True) as db:
         db.execute("CREATE TABLE chat_history(account,sender,messages,updated)")
         db.execute("INSERT INTO chat_history VALUES('99','nim/1001','old',0)")
     legacy = snapshot(store.path)["chat_history"]
     store.prune(now=1)
-    plans.prune(now=1)
     assert snapshot(store.path)["chat_history"] == legacy
-    assert "guidance_trial" not in inspect.getsource(AIPlans)
     assert "chat_history" not in inspect.getsource(OpenStore)
 
 
@@ -342,9 +137,16 @@ def test_private_origin_requires_exact_platform_and_message_type(origin, match):
 
 
 def test_preview_apply_is_exact_idempotent_and_preserves_accounting(accounting):
-    store, plans, profiles = accounting
-    profiles.save("group", "", "", 0, DEFAULT, "offline")
+    store = accounting
     with store.connect(write=True) as db:
+        # Simulate an upgraded database without installing the retired services.
+        db.execute("CREATE TABLE ai_profiles(kind,account,group_id,version,selection)")
+        db.execute("INSERT INTO ai_profiles VALUES('group','','',1,'offline')")
+        db.execute("CREATE TABLE ai_pools(pool,uid,principal,version)")
+        db.execute("CREATE TABLE ai_subscriptions(id,pool,plan,start,end,amount,balance,version,actor)")
+        db.execute("CREATE TABLE ai_charges(request,pool,period,day,month,account,"
+                   "group_id,uid,principal,binding,price_version,reserved_micro,"
+                   "charged_micro,state,created)")
         for table, columns in PRIVATE_TABLES.items():
             ordered = sorted(columns)
             definition = ",".join(f'"{column}" TEXT' for column in ordered)
@@ -399,11 +201,10 @@ def test_preview_apply_is_exact_idempotent_and_preserves_accounting(accounting):
             row[0] for row in db.execute("SELECT kind FROM ai_profiles ORDER BY kind")
         ] == ["future_kind", "group"]
     assert cleanup(targets)["databases"][0]["actions"] == []
-    profiles.resolve("group")
-    AIPlans(OpenStore(store.path.parent))
+    OpenStore(store.path.parent)
     assert snapshot(store.path, exclude=("ai_profiles",)) == before
     # Maintenance no longer queries removed guidance/private history tables.
-    plans.prune(now=100 * 86400)
+    store.prune(now=100 * 86400)
     with store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM ai_charges").fetchone()[0] == 3
 
@@ -710,9 +511,17 @@ def test_friend_approval_requires_exact_filename_and_matching_preview(
 
 @pytest.fixture
 def legacy_knowledge(accounting):
-    store, _, _ = accounting
-    KnowledgeStore(store)
+    store = accounting
     with store.connect(write=True) as db:
+        db.execute("CREATE TABLE knowledge_entries(id INTEGER PRIMARY KEY,kind,owner,"
+                   "account,group_id,title,body,bytes,created,updated)")
+        db.execute("CREATE TABLE knowledge_spaces(kind,owner,account,group_id,version,mentions,idle)")
+        db.execute("CREATE TABLE knowledge_operations(request,digest,result,created)")
+        db.execute("CREATE VIRTUAL TABLE knowledge_fts USING fts5(tokens)")
+        db.execute("CREATE TABLE knowledge_totals(id,bytes,entries)")
+        db.execute("INSERT INTO knowledge_totals VALUES(1,0,0)")
+        for trigger in KNOWLEDGE_TRIGGERS.values():
+            db.execute(trigger)
         for number, kind in enumerate(("personal", "group", "future", "personal"), 1):
             db.execute(
                 "INSERT INTO knowledge_entries VALUES(?,?,?,'99','5',?,?,?,1,1)",
@@ -791,7 +600,7 @@ def test_personal_knowledge_cleanup_preserves_group_fts_totals_and_audit(
             "SELECT rowid FROM knowledge_fts WHERE knowledge_fts MATCH 'token1'"
         ).fetchall()
     assert cleanup(targets)["databases"][0]["actions"] == []
-    KnowledgeStore(OpenStore(store.path.parent))
+    OpenStore(store.path.parent)
     assert snapshot(store.path) == after
 
 

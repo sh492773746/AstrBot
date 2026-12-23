@@ -28,8 +28,7 @@ from scripts.check_wsl_authorization_live import (
     USER,
     rows,
 )
-from scripts.check_wsl_flood_live import ORDINARY_ACCOUNT, LiveFlood
-from scripts.check_wsl_migration_dialogue import PREFIX
+from scripts.check_wsl_flood_live import ORDINARY_ACCOUNT, PREFIX, LiveFlood
 
 
 class Workflows:

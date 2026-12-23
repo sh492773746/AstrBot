@@ -2,6 +2,8 @@
 
 import math
 
+from .content_rules import FIXED_MUTE_CATEGORIES
+
 
 async def read_native_audit(db, account, group, rules, peers, own_peer):
     """Correlate bounded native evidence; notification authors are NIM identities.
@@ -75,7 +77,7 @@ async def read_native_audit(db, account, group, rules, peers, own_peer):
                 "restricted_forward",
                 "image_qr",
                 "image_digits",
-                "consecutive_digits",
+                *FIXED_MUTE_CATEGORIES,
             }
             else "not_recorded",
         )

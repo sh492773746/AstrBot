@@ -1,10 +1,6 @@
 """Native manager selection and observable AI admission without external calls."""
 
-import copy
 import re
-from datetime import datetime
-from unittest.mock import Mock
-from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -14,7 +10,6 @@ from astrbot.builtin_stars.wangshangliao_moderation.group_management import (
 from astrbot.builtin_stars.wangshangliao_moderation.open_rpc import OpenCall, OpenRPC
 from astrbot.builtin_stars.wangshangliao_moderation.open_store import OpenError
 from tests.test_wangshangliao_command_parity import setup as setup
-from tests.test_wangshangliao_group_ai import model_scope
 from tests.test_wangshangliao_open_rpc_guards import (
     rpc_scope as rpc_scope,
 )
@@ -39,7 +34,9 @@ def test_native_candidates_exclude_members_unknown_roles_and_bot():
 
 @pytest.mark.asyncio
 async def test_member_api_preserves_directory_but_exposes_native_roles(rpc_scope):
-    value, _, _ = rpc_scope
+    value, _, rows = rpc_scope
+    rows[1]["accountId"] = 123456789
+    rows[2]["accountId"] = "99887766"
     result = await OpenRPC(value).dispatch(
         OpenCall(
             action="tenant_members",
@@ -50,6 +47,10 @@ async def test_member_api_preserves_directory_but_exposes_native_roles(rpc_scope
     assert {r["id"]: r["role"] for r in result["members"]} == {
         "1": "GROUP_ROLE_OWNER",
         "2": "GROUP_ROLE_MEMBER",
+    }
+    assert {r["id"]: r.get("account_id") for r in result["members"]} == {
+        "1": "123456789",
+        "2": None,
     }
 
 
@@ -151,54 +152,3 @@ async def test_chat_cannot_add_native_member_or_use_a_demoted_preview(
     with pytest.raises(OpenError, match="manager_native_role_required"):
         await value.manager_command(event, command)
     assert value.store.tenant("1", "5") == before
-
-
-@pytest.mark.asyncio
-async def test_ai_status_explains_all_blockers_without_calling_or_charging(rpc_scope):
-    value, adapter, _ = rpc_scope
-    row = copy.deepcopy(await model_scope(value, adapter))
-    row["payer"]["confirmed"] = False
-    row["config"].update(start_hour=8, end_hour=23)
-    value.budget["confirmed"] = False
-    with value.store.connect(write=True) as db:
-        db.execute("DELETE FROM ai_prices")
-    before = value.plans.status()
-    now = datetime(2026, 10, 20, 1, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
-    result = await value.group_ai.readiness(adapter, row, now=now)
-    assert not result["ready"]
-    for text in ("本人", "发言时段", "硬预算", "计费依据"):
-        assert any(text in reason for reason in result["reasons"])
-    assert value.plans.status() == before
-    adapter.send_text.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_ai_status_ready_is_not_a_forced_reply(rpc_scope):
-    value, adapter, _ = rpc_scope
-    row = await model_scope(value, adapter)
-    now = datetime(2026, 10, 19, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
-    result = await value.group_ai.readiness(adapter, row, now=now)
-    assert result == {"ready": True, "reasons": []}
-    assert not value.group_ai.tasks
-    adapter.send_text.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["mentions", "autonomous", "idle"])
-async def test_every_group_mode_checks_only_the_exact_group_profile(
-    rpc_scope, monkeypatch, mode
-):
-    value, adapter, _ = rpc_scope
-    row = await model_scope(value, adapter)
-    row["config"].update(
-        {name: name == mode for name in ("mentions", "autonomous", "idle")}
-    )
-    resolve = Mock(wraps=value.profiles.resolve)
-    monkeypatch.setattr(value.profiles, "resolve", resolve)
-    now = datetime(2026, 10, 19, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
-    assert await value.group_ai.readiness(adapter, row, now=now) == {
-        "ready": True,
-        "reasons": [],
-    }
-    resolve.assert_called_once_with("group", "99", "5")
-    adapter.send_text.assert_not_awaited()

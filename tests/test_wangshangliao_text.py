@@ -1,12 +1,7 @@
-from types import SimpleNamespace
-from unittest.mock import Mock
-
 import pytest
 
-from astrbot.api.message_components import At, Plain
 from astrbot.builtin_stars.wangshangliao_moderation.main import Main
 from astrbot.builtin_stars.wangshangliao_moderation.text import (
-    PLAIN_TEXT_INSTRUCTION,
     format_group_command_reply,
     plain_text,
     redact_reply,
@@ -109,81 +104,6 @@ def test_duplicate_lottery_signup_is_informational_not_a_new_success():
     assert format_group_command_reply("参加抽奖", reply) == "📋 " + reply
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("private", [True, False])
-async def test_scoped_prompt_and_components(private):
-    req = SimpleNamespace(system_prompt="Original persona", func_tool=None)
-    mention = At(qq="123")
-    result = SimpleNamespace(
-        chain=[mention, Plain("**回答**")], is_llm_result=lambda: True, use_t2i=Mock()
-    )
-    event = SimpleNamespace(
-        get_platform_name=lambda: "wangshangliao",
-        get_result=lambda: result,
-        get_extra=lambda _: None,
-        is_private_chat=lambda: private,
-        is_admin=lambda: False,
-        stop_event=Mock(),
-        platform=SimpleNamespace(config={"id": "test"}),
-    )
-    await Main.plain_text_request(None, event, req)
-    await Main.plain_text_request(None, event, req)
-    assert req.system_prompt.startswith("Original persona")
-    assert req.system_prompt.count(PLAIN_TEXT_INSTRUCTION) == int(not private)
-    assert not req.func_tool.tools
-    await Main.plain_text_result(None, event)
-    if private:
-        assert req.system_prompt == "Original persona"
-        assert result.chain == []
-        assert event.stop_event.call_count == 3
-        result.use_t2i.assert_not_called()
-    else:
-        assert result.chain[0] is mention
-        assert result.chain[1].text == "回答"
-        result.use_t2i.assert_called_once_with(False)
-    event.get_platform_name = lambda: "telegram"
-    result.chain = [mention, Plain("**unchanged**")]
-    await Main.plain_text_result(None, event)
-    assert result.chain[1].text == "**unchanged**"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("private", [True, False])
-async def test_verified_activity_display_replaces_model_claims_only_in_groups(private):
-    result = SimpleNamespace(
-        chain=[Plain("立即开奖成功")], is_llm_result=lambda: True, use_t2i=Mock()
-    )
-    event = SimpleNamespace(
-        get_platform_name=lambda: "wangshangliao",
-        get_result=lambda: result,
-        get_extra=lambda key: (
-            "确认后开启报名，1分钟到时开奖" if key == "wsl_config_display" else None
-        ),
-        is_private_chat=lambda: private,
-        stop_event=Mock(),
-    )
-    await Main.plain_text_result(None, event)
-    if private:
-        assert result.chain == []
-        event.stop_event.assert_called_once_with()
-        result.use_t2i.assert_not_called()
-        return
-    assert len(result.chain) == 1
-    assert result.chain[0].text == "确认后开启报名，1分钟到时开奖"
-
-
-@pytest.mark.asyncio
-async def test_group_prompt_allows_sparse_emoji():
-    req = SimpleNamespace(system_prompt="Original persona", func_tool=None)
-    event = SimpleNamespace(
-        get_platform_name=lambda: "wangshangliao",
-        get_extra=lambda _: None,
-        is_private_chat=lambda: False,
-        is_admin=lambda: False,
-        platform=SimpleNamespace(config={"id": "test"}),
-    )
-    await Main.plain_text_request(None, event, req)
-    await Main.plain_text_request(None, event, req)
-    assert "少量 Emoji" in req.system_prompt
-    assert "处罚说明保持克制、中性" in req.system_prompt
-    assert req.system_prompt.count("群聊回复可按语境使用少量 Emoji") == 1
+def test_no_model_prompt_or_result_hooks():
+    assert not hasattr(Main, "plain_text_request")
+    assert not hasattr(Main, "plain_text_result")

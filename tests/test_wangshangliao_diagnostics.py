@@ -1,4 +1,5 @@
 from unittest.mock import Mock
+
 from astrbot.core.platform.sources.wangshangliao import diagnostics
 
 

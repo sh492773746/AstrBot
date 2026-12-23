@@ -277,7 +277,7 @@ async def test_overlay_keeps_saved_activity_and_cashback_policy_unchanged(tmp_pa
     assert policy["_open_managers"]["5"] == []
     assert value.policy_values("100", original)["_open_groups"] == {}
     settings = value.store.settings()
-    value.store.configure(settings["version"], True, 20, 1000, "root")
+    value.store.configure(settings["version"], True, "root")
     await value.refresh()
     paused = value.policy_values("99", original)
     assert paused["enabled_groups"] == ["5"]
@@ -312,119 +312,6 @@ async def test_runtime_uses_overlay_without_replacing_base_snapshot(tmp_path):
         "enabled_groups": ["5"],
         "reply_groups": {"5": True},
     }
-
-
-@pytest.mark.asyncio
-async def test_quota_admins_do_not_change_global_framework_roles(tmp_path):
-    value = service(tmp_path)
-    original = copy.deepcopy(value.context.get_config())
-    rpc = OpenRPC(value)
-    await rpc.dispatch(
-        OpenCall(
-            action="limits",
-            actor="dashboard/root",
-            payload={
-                "version": value.settings["version"],
-                "paused": False,
-                "personal_limit": 20,
-                "global_limit": 1000,
-                "admins": ["1"],
-            },
-        )
-    )
-    assert value.context.get_config() == original
-    assert value.quota_admins == ["1"]
-    reopened = OpenService(value.plugin, value.root, integrated=True)
-    assert reopened.quota_admins == ["1"]
-    with pytest.raises(OpenError, match="settings_changed"):
-        await rpc.dispatch(
-            OpenCall(
-                action="limits",
-                actor="dashboard/root",
-                payload={
-                    "version": 1,
-                    "paused": False,
-                    "personal_limit": 20,
-                    "global_limit": 1000,
-                    "admins": ["2"],
-                },
-            )
-        )
-    assert value.store.quota_admins() == ["1"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "provider,error",
-    [
-        ("existing/model", None),
-        ("missing", "provider_unavailable"),
-        (123, "budget_provider_changed"),
-    ],
-)
-async def test_integrated_budget_requires_provider_binding_without_global_writes(
-    tmp_path, provider, error
-):
-    value = service(tmp_path)
-    before_config = copy.deepcopy(value.context.get_config())
-    before_budget = value.store.budget()
-    call = OpenCall(
-        action="ai_budget",
-        actor="dashboard/root",
-        payload={
-            "version": before_budget["version"],
-            "confirmed": True,
-            "provider": provider,
-            "evidence": "Verified offline fixture cap",
-        },
-    )
-    if error:
-        with pytest.raises(OpenError, match=error):
-            await OpenRPC(value).dispatch(call)
-        assert value.store.budget() == before_budget
-    else:
-        assert await OpenRPC(value).dispatch(call) == {"saved": True}
-        budget = value.store.budget()
-        assert budget["confirmed"]
-        assert budget["version"] == before_budget["version"] + 1
-        assert budget["provider"] == provider
-        assert budget["binding"] == value.store.model_binding(
-            value.resolve_model({"provider_id": provider})
-        )
-    assert value.context.get_config() == before_config
-
-
-@pytest.mark.asyncio
-async def test_model_uses_existing_provider_without_copying_secrets_or_tools(tmp_path):
-    value = service(tmp_path)
-    value.configure_model({"provider_id": "existing/model"})
-    assert value.resolve_model() == {
-        "api_key": "server-only-test-key",
-        "base_url": "https://model.example/v1",
-        "model": "configured-model",
-    }
-    assert json.loads(value.model_path.read_text()) == {"provider_id": "existing/model"}
-    response = await OpenRPC(value).dispatch(
-        OpenCall(action="status", actor="dashboard/root")
-    )
-    assert response["mode"] == "integrated"
-    assert "server-only-test-key" not in json.dumps(response)
-    assert response["providers"] == [
-        {"id": "existing/model", "model": "configured-model"}
-    ]
-    with pytest.raises(OpenError):
-        value.configure_model({"provider_id": "missing"})
-    assert value.model == {"provider_id": "existing/model"}
-    with pytest.raises(OpenError, match="model_invalid"):
-        value.configure_model(
-            {
-                "base_url": "https://model.example/v1",
-                "model": "old",
-                "api_key": "secret",
-            }
-        )
-    assert json.loads(value.model_path.read_text()) == {"provider_id": "existing/model"}
-    assert not value.model_path.with_suffix(".tmp").exists()
 
 
 @pytest.mark.asyncio
@@ -545,7 +432,7 @@ async def test_missing_native_permissions_return_explicit_failure_not_success(tm
     await value.on_event(event)
     value.manager_command.assert_awaited_once_with(event, "全员禁言")
     assert "未执行" in event.send.call_args.args[0]
-    assert "请先把我设为群管理员" in event.send.call_args.args[0]
+    assert "机器人没有本群操作权限" in event.send.call_args.args[0]
     assert "原生" not in event.send.call_args.args[0]
     assert "成功" not in event.send.call_args.args[0]
     event.stop_event.assert_called_once()
@@ -735,4 +622,4 @@ async def test_native_permission_save_never_persists_effective_tenant_overlay(
         **base["moderation"]["permissions"],
         "7": ["rename"],
     }
-    assert saved["moderation"]["semantic"] == base["moderation"]["semantic"]
+    assert "semantic" not in saved["moderation"]

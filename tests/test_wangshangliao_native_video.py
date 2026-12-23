@@ -159,6 +159,204 @@ async def test_changed_original_or_thumbnail_stops_before_send(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("part", ["video", "thumbnail"])
+@pytest.mark.parametrize("status", [404, 408, 425, 429, 500, 502, 503, 504])
+async def test_temporary_asset_readback_retries_get_without_reuploading(
+    transport, prepared, monkeypatch, part, status
+):
+    client, session, _factory = transport
+    sleep = AsyncMock()
+    monkeypatch.setattr(video.asyncio, "sleep", sleep)
+    responses = [Response(json.dumps({"code": 0, "id": ASSET}).encode())]
+    if part == "thumbnail":
+        responses.append(Response(prepared.data))
+    responses.extend([Response(status=status), Response(status=status)])
+    if part == "video":
+        responses.append(Response(prepared.data))
+    responses.append(Response(prepared.thumbnail))
+    session.responses = responses
+    result = await video.upload_video(client, prepared, authorize=Mock())
+    assert result.asset_id == ASSET
+    assert sum(method == "POST" for method, _, _ in session.calls) == 1
+    assert len(session.calls) == 5
+    assert [call.args[0] for call in sleep.await_args_list] == [1, 2]
+    assert all(call[2]["allow_redirects"] is False for call in session.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,attempts", [(404, 3), (503, 3), (403, 1), (302, 1)])
+async def test_readback_retries_are_bounded_and_preserve_status_without_urls(
+    transport, prepared, monkeypatch, status, attempts
+):
+    client, session, _factory = transport
+    sleep = AsyncMock()
+    monkeypatch.setattr(video.asyncio, "sleep", sleep)
+    session.responses = [
+        Response(json.dumps({"code": 0, "id": ASSET}).encode()),
+        *[Response(status=status) for _ in range(attempts)],
+    ]
+    with pytest.raises(wire.ProtocolError, match="video_readback_failed") as caught:
+        await video.upload_video(client, prepared, authorize=Mock())
+    assert caught.value.readback_status == status
+    assert caught.value.readback_part == "video"
+    assert caught.value.asset_id == ASSET and caught.value.submitted
+    assert len(session.calls) == attempts + 1
+    assert sleep.await_count == attempts - 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("part", ["video", "thumbnail"])
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        TimeoutError,
+        video.aiohttp.ClientConnectionError,
+        video.aiohttp.ClientPayloadError,
+    ],
+)
+@pytest.mark.parametrize("during_body", [False, True])
+async def test_readback_transport_retries_restart_digest_without_reuploading(
+    transport, prepared, monkeypatch, part, error_type, during_body
+):
+    client, session, _factory = transport
+    sleep = AsyncMock()
+    monkeypatch.setattr(video.asyncio, "sleep", sleep)
+
+    class Interrupted(Response):
+        async def iter_chunked(self, size):
+            yield b"partial-body"
+            raise error_type("https://private.invalid/?token=must-not-leak")
+
+    responses = [Response(json.dumps({"code": 0, "id": ASSET}).encode())]
+    if part == "thumbnail":
+        responses.append(Response(prepared.data))
+    responses.extend(
+        Interrupted()
+        if during_body
+        else Response(error=error_type("https://private.invalid/?token=must-not-leak"))
+        for _ in range(2)
+    )
+    if part == "video":
+        responses.append(Response(prepared.data))
+    responses.append(Response(prepared.thumbnail))
+    session.responses = responses
+    result = await video.upload_video(client, prepared, authorize=Mock())
+    assert result.asset_id == ASSET
+    assert sum(method == "POST" for method, _, _ in session.calls) == 1
+    assert len(session.calls) == 5
+    assert [call.args[0] for call in sleep.await_args_list] == [1, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("part", ["video", "thumbnail"])
+@pytest.mark.parametrize(
+    "error_type,failure,attempts",
+    [
+        (TimeoutError, "timeout", 3),
+        (video.aiohttp.ClientConnectionError, "connection", 3),
+        (video.aiohttp.ClientPayloadError, "payload", 3),
+        (video.aiohttp.ClientSSLError, "tls", 1),
+    ],
+)
+async def test_readback_transport_exhaustion_has_safe_phase_and_no_post_retry(
+    transport, prepared, monkeypatch, part, error_type, failure, attempts
+):
+    client, session, _factory = transport
+    sleep = AsyncMock()
+    monkeypatch.setattr(video.asyncio, "sleep", sleep)
+    responses = [Response(json.dumps({"code": 0, "id": ASSET}).encode())]
+    if part == "thumbnail":
+        responses.append(Response(prepared.data))
+    responses.extend(
+        Response(
+            error=(
+                error_type(None, OSError("private-query-must-not-leak"))
+                if failure == "tls"
+                else error_type("private-query-must-not-leak")
+            )
+        )
+        for _ in range(attempts)
+    )
+    session.responses = responses
+    with pytest.raises(wire.ProtocolError, match="^video_readback_failed$") as caught:
+        await video.upload_video(client, prepared, authorize=Mock())
+    assert caught.value.asset_id == ASSET and caught.value.submitted
+    assert caught.value.readback_failure == failure
+    assert caught.value.readback_part == part
+    assert not hasattr(caught.value, "readback_status")
+    assert sum(method == "POST" for method, _, _ in session.calls) == 1
+    assert sleep.await_count == attempts - 1
+
+
+@pytest.mark.asyncio
+async def test_upload_transport_failure_never_uses_readback_retry(
+    transport, prepared, monkeypatch
+):
+    client, session, _factory = transport
+    sleep = AsyncMock()
+    monkeypatch.setattr(video.asyncio, "sleep", sleep)
+    session.responses = [Response(error=TimeoutError("private-query-must-not-leak"))]
+    with pytest.raises(wire.ProtocolError, match="^video_upload_unknown$") as caught:
+        await video.upload_video(client, prepared, authorize=Mock())
+    assert caught.value.submitted
+    assert not caught.value.asset_id
+    assert len(session.calls) == 1
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_readback_cancellation_never_retries(transport, prepared, monkeypatch):
+    client, session, _factory = transport
+    sleep = AsyncMock()
+    monkeypatch.setattr(video.asyncio, "sleep", sleep)
+    session.responses = [
+        Response(json.dumps({"code": 0, "id": ASSET}).encode()),
+        Response(error=asyncio.CancelledError()),
+    ]
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await video.upload_video(client, prepared, authorize=Mock())
+    assert caught.value.submitted and caught.value.asset_id == ASSET
+    assert len(session.calls) == 2
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        None,
+        TimeoutError,
+        video.aiohttp.ClientConnectionError,
+        video.aiohttp.ClientPayloadError,
+    ],
+)
+async def test_readback_retry_rechecks_revocation_before_next_get(
+    transport, prepared, monkeypatch, error_type
+):
+    client, session, _factory = transport
+    permitted = True
+
+    def guard():
+        if not permitted:
+            raise wire.ProtocolError("fixture_revoked")
+
+    async def revoke(_):
+        nonlocal permitted
+        permitted = False
+
+    monkeypatch.setattr(video.asyncio, "sleep", revoke)
+    session.responses = [
+        Response(json.dumps({"code": 0, "id": ASSET}).encode()),
+        Response(error=error_type("private-query-must-not-leak"))
+        if error_type
+        else Response(status=404),
+    ]
+    with pytest.raises(wire.ProtocolError, match="fixture_revoked"):
+        await video.upload_video(client, prepared, authorize=guard)
+    assert len(session.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_upload_does_not_occupy_business_lock_or_follow_changed_credentials(
     transport, prepared
 ):

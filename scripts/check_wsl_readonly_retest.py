@@ -36,10 +36,17 @@ READ_ENDPOINTS = {
     "group-managers",
     "speech-activity",
     "video-relay",
+    "group-call",
 }
 PAGE_SECTIONS = {
-    "groups": ("open", "rules", "permissions", "speech-activity", "video-relay"),
-    "ai": ("group-ai", "plans", "model"),
+    "groups": (
+        "open",
+        "rules",
+        "permissions",
+        "speech-activity",
+        "video-relay",
+        "group-call",
+    ),
     "finance": ("activities", "invite-rewards", "cashback"),
     "runtime": ("runtime", "schedule", "audit", "operations", "open-audit"),
     "help": ("commands", "examples", "architecture", "matrix"),
@@ -224,9 +231,6 @@ async def main():
                     "health",
                 )
             }
-            evidence["runtime"]["ai_hard_budget_confirmed"] = state["ai_budget"][
-                "confirmed"
-            ]
             if args.platform:
                 evidence["platform"] = await check_platform()
             evidence["pages"] = await check_pages(client, output)

@@ -95,6 +95,15 @@ async def test_reservation_editor_handles_amount_changes_and_stale_searches(
                 await page.get_by_role("tab", name="活动与财务", exact=True).click()
                 await page.get_by_role("tab", name="玩家福利抽奖", exact=True).click()
                 await page.get_by_label("红包类型", exact=True).select_option("tiered")
+                await page.get_by_label("开奖方式", exact=True).select_option("duration")
+                await expect(
+                    page.get_by_text("指定不代表报名。开奖时", exact=False)
+                ).to_be_visible()
+                await expect(
+                    page.get_by_text(
+                        "先添加固定金额档位，才能为该档位选人。", exact=True
+                    )
+                ).to_be_visible()
                 await page.get_by_label("活动名称", exact=True).fill("Reservation test")
                 await page.get_by_label("领奖联系人", exact=True).fill(
                     "Test administrator"
@@ -108,7 +117,7 @@ async def test_reservation_editor_handles_amount_changes_and_stale_searches(
                 search = page.locator(".lottery-member-query").get_by_role(
                     "button", name="搜索", exact=True
                 )
-                results = page.get_by_role("radiogroup", name="指定成员搜索结果")
+                results = page.get_by_role("list", name="指定成员搜索结果")
                 await query.fill("Beta")
                 await search.click()
                 await asyncio.wait_for(started.wait(), 5)
@@ -119,20 +128,27 @@ async def test_reservation_editor_handles_amount_changes_and_stale_searches(
                 release.set()
                 await asyncio.wait_for(finished.wait(), 5)
                 await expect(results).not_to_contain_text("Member Beta")
-                await results.get_by_role("radio").check()
-                await results.get_by_role("button", name="加入指定方案").click()
+                await results.get_by_role(
+                    "button", name="指定 Member Alpha", exact=True
+                ).click()
                 reservations = page.locator(".lottery-reserved-members")
                 await expect(reservations).to_contain_text("Member Alpha")
+                await expect(query).to_be_disabled()
+                await expect(
+                    page.get_by_text("该档位已满", exact=False)
+                ).to_be_visible()
+                await page.get_by_label("份数", exact=True).fill("2")
+                await page.get_by_label("总金额（元）", exact=True).fill("150")
                 await tier.fill("60")
                 await expect(reservations).to_contain_text("60 元")
                 await expect(
                     page.get_by_label("指定成员对应固定档位", exact=True)
                 ).to_have_value("60")
                 await page.get_by_role(
-                    "button", name="保存抽奖参数", exact=True
+                    "button", name="保存草稿", exact=True
                 ).click()
                 await expect(
-                    page.get_by_text("活动参数已保存", exact=True)
+                    page.get_by_text("草稿已保存，本期活动未修改", exact=True)
                 ).to_be_visible()
                 await expect(reservations).to_contain_text("60.00 元")
                 await page.get_by_role("button", name="添加档位", exact=True).click()
@@ -194,7 +210,7 @@ async def test_reservation_editor_handles_amount_changes_and_stale_searches(
                 await expect(query).to_have_count(0)
                 await page.get_by_label("红包类型", exact=True).select_option("tiered")
                 await expect(results).to_have_count(0)
-                await expect(query).to_have_value("")
+                await expect(query).to_have_count(0)
                 assert not errors
             finally:
                 release.set()

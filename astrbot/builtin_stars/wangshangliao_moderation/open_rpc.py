@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from astrbot.api import logger
 from astrbot.core.platform.sources.wangshangliao.database import AsyncDatabase
+from astrbot.core.platform.sources.wangshangliao.directory import member_account_ids
 from astrbot.core.platform.sources.wangshangliao.identity import account_nickname
 from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
 
@@ -21,20 +22,15 @@ SOCKET = "/run/astrbot-open/control.sock"
 
 
 def require_group_call(call):
-    """Keep profile selection and page schemas bound to group capabilities.
+    """Keep page schemas bound to group capabilities.
 
     Args:
         call: Validated control-plane request.
 
     Raises:
-        OpenError: If a request selects a non-group profile or unknown page.
+        OpenError: If a request selects an unknown page.
     """
-    if (
-        call.action == "ai_profile"
-        and call.payload.get("kind") != "group"
-        or call.action == "page_schema"
-        and call.payload.get("name") != "business_rules"
-    ):
+    if call.action == "page_schema" and call.payload.get("name") != "business_rules":
         raise OpenError("group_control_scope")
 
 
@@ -51,16 +47,9 @@ class OpenCall(BaseModel):
         "tenant_preview",
         "rules_provision_preview",
         "rules_provision",
-        "ai_admission_preview",
-        "ai_admission",
         "tenant_members",
         "limits",
-        "model",
-        "ai_budget",
         "review_resume",
-        "manager_quota",
-        "group_ai",
-        "ai_profile",
         "business_rules",
         "group_welcome",
         "member_whitelist",
@@ -69,17 +58,11 @@ class OpenCall(BaseModel):
         "test_raid_preflight",
         "member_mutes",
         "message_recalls",
-        "group_knowledge",
         "command_capabilities",
         "component_policy",
         "component_status",
         "component_recover",
         "page_schema",
-        "billing_settings",
-        "billing_price",
-        "plan_preview",
-        "plan_grant",
-        "payer_nominate",
         "finance_status",
         "test_probe",
         "test_quotes",
@@ -87,7 +70,6 @@ class OpenCall(BaseModel):
         "test_advertising",
         "test_flood",
         "test_blacklist",
-        "test_group_ai",
     ]
     actor: str = Field(min_length=1, max_length=256)
     payload: dict = Field(default_factory=dict)
@@ -296,10 +278,6 @@ class OpenRPC:
             from .rules_provisioning import provision_rules
 
             return await provision_rules(service, call)
-        if call.action in {"ai_admission_preview", "ai_admission"}:
-            from .ai_admission import upgrade_ai_admission
-
-            return await upgrade_ai_admission(self, call)
         if call.action == "command_capabilities":
             from .command_capabilities import CAPABILITIES
 
@@ -331,13 +309,9 @@ class OpenRPC:
             from .test_flood import control_flood
 
             return await control_flood(service, call.actor, payload)
-        if call.action == "test_group_ai":
-            from .test_group_ai import control_group_ai
-
-            return await control_group_ai(service, call.actor, payload)
         if call.action.startswith("finance_"):
             return await self.finance_control(call)
-        if call.action in {"business_rules", "group_knowledge", "group_welcome"}:
+        if call.action in {"business_rules", "group_welcome"}:
             account = payload.get("account")
             if (
                 not isinstance(account, str)
@@ -373,33 +347,6 @@ class OpenRPC:
                     session,
                     tenant,
                     guard,
-                )
-            if call.action == "group_knowledge":
-                from .knowledge_store import KnowledgeScope
-
-                scope = KnowledgeScope("group", account=account, group=group)
-                knowledge = await asyncio.to_thread(service.knowledge.store.read, scope)
-                snapshot, entries = knowledge["snapshot"], knowledge["entries"]
-                if operation == "read" and set(payload) == common:
-                    return {"version": snapshot.version, "entries": entries}
-                if (
-                    operation not in {"add", "edit", "delete", "mentions", "idle"}
-                    or set(payload) != common | {"version", "data", "request"}
-                    or snapshot.version != payload["version"]
-                    or not isinstance(payload["data"], dict)
-                    or set(payload["data"]) - {"title", "body", "number", "enabled"}
-                    or not isinstance(payload["request"], str)
-                    or not 1 <= len(payload["request"]) <= 128
-                ):
-                    raise OpenError("knowledge_invalid")
-                return await asyncio.to_thread(
-                    service.knowledge.store.change,
-                    snapshot,
-                    operation,
-                    payload["data"],
-                    "server/" + payload["request"],
-                    call.actor,
-                    guard=guard,
                 )
             if operation == "read" and set(payload) == common:
                 result = await asyncio.to_thread(
@@ -474,20 +421,6 @@ class OpenRPC:
         if call.action == "status":
             if payload:
                 raise OpenError("status_arguments")
-            budget = dict(service.budget)
-            if budget["confirmed"]:
-                try:
-                    budget["confirmed"] = budget.get(
-                        "binding"
-                    ) == service.store.model_binding(
-                        service.resolve_model(
-                            {"provider_id": budget["provider"]}
-                            if service.integrated
-                            else None
-                        )
-                    )
-                except (ValueError, OpenError):
-                    budget["confirmed"] = False
             media = getattr(service.plugin, "media_moderation", None)
             media_inspection = None
             if media is not None:
@@ -507,23 +440,27 @@ class OpenRPC:
                     "group_capacity": MAX_GROUP_PENDING_IMAGES,
                     "workers": MAX_MEDIA_WORKERS,
                 }
+            adapters = service.adapters()
+            online_accounts = {
+                str(a.account)
+                for a in adapters
+                if a.connection_state == "online"
+                and a.config.get("_business_active") is not False
+            }
             return {
                 "version": 1,
                 "mode": "integrated" if service.integrated else "isolated",
                 "features": {
                     "group_welcome": all(
                         getattr(a, "supports_welcome_recall", False) is True
-                        for a in service.adapters()
+                        for a in adapters
                     ),
                 },
                 "settings": service.settings,
-                "ai_budget": {
-                    key: budget[key]
-                    for key in ("version", "confirmed", "provider", "checked")
-                },
                 "allocated_count": sum(t["active"] for t in service.tenants.values()),
                 "operating_count": sum(
-                    t["active"]
+                    t["account"] in online_accounts
+                    and t["active"]
                     and t["present"]
                     and not t["paused"]
                     and t.get("admission", "legacy") in {"legacy", "verified"}
@@ -549,31 +486,11 @@ class OpenRPC:
                             getattr(a.ledger, "review_groups", set())
                         ),
                     }
-                    for a in service.adapters()
+                    for a in adapters
                     if getattr(a, "diagnostics", None) is not None
                     and getattr(a, "ledger", None) is not None
                 ],
                 "media_inspection": media_inspection,
-                "usage": await asyncio.to_thread(service.store.usage),
-                "billing": await self.billing_status(),
-                "manager_quotas": await asyncio.to_thread(service.store.manager_quotas),
-                "group_ai": [
-                    {
-                        **row,
-                        "readiness": await service.group_ai.readiness(
-                            next(
-                                (
-                                    a
-                                    for a in service.adapters()
-                                    if str(a.account) == row["account"]
-                                ),
-                                None,
-                            ),
-                            row,
-                        ),
-                    }
-                    for row in service.group_ai.configs.values()
-                ],
                 "accounts": [
                     {
                         "instance_id": a.meta().id,
@@ -597,7 +514,7 @@ class OpenRPC:
                             else 0
                         ),
                     }
-                    for a in service.adapters()
+                    for a in adapters
                 ],
                 "groups": [
                     {
@@ -619,24 +536,6 @@ class OpenRPC:
                         )
                     ]
                 ],
-                "model": {
-                    k: service.model.get(k, "")
-                    for k in ("base_url", "model", "provider_id")
-                },
-                "providers": [
-                    {"id": p.meta().id, "model": p.get_model()}
-                    for p in service.context.get_all_providers()
-                    if p.meta().type == "openai_chat_completion"
-                ]
-                if service.integrated
-                else [],
-                "model_configured": bool(service.model),
-                "ai_profiles": [
-                    row
-                    for row in await asyncio.to_thread(service.profiles.rows)
-                    if row["kind"] == "group"
-                ],
-                "ai_choices": service.profiles.inventory(),
                 "audit": [
                     {
                         k: row[k]
@@ -651,132 +550,9 @@ class OpenRPC:
                     }
                     for row in await asyncio.to_thread(service.store.audit)
                 ],
-                "admins": [
-                    str(u)
-                    for u in (
-                        service.quota_admins
-                        if service.integrated
-                        else service.context.get_config().get("admins_id", [])
-                    )
-                ],
             }
         if call.action in {"login", "login_save"}:
             return await service.account_action(call.actor, call.action, payload)
-        if call.action == "manager_quota":
-            raise OpenError("manager_quota_retired_use_plans")
-        if call.action == "billing_settings":
-            if set(payload) - {"trial_monthly_cny"} != {
-                "version",
-                "contact_name",
-                "contact",
-                "monthly_cny",
-            }:
-                raise OpenError("billing_settings_invalid")
-            await asyncio.to_thread(
-                service.plans.configure, actor=call.actor, **payload
-            )
-            return {"saved": True}
-        if call.action == "billing_price":
-            if (
-                set(payload) != {"provider", "version", "config"}
-                or not isinstance(payload["provider"], str)
-                or not 1 <= len(payload["provider"]) <= 256
-            ):
-                raise OpenError("billing_price_invalid")
-            resolved = service.resolve_model({"provider_id": payload["provider"]})
-            await asyncio.to_thread(
-                service.plans.configure_price,
-                service.store.model_binding(resolved),
-                payload["provider"],
-                payload["version"],
-                payload["config"],
-                call.actor,
-            )
-            return {"saved": True}
-        if call.action in {"plan_preview", "plan_grant", "payer_nominate"}:
-            required = {"account", "group_id", "tenant_version", "uid", "version"}
-            required |= (
-                {"pool_version"}
-                if call.action == "payer_nominate"
-                else {"tier", "received_cny"}
-            )
-            if call.action == "plan_grant":
-                required.add("confirmation")
-            if (
-                set(payload) != required
-                or any(
-                    type(payload[k]) is not int for k in ("tenant_version", "version")
-                )
-                or any(
-                    not isinstance(payload[key], str)
-                    or not payload[key].isascii()
-                    or not payload[key].isdecimal()
-                    for key in ("account", "group_id")
-                )
-                or (
-                    call.action == "payer_nominate"
-                    and type(payload["pool_version"]) is not int
-                )
-            ):
-                raise OpenError("billing_grant_invalid")
-            adapter = next(
-                (a for a in service.adapters() if str(a.account) == payload["account"]),
-                None,
-            )
-            if adapter is None:
-                raise OpenError("account_unavailable")
-            tenant = await asyncio.to_thread(
-                service.store.tenant, payload["account"], payload["group_id"]
-            )
-            if not tenant or tenant["version"] != payload["tenant_version"]:
-                raise OpenError("tenant_changed")
-            roster = await service.roster(adapter, payload["group_id"])
-            if (
-                not isinstance(payload["uid"], str)
-                or payload["uid"] not in tenant["managers"]
-                or payload["uid"] not in roster
-            ):
-                raise OpenError("manager_required")
-            authority = self.control_guard(adapter, tenant, roster)
-            settings = dict(service.settings)
-
-            def guard():
-                authority()
-                if service.settings != settings or service.store.settings() != settings:
-                    raise OpenError("settings_changed")
-
-            guard()
-            principal = "nim/" + str(roster[payload["uid"]]["nimId"])
-            if call.action == "payer_nominate":
-                await asyncio.to_thread(
-                    service.plans.bind,
-                    payload["account"],
-                    payload["group_id"],
-                    payload["uid"],
-                    principal,
-                    payload["version"],
-                    tenant["version"],
-                    payload["pool_version"],
-                    call.actor,
-                    guard=guard,
-                    control=True,
-                )
-                await service.refresh()
-                return {"saved": True}
-            server_payload = {k: v for k, v in payload.items() if k != "confirmation"}
-            server_payload["principal"] = principal
-            if call.action == "plan_preview":
-                return await asyncio.to_thread(
-                    service.plans.preview, call.actor, server_payload, guard=guard
-                )
-            await asyncio.to_thread(
-                service.plans.grant,
-                call.actor,
-                server_payload,
-                payload["confirmation"],
-                guard=guard,
-            )
-            return {"saved": True}
         if call.action == "review_resume":
             if set(payload) != {"account", "group_id", "version"}:
                 raise OpenError("review_arguments")
@@ -878,6 +654,7 @@ class OpenRPC:
                     logger.warning("WSL dashboard mute list read failed: %s", str(exc))
                     raise
                 guard()
+            account_ids = member_account_ids(roster.values()) if muted is None else {}
             return {
                 "native_capability": service.capabilities.get(
                     (payload["account"], payload["group_id"]),
@@ -887,6 +664,13 @@ class OpenRPC:
                     {
                         "id": uid,
                         "role": row.get("groupRole", ""),
+                        **(
+                            {"account_id": account_ids[uid]}
+                            if uid in account_ids
+                            and row.get("groupRole")
+                            in {"GROUP_ROLE_OWNER", "GROUP_ROLE_ADMIN"}
+                            else {}
+                        ),
                         "name": str(
                             row.get("groupMemberNick")
                             or row.get("userNick")
@@ -902,155 +686,18 @@ class OpenRPC:
                     )
                 ],
             }
-        if (
-            call.action == "ai_profile"
-            and not payload.get("account")
-            and not payload.get("group_id")
-        ):
-            if set(payload) != {"kind", "account", "group_id", "version", "selection"}:
-                raise OpenError("ai_profile_invalid")
-            if not any(
-                row["kind"] == payload["kind"]
-                and not row["account"]
-                and not row["group_id"]
-                and row["selection"]
-                for row in service.profiles.rows()
-            ):
-                raise OpenError("ai_profile_missing")
-            await asyncio.to_thread(
-                service.profiles.save,
-                payload["kind"],
-                "",
-                "",
-                payload["version"],
-                payload["selection"],
-                call.actor,
-            )
-            return {"saved": True}
-        if call.action in {"group_ai", "ai_profile"}:
-            common = {"account", "group_id", "version", "tenant_version"}
-            required = common | (
-                {"kind", "selection"}
-                if call.action == "ai_profile"
-                else {"config", "resume"}
-            )
-            if (
-                set(payload) != required
-                or type(payload["version"]) is not int
-                or type(payload["tenant_version"]) is not int
-                or any(
-                    not isinstance(payload[key], str)
-                    or not payload[key].isascii()
-                    or not payload[key].isdecimal()
-                    for key in ("account", "group_id")
-                )
-            ):
-                raise OpenError("ai_control_arguments")
-            adapter = next(
-                (a for a in service.adapters() if str(a.account) == payload["account"]),
-                None,
-            )
-            if adapter is None:
-                raise OpenError("account_unavailable")
-            guard = service.write_guard(adapter)
-            tenant = await asyncio.to_thread(
-                service.store.tenant, payload["account"], payload["group_id"]
-            )
-            guard()
-            if not tenant or tenant["version"] != payload["tenant_version"]:
-                raise OpenError("tenant_changed")
-            roster = await service.roster(adapter, payload["group_id"])
-            guard()
-            current = await asyncio.to_thread(
-                service.store.tenant, payload["account"], payload["group_id"]
-            )
-            if current != tenant:
-                raise OpenError("tenant_changed")
-            authority_guard = self.control_guard(adapter, current, roster)
-            settings = dict(service.settings)
-
-            def guard():
-                authority_guard()
-                if service.settings != settings or service.store.settings() != settings:
-                    raise OpenError("settings_changed")
-
-            guard()
-            if call.action == "ai_profile":
-                await asyncio.to_thread(
-                    service.profiles.save,
-                    payload["kind"],
-                    payload["account"],
-                    payload["group_id"],
-                    payload["version"],
-                    payload["selection"],
-                    call.actor,
-                    guard=guard,
-                    tenant_version=payload["tenant_version"],
-                )
-            else:
-                await asyncio.to_thread(
-                    service.group_ai.configure,
-                    payload["account"],
-                    payload["group_id"],
-                    payload["version"],
-                    payload["tenant_version"],
-                    payload["config"],
-                    call.actor,
-                    control=True,
-                    resume=payload["resume"],
-                    guard=guard,
-                )
         elif call.action == "limits":
             if set(payload) != {
                 "version",
                 "paused",
-                "personal_limit",
-                "global_limit",
-                "admins",
             }:
                 raise OpenError("limits_arguments")
-            if payload["personal_limit"] != 20:
-                raise OpenError("manager_quota_retired_use_plans")
-            admins = payload["admins"]
-            if (
-                not isinstance(admins, list)
-                or len(admins) > 20
-                or any(
-                    not isinstance(u, str)
-                    or not u.isascii()
-                    or not u.isdigit()
-                    or not 0 < int(u) < 1 << 30
-                    for u in admins
-                )
-            ):
-                raise OpenError("admins_invalid")
             await asyncio.to_thread(
                 service.store.configure,
                 payload["version"],
                 payload["paused"],
-                payload["personal_limit"],
-                payload["global_limit"],
                 call.actor,
-                admins=admins,
             )
-        elif call.action == "ai_budget":
-            if set(payload) != {"version", "confirmed", "provider", "evidence"}:
-                raise OpenError("budget_arguments")
-            provider = payload["provider"]
-            if not isinstance(provider, str):
-                raise OpenError("budget_provider_changed")
-            resolved = service.resolve_model({"provider_id": provider})
-            await asyncio.to_thread(
-                service.store.confirm_budget,
-                payload["version"],
-                payload["confirmed"],
-                provider,
-                payload["evidence"],
-                call.actor,
-                binding=service.store.model_binding(resolved),
-            )
-        elif call.action == "model":
-            await asyncio.to_thread(service.configure_model, payload)
         elif call.action in {"tenant", "tenant_preview"}:
             if set(payload) - {
                 "confirmation",
@@ -1145,18 +792,6 @@ class OpenRPC:
             return {"saved": True}
         await service.refresh()
         return {"saved": True}
-
-    async def billing_status(self):
-        """Expose pricing references only, with credential-bound freshness."""
-        result = await asyncio.to_thread(self.service.plans.status)
-        for row in result["prices"]:
-            try:
-                row["current"] = row["binding"] == self.service.store.model_binding(
-                    self.service.resolve_model({"provider_id": row["provider"]})
-                )
-            except (OpenError, ValueError):
-                row["current"] = False
-        return result
 
     async def finance_control(self, call):
         """Read historical chat finance grants without granting retired access.

@@ -5,12 +5,12 @@ import sqlite3
 
 import pytest
 
+from astrbot.builtin_stars.wangshangliao_moderation.cashback_models import GroupRule
 from astrbot.builtin_stars.wangshangliao_moderation.cashback_store import (
     CashbackError,
     CashbackStore,
     avatar_category,
 )
-from astrbot.builtin_stars.wangshangliao_moderation.cashback_models import GroupRule
 from scripts.check_wsl_invitation_history import check_history
 
 OWNER = "owner@example.com"

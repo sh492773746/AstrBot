@@ -14,6 +14,1834 @@ Use docs-index.json for published links. Cite the repository source path and ori
 
 ---
 
+# Document: 历史规则与AI分权
+
+Source: docs/zh/platform/wangshangliao-rules-ai.md
+Kind: history
+Language: zh
+Topics: rules, permissions
+Published: wangshangliao-rules-ai.html
+
+# 旺商聊规则与 AI 分权
+
+## 视频回读与后续轮播（2026-11-19，北京时间）
+
+上传后的原生视频／缩略图回读遇到404、408、425、429或指定5xx状态，
+仅重查同一文件，最多三次，间隔1／2秒；不重试上传，不跟随重定向，
+文件大小与摘要仍须完全一致，重查前后重新核权。
+只有本轮明确尚未调用群消息发送、持久任务身份／版本／结果一致且本地文件已清理时，
+回读失败才允许按原间隔选择另一条新素材；旧上传及其去重记录仍为未知，不重发。
+群消息已经调用、阶段不明、核权失败或清理未完成时，仍暂停核对。
+重载后群路由未恢复时不抢占轮次，等待正常群发现；发送前仍重新检查路由和权限。
+诊断仅记录文件类别及HTTP状态，不记录地址、正文或令牌。
+加载和实际新轮次回执另见[维护记录](../../wangshangliao-maintenance.md)，
+接口受理不代表手机客户端播放已验收。
+
+## 指定表情处罚（2026-11-16，北京时间）
+
+已开通且启用广告审核的群，新正文含`🎱`（如`要🎱🎱+`）
+先禁言1分钟后撤回，不累计普通警告、不自动拉黑。
+举报及引用正文也会命中，不扩大到其他球类；可信@昵称不算正文。
+原管理员、机器人及有效白名单保护不变，已有禁言不会被缩短或续长。
+使用可信入站快速通道，不等OCR／AI；未知不重试、不追罚旧消息。
+详见[内容规则](../../wangshangliao-content-rules.md)，加载及验证见维护记录。
+
+## 开会观看红包广告（2026-11-15）
+
+新增“开会了 进来观看每人送18🧧”组合识别，支持有限观看邀约、
+赠送／领取和红包金额格式变体，以及空白、全角数字、零宽字符规范化。
+2026-11-19增加“三个8，569大海团队正在开会 进来看的送18🧧”这类断句变体，
+支持“看的送”“进来看就送”“观看者即可领”等有限连接，不要求固定团队名或账号。
+单独开会通知、红包讨论、举报及引用不因此判为广告。
+已开通且开启广告审核的群自动使用，无须覆盖各群保存的关键词。
+按普通广告先累计三次成功撤回警告、之后1／3／10分钟禁言循环；
+达到禁言条件先禁言再清理，不额外加入黑名单或跳为长期处罚。
+原管理员、机器人及有效白名单保护不变，不追罚历史。
+详细边界见[内容规则](../../wangshangliao-content-rules.md)，加载见维护记录。
+
+## 视频压缩发送（截至2026-12-10）
+
+CMS视频自动区分原片下载上限和最终发送上限：原片最多256MiB，
+最终文件仍不超过本群原配置，且不超过112MiB；完整时长最多60分钟。
+能直接发送的素材只转封装，超限时最多一次H.264／AAC压缩，
+全进程同时只压缩一个视频、单线程、低优先级，最长300秒；
+最长边不超过640像素、不放大，最高30帧，预留码率开销，不截短内容。
+压缩后重新核对大小、编码、音轨、尺寸及完整时长，失败不上传。
+2026-11-23改为先将帧率限制在原帧率与30帧的较小值，再缩放并使用ultrafast编码，
+减少高帧率素材的无用缩放；收紧编码启动缓冲，不提高CPU、大小、时长或180秒预算。
+压缩忙时结束本轮；单条压缩超时则记录15分钟候选冷却，
+在原420秒整轮预算及候选数量上限内继续尝试其他素材。
+整轮因时长、大小、格式、清单、压缩超时或准备预算耗尽而无可用素材时，
+仅持久任务证实本次未上传、无发布记录且已清理后，
+来源任务60秒后继续持久游标选片，不把选片失败当成一次成功发送。
+有本轮持久游标推进的空扫描也按60秒继续；无推进证据的CMS不可用仍保留原间隔。
+压缩忙、媒体校验异常、来源HTTP失败及其他失败仍按原间隔处理；
+发送成功后仍等待本群完整间隔。不在群消息处理循环内转码或无限排队。
+
+旧版仅因最终大小失败的候选冷却不再阻止压缩选片；新原片超限及压缩失败仍分别冷却。
+这不会重试已发送、上传／发送未知或已进入发布账本的历史资源。
+同轮跟随群复用同一原生素材，不各自转码；每群发送前仍重新核权、去重并独立记录回执。
+发送完成或处理失败后清理本地临时文件，保留必要摘要及发布记录。
+只按媒体技术数据处理，不增加标题、分类名、封面或画面筛选。
+加载和真实发送证据见[维护记录](../../wangshangliao-maintenance.md)，不以接口受理代替手机播放验收。
+
+## 缓冲违规与撤回排队（2026-11-15，北京时间）
+
+固定数字禁言获得原生受理后，受理前已收到的同机器人、群、成员、
+传输身份和规则代次消息只进入独立清理，不重复查询或重设禁言。
+仅覆盖原始收件账本核实的消息；提示最多256项、60秒，拒绝和未知不建立覆盖。
+受理后收到的新违规仍查当前原生禁言，人工解禁和真实重入不沿用旧权限；
+人工解禁不因受理前缓冲的旧消息再次施罚。每次实际撤回仍实时核权，
+“缓冲消息已覆盖”不表示当前仍在禁言，也不记作新的禁言成功。
+
+仅撤回的视频、转发卡片等规则也使用现有256条有界后台清理通道，
+不再长时间占用同成员处罚工作槽。队满保持原同步兜底，
+取消和未知分别落账，不重试；前三次普通警告仍须原撤回成功才累计。
+离线对照和实际加载另见[维护记录](../../wangshangliao-maintenance.md)，
+不能将模拟接口延迟的压测当成生产平台承诺。
+
+## 视频来源失败与轮播（2026-11-15，北京时间）
+
+单条视频来源HTTP拒绝、解析网关响应无效或媒体超限，在尚未上传／发送时，
+按同一组候选错误分类跳过并冷却；普通预览最多20个候选，
+持久化扫描在五页内最多检查100条清单，非清单明确超限的尝试仍最多20条。
+清单明确超大小或60分钟时长先跳过，不下载后才发现。
+2026-11-23起，来源轮次因时长、原片／最终大小、格式、清单、压缩超时或准备预算耗尽失败，
+本次持久任务须为失败、已清理、无资产及发布记录，才允许
+60秒后继续持久游标，仍每轮最多五页／100条／20次有成本尝试、整轮420秒，
+不并行堆积任务，也不提前重发已受理或未知素材。其他失败保留原间隔及核对规则，
+空扫描须额外证明本轮持久游标已推进，才允许60秒继续。
+发送成功后仍等完整发送间隔。不因一条坏资源无限暂停来源和跟随群。
+自动扫描游标离开首页后，每轮先刷新首页，再从原页及偏移继续，
+首页刷新不覆盖后续分页进度；已发布、未知回执及有效冷却仍跳过。
+首页最多占用20个候选、其中最多2次有成本尝试，与后续分页共用原五页、
+100条、20次有成本尝试及420秒预算，避免首页坏素材阻塞后续页。
+首页刷新和候选存在不表示素材已通过大小、时长、格式或发送校验，
+也不会因此循环旧片、改变保存的分类ID或放宽资源限制。
+仍不跟随重定向，不放宽公网地址、
+字节范围、大小、时长、格式或实时权限校验。
+有效但超大小的清单不再错误进入公共备用播放器并误报为清单无效；
+分段／尾段HTTP拒绝与无效206字节范围分开记录，前者跳过，后者仍阻断。
+首段响应声明实际对象超过限制即停止后续下载，各分段的对象总大小须一致。
+上传／发送后的拒绝、未知及未发出结果原则上仍暂停核对，不能仅因错误名称属于
+候选错误而自动继续；仅上文2026-11-19明确未调用群消息的回读阶段例外可推进新素材。
+旧未知回执不改判、不重发。HTTP失败日志只记状态码，不记签名URL。
+实际恢复及收件证据见[维护记录](../../wangshangliao-maintenance.md)。
+
+## 漏判与延迟修复（2026-11-15，北京时间）
+
+新人观察期没有命中防袭群时，普通刷屏规则继续生效；真正的防袭群事件优先，
+不叠加普通警告或禁言。自动白名单新资格为昨日前30名且至少101条有效文字，
+不从第31名补位；公开群排行仍只显示前20名。
+数字规则只排除可信结构化@昵称，手打@或伪造／冲突标签不豁免，正文数字仍检查。
+固定数字禁言减少重复预读，近期受理仅保留最多256项、60秒内存查询提示；
+受理后的新消息仍实时核对目标、角色及原生禁言状态；
+受理前已收到的同轮缓冲消息按上节只清理，人工解禁和身份变化不沿用旧权限。
+未知不重试，不追罚历史。详见[内容规则](../../wangshangliao-content-rules.md)。
+
+GIF／WebP／APNG有限抽帧：最多解码12帧、合计3200万像素，
+识别最多3张变化画面，共用6秒预算及原有外层超时；单图5MiB和单帧1600万像素不变。
+零尺寸占位以实际字节核实，非零尺寸不符仍拒绝。
+损坏、超时、超限或抽帧不完整单列为未检查，不缓存为正常；
+图片只按已开启规则撤回，刷屏计数不等待OCR。部署和观察范围见维护记录。
+
+## 连续6位数字（2026-11-14）
+
+启用广告审核的已开通群，新正文含连续6位或更多数字时，先禁言1分钟，
+再独立撤回该条，不走三次警告、不改变原警告循环、不自动拉黑。
+全角数字同样识别，不跨空格、换行或分隔符拼接，不读取昵称或UID作为命中依据。
+正常长编号和举报中的连续数字也会命中；管理员、机器人及有效白名单仍受保护。
+已有原生禁言只撤回、不覆盖，明确拉黑短语仍优先其原流程。
+固定识别不等OCR或AI；实时核权、历史限制、独立回执与未知不重试不变。
+具体规则见[内容规则](../../wangshangliao-content-rules.md)，实际加载另见维护记录。
+
+原生禁言名单只在HTTP锁内最终提交核权时查询，省去一次重复目录及名单预读；
+名单未知或不完整仍阻断禁言，不缓存跨等待授权。撤回回执核对按账号单独运行
+至多一个后台任务，不占用新规则派发，重载等待实际数据库工作退出。
+原生并发、队列上限和消息正文存储策略不变。
+
+## 指定广告短语直接拉黑（2026-11-13）
+
+开启广告审核的群对新消息匹配`数字账号＋旺旺➕`、`正在开会打🐶／打狗`、
+`红了发数字口令`这些完整短语，任一命中：加入本群黑名单，
+按本群已配置时长禁言，再撤回违规消息，不走三次警告、不自动踢人。
+单独“旺旺”“口令”“888”不拉黑，引用、举报及原有受保护成员不扩大处罚。
+必须核实本版本接入证据、原始账本、当前身份和群权限；不追罚历史、不由AI决定。
+名单与意图持久化、同轮不重复续封，撤权／暂停／移除阻断未提交动作。
+禁言与撤回回执分别记录，禁言失败仍独立核权撤回，未知不重试。
+细则见[内容规则](../../wangshangliao-content-rules.md)，加载和验收见维护记录。
+
+## 广告禁言与撤回分离（2026-11-13）
+
+达到原禁言条件的普通广告，完成禁言决策后交给有界后台撤回，
+同成员后续规则不等待这次清理；前三次警告仍须原撤回成功才累计。
+排队、受理、拒绝与未知分别记录，撤回失败不抹去已受理禁言，未知不重试。
+普通递进禁言减少一次重复成员预读，最终仍核验原生群管权限、
+完整目录、冻结传输身份和目标角色；黑名单、防袭群及专属授权路径不变。
+原256条撤回上限和队满同步兜底保留，不以离线提速承诺平台零延迟。
+实际加载及证据边界见[维护记录](../../wangshangliao-maintenance.md)。
+
+## 后台工作不长时间占用消息循环（2026-11-11）
+
+定时／关键词发送与广告替换的SQLite写锁等待移到工作线程；
+发送回执收尾可以在取消时排空，只保存已知结果，不自动重试。
+同步原生授权保留精确实时读取，读锁冲突立即拒绝，未改群规则与保护名单。
+排行长文本按16条一批后台计算，批间让出消息循环并核验当前账号、群与账本；
+取消、撤权或切换身份后的结果不进入共享缓存。计数、排序及白名单门槛不变。
+这是响应性优化，不代表统计更快或真实高峰禁言已经验收；
+旧1305.875毫秒停顿缺少堆栈，不把离线复现冒称历史确定原因。
+加载和测量边界见[维护记录](../../wangshangliao-maintenance.md)。
+
+## 普通刷屏重复预检（2026-11-11，已加载）
+
+同轮禁言决策及原触发处理已完成，后续刷屏只减少重复目录预读，不减少新撤回的原生核权。
+去重绑定机器人、群、UID、传输身份、规则版本、时间窗口及测试代次；
+新警告批次和未完成触发仍保留预检查，保护身份、警告次数与禁言循环不变。
+精确重复的自动禁言先识别原记录，不为其他旧未知项发起远端核对或遮蔽原结果。
+未知仍未知、不自动重试，不用已有禁言推断原请求成功。
+本轮于北京时间21:37:58完整重启加载，21:38:16恢复在线；
+不以离线压测宣称正式群高峰已提速；详见维护记录。
+
+## 黑名单未知回执与当前状态（2026-11-11）
+
+处罚记录保存安全错误分类、数值平台代码、异常阶段和起止时间，不保存响应正文或凭证。
+请求超时、平台异常与成员离群分开解释；通用错误不能作为“已退群”证据。
+已受理动作的后续状态查询失败，不把原受理回执降成失败或未知。
+后台刷新黑名单时，对未知回执单独只读核对当前成员身份和平台禁言名单，
+整群共用一次禁言查询、额外查询最多等待8秒；失败仍显示未确认。
+当前在群、当前已禁言或当前未禁言都不证明原请求的成败、施罚人或准确时长，
+不会改写原未知审计、补罚、重试、续封或移除黑名单。
+额外查询不进入群命令或自动审核路径；历史未记录的具体原因不补造。
+
+## 刷屏撤回独立清理（2026-11-07）
+
+达到原禁言条件仍先禁言；批量撤回使用每机器人256条有界队列和一个独立清理任务，
+不占原4个规则工作槽。队满回到原同步处理，不丢任务、不承诺无限容量。
+待撤回显示“撤回清理排队中”，不冒称成功，并阻止这些消息继续触发AI或关键词回复。
+普通警告／禁言循环、保护成员和最终原生核权不变；不等待下载或OCR判断刷屏。
+刷屏预检查仅可复用1秒有效完整快照，真正提交新动作仍重新核权。
+并发撤回只等待原请求回执，不重复发送。后台每5秒最多核对32条未知撤回，
+仅按完全匹配的原生终态证据修正审计；平台受理不冒充手机已撤回，未知不重试。
+数据库繁忙让出维护轮次，角色补查共用8秒预算；超时仍待核验，不推断分页完整。
+部署、离线压测与真实运行证据分别见维护记录。
+
+## 调度提速与未知禁言核对（2026-11-07）
+
+确定规则工作任务完成即唤醒下一项，保留4个并发、256项待办和同成员顺序；
+健康快速通道接手可信入站事件后，普通聊天流水线不再重复等待相同处罚的网络调用。
+交接不等于处罚成功，排队、执行、原生目录与OCR分别计时。
+已有撤回回执只读复用，未知不重试；新撤回仍执行完整成员核验。
+旧未知自动禁言仅在记录时长已过、存在匹配已提交未知终态、原生当前禁言名单明确无此人时
+隔离旧项；保留未知审计，不重放原消息，只允许新的违规另建意图。
+提交前重新核对当前禁言与权限，已有禁言、读失败、撤权或身份变化继续阻断。
+不改普通处罚规则、名单、活动或财务；不能抢占已提交请求，也不以离线调度代替手机验收。
+实现、证据范围与发布状态见[维护记录](../../wangshangliao-maintenance.md)。
+
+## 广告审核的行数规则（2026-11-06）
+
+本群广告审核开启时，单条消息超过7行（8行及以上）按广告处理，沿用原撤回警告及递进禁言。
+实际换行才计数，空行与末尾空行计入，CRLF只计一次；屏幕自动折行和字面`\n`不计。
+不要求关键词、联系方式、下载或OCR，普通多行聊天及引用举报也会命中此格式限制。
+7行及以内不因本条处理，其他广告关键词及推广组合仍独立识别；取代原5行阈值。
+关闭广告审核则停用，群主／管理员／机器人及有效白名单保护不变。
+不回放旧消息，发布与实群验收另查维护记录。
+
+## 视频、合并转发刷屏优先级（2026-11-05）
+
+受限视频与合并转发单条仍只撤回；有真实入站账本核验的刷屏证据时，
+不再被「仅撤回」分支跳过普通警告／禁言循环。达到禁言条件先禁言，再独立撤回、最后提示。
+已撤回的同轮消息不重复提交，但仍是刷屏证据；不下载视频、不等待OCR、不改阈值或名单。
+00:42:09北京时间热加载，1187项回归通过、2条件跳过；
+不补罚历史消息，新的实群自动禁言及手机展示没有据此宣称通过。
+
+## 昵称前缀自动拉黑（2026-11-03）
+
+服务端用实例私有`blacklist_prefixes.json`授权机器人及昵称话术，可指定群列表，
+或使用`all_managed`覆盖当前及以后已开通、有原生管理权限的群。不开放AI或群聊修改此授权。
+只按最新完整目录的真实群昵称匹配指定话术开头或「加＋6至12位号码＋指定话术」；
+兼容全角输入和P／p，不匹配消息正文，不推断换号者身份。
+检查当前成员，可信入群通知唤醒并定期补查。全群模式每账号只并发一轮、启动间隔至少3秒，
+同群入群唤醒合并为30秒，定期补查目标间隔120秒；不在每条消息下载图片或等待OCR。
+同群复用有界黑名单任务，每轮最多提交20次新处罚，其他待办留到后续轮次。
+群主、管理员、机器人受保护；手动白名单冲突保留并单列，不擅自删白。
+入黑和禁言独立审计，新的前缀处罚意图与真实入群轮次、管理命令分别命名；
+同一名单周期一次，未知不重试，已在禁言的不续长或缩短。
+首次昵称处罚固定7天（10080分钟），不改本群设置；后续真实重入继续由原黑名单流程按
+群设置时长核验后处理，不踢人。
+规则开启时手动删黑但保留匹配昵称可再次自动纳入；停用私有规则不自动删黑、解禁或删除审计。
+以上为实现契约，已加载与真实执行证据另查维护记录。
+
+## 当前群规则与WebUI
+
+2026-11-03新增独立禁言专属授权：服务端明确授权且仍列入专门汇报的成员，
+仅可在指定机器人和群用真实`@成员 禁言128`禁言128分钟（1至4320整分钟，最多3天）。
+`@成员 禁言4320`为3天，超限拒绝；只扩展此专属入口，普通自动处罚上限不变。
+不授踢人、解禁、通用名单、规则或财务权限；普通管理及汇报名单本身不授权。
+自己、群主、管理员、机器人和已有禁言受保护，拒绝时说明实际原因。
+2026-11-21调整：合法委托禁言在最终提交前，自动移除目标在本机器人、本群的
+手动／有效自动发言白名单，再提交指定分钟数的禁言，受理后独立撤回命令前30分钟消息。
+自动资格沿用明确移出的抑制规则，不会按同一旧资格立即加回；不改其他成员或群的名单，
+也不授权单独加白、删白或黑名单管理。排队时撤权、暂停或目标晋升不移除名单。
+移除只执行一次并保留原名单审计；移除后的禁言失败／未知会分别提示，不冒称成功、
+不自动恢复白名单或重试。若管理员随后重新加白，未提交的后续撤回停止，不再次移除新设置。
+2026-11-20修正黑名单衔接：仅有黑名单记录、当前原生禁言已不存在的普通成员，
+可被新发出的授权命令按填写的分钟数禁言，仍最多3天；
+不删除或修改黑名单，不重设重入时长，不自动续封，也不授予黑名单长禁言或名单管理权限。
+已有原生禁言仍拒绝覆盖；名单存在不等于当前仍在禁言。
+提交前重新核权，未知不重试，受理后仍按原流程安排本群命令前30分钟消息撤回。
+此段是实现规则，部署与实群验收另核对维护记录。
+
+全部私信菜单、好友自动审批与欢迎、个人知识、客服、私信AI／管理员指引、
+财务聊天及图片录入退役；历史业务资料不删除。
+群内固定命令、真实@／可信原生回复黑白名单与WebUI规则、图片、活动、邀请记账／结账保留。
+普通群管理不自动获得全局后台访问权，完整[旧→新映射](wangshangliao-start.md)和
+[当前命令树](wangshangliao-command-tree.md)为操作入口。
+已于**2026-11-02 01:48北京时间**完整重启加载；禁言优先已加载，
+防袭群六个正式群仍关闭，完整实群验收未完成。
+
+普通广告和刷屏共用每轮前三次撤回警告，再禁言1／3／10分钟，10分钟处罚结束后重新三次警告。
+刷屏阈值为同成员3秒5条、10秒15条，或30秒5条同文；媒体参与速率计数。
+需要禁言时先核权保存意图并提交禁言，再独立撤回，必要提示最后发。
+禁言未知或拒绝不重试；撤回仍独立核权，通知失败不改写受理禁言。
+自动白名单新资格按北京时间昨日TOP30且至少101条有效文字，不从第31名补位；
+30秒核对与刷新、同成员30秒最多一条、同文5分钟去重不变。
+有效聊天刷新7天保留，连续7天无有效文字退出，已保留者无需每天重新上榜；总人数可超过30。
+手动白名单不变，黑名单优先；名单、原生管理及机器人身份保护不因提速放宽。
+
+图片只经WebUI上传：关键词每条1张、定时每计划最多3张每次轮换1张，
+静态JPG／PNG／WebP每张原图≤5MB，正文≤2000字。
+关键词精确优先，其余按保存顺序仅命中一条，默认同群同规则冷却30秒；
+命中、冷却或发送失败均不转AI。先图后文，部分／未知不重发。
+三条错峰为三个独立计划，默认00／20／40分，各60分钟，应用时间只改草稿，仍需预览确认启用。
+
+## 图片排队与审核记录保留
+
+已加载修复把图片满4项就跳过改为有界等待：全插件64项、单账号32项、单群16项，
+最多两个执行任务，按账号及群轮转。排队仍消耗原消息30秒处理时限，不阻塞刷屏判断或先禁言；
+超载、超时及撤权明确计为未检查，既不算正常图片，也不因未检查直接处罚。
+审核工作记录只清理超过90天、结果明确且没有未决关联的部分；未知回执、
+渐进处罚循环和原生操作幂等继续保留，历史消息不会因清理后再次到达而重新处罚。
+后台小批次清理，写锁争用退让，不在每条消息上清理数据库。
+细节与容量边界见[内容规则](../../wangshangliao-content-rules.md)及
+[数据库维护](../../wangshangliao-database.md)。
+**2026-11-02北京时间已加载**，不据此声称生产漏检已消失或真实端到端验收通过。
+
+## 处理结果与重入等待（2026-10-30修复）
+
+内容规则的“已处理消息”不等于撤回或禁言成功。执行前成员核验失败单独显示，
+保留安全错误类别及数值平台错误码；执行拒绝和结果未知不再写成“仅记录”。
+旧的“仅记录”记录改为“旧记录未确认执行结果”，不倒推或改写历史结果。
+规则工作日志读取实际留存结果，不再统一记录completed；收件分发结束记录dispatch_finished。
+已受理的原处罚不会因后续警告通知失败被抹去，也不自动重放失败或未知请求。
+
+真实入群通知持久化后直接唤醒有界、按群独立的检查，不等待普通群目录轮询完成。
+非黑名单成员的入群不请求完整成员和入群目录。普通成员、发言白名单不会授权处罚；
+命中黑名单仍须验证真实新入群、完整成员目录、创建者和机器人当前管理权限。
+同群并发成员读取共用一次在途核验；未说明原因的-1只读重试一次，持续拒绝短暂抑制重复查询，
+不回退旧名单，不承诺平台限流或网络故障期间零延迟。
+
+已绑定本群的管理员可在关闭普通群回复时使用真实@／可信回复的黑名单、移除黑名单，
+以及真实@白名单和黑名单列表。仅放行这些固定管理入口及一条受控结果回复，
+不打开普通机器人聊天，不跳过命令本身的权限、身份及目标保护。
+加载时间和实群效果另查维护记录，离线通过不等于真实重入禁言验收。
+
+## 成员接口失败与黑名单提示（2026-10-30）
+
+黑名单命令必须实时读取完整成员目录，不能用旧名单替代管理员和目标身份核验。
+成员读取遇到平台未说明原因的 `-1` 拒绝时，最多等待1秒再读取一次；
+只重试这个只读步骤，不重试禁言、撤回、名单写入或未知回执。
+鉴权失效、二级安全验证、限流、网络超时及成员资料冲突不使用该重试。
+等待后仍须核对原账号、服务状态和权限，取消或撤权立即停止。
+若平台持续拒绝，群内提示明确说明成员接口不可用，不再错误提示“请检查命令”；
+后台也说明未使用旧名单继续操作。此前失败的命令不会自动重放。
+后台重入检查发现机器人已失去群管权限、群已停用或机器人已离群时，
+将该待处理通知标记为撤权，不再每轮为它重复请求成员目录；以后恢复权限也不重放它。
+
+## 变体广告识别（2026-10-29）
+
+已开启广告审核的群沿用固定规则识别三类组合：指向符号配整句“几十款／多苔有扶”招揽、
+“拿扶／拿福＋5至12位账号”，以及5至12位中文／阿拉伯数字联系方式配定时爆料网红视频推广。
+兼容全角、空白、零宽字符及指向表情的肤色；不将任意箭头、中文数字、普通提问或举报引用
+一律撤回，也不用这些数字解析成员身份。字面关键词仍按原配置，不增加AI调用。
+只处理新消息；现有广告开关、白名单、管理员／机器人保护及递进处罚不变。
+共享识别器补修不等于已证明每个群收到所有消息，加载及实群效果另查维护证据。
+
+## 刷屏消息批量撤回
+
+新增入口：**旺商聊管理 → 处罚记录 → 刷屏消息批量撤回**，不替换现有禁言和审计入口。
+选择机器人和群，搜索名称或 UID，明确选择一名普通成员，选择最近5、15、30或60分钟。
+默认截止到现在，也可指定北京时间的历史截止时间；整个范围必须位于最近24小时内。
+可搜索已离群成员的原昵称或 UID；结果明确标注“已离群”，只使用本机器人、本群
+最近24小时的原始消息和先前完整成员目录验证过的 UID／原生账号绑定，不猜昵称身份。
+点击“预览撤回”核对成员、命中条数、北京时间和消息ID，再点击“确认撤回”。
+只选择原始账本中可重新核实的刷屏窗口，不混入普通聊天，也不接受客户端任意指定消息ID。
+只处理当前机器人、当前群的消息；单次最多500条，超限需缩短时间后重新预览，不静默截断。
+
+这是后台管理员明确确认的手动撤回，**白名单成员也可以处理**；
+不移除其白名单、不加黑名单、不追加警告或禁言。群主、管理员和机器人仍受保护。
+预览5分钟失效，绑定操作者、机器人、群、成员原生身份、权限版本及确切消息内容，只能使用一次。
+确认后同一机器人最多运行一个批次，逐条串行撤回，上一条返回后再等待3—5秒；
+不并发、不瞬间批量请求，新批次沿用该机器人的冷却时间。保守限速不能保证平台不触发风控；
+每条重新核对权限、成员身份和账本。可“停止后续撤回”，已在途的请求单独保留回执。
+已离群目标必须仍不在最新完整目录中，原账号也不能被其他当前成员占用；
+重新进群、身份绑定冲突或成为机器人会停止旧批次，需重新核对并预览。
+该能力仅供后台明确确认的历史撤回，不放宽普通自动撤回、黑名单或禁言权限。
+接入器契约变更部署时需要一次受控完整重启，不能只热重载插件。
+
+进度区分平台受理、独立核实、跳过、未知、拒绝和未提交；
+**平台受理不代表手机已确认消失**。已有成功回执的消息跳过；
+已有未知或拒绝的撤回请求不重复提交。未知、拒绝、撤权、暂停、目标晋升或身份变化会停止后续操作。
+任务与回执持久化，关闭页面不丢失进度，重启后不自动续跑中断批次；
+可刷新核对，之后需重新预览才能提交新的批次。过期或平台拒绝的消息不能保证撤回成功。
+此处描述实现行为，不代表已部署或完成真实群验收。
+
+![批量撤回手机预览](/images/wangshangliao/bulk-recall-mobile.png)
+![批量撤回桌面预览](/images/wangshangliao/bulk-recall-desktop.png)
+
+## 黑名单真实重入与未知回执隔离（2026-10-26）
+
+修复历史“结果未知”阻断同一成员所有后续入群的问题。**同一次真实入群只处罚一次**：
+重复通知、重复命令、重启及改名不会重发旧禁言。旧请求仍在途、没有完成审计，
+或入群实际发生在旧请求完成之前，继续暂停核对，不自动重试。
+
+旧禁言请求已结束且有不可修改的完成审计时，**之后新发生并经平台入群记录、
+完整成员目录及当前权限核实的真实重入**，可以创建独立的禁言意图，
+按本机器人＋本群当前配置时长重新禁言，不再被历史未知记录永久挡住。
+原来的未知状态、回执与审计原样保留，不改成成功；新命令也不能借此重试未知处罚。
+名单移除、目标晋升管理员、机器人失去群管或群暂停仍会阻断提交。
+不增加自动踢人，不放宽普通禁言24小时上限，也不在普通发言时循环续封。
+平台受理、当前在禁言名单、手机显示和未来实际到期是不同证据，不能相互代替。
+
+## 每日群与成员发言统计（2026-10-26）
+
+新增独立入口 **群管理 → 发言统计**，按所选机器人和当前群隔离。
+北京时间每天00:00切换当天，从零计数；只能查看**今日和昨日**，
+更早的统计明细、昵称与游标自动清理，停用账号的统计同样到期清理。
+这是统计专用存储，不删除消息账本、处罚审计、财务或活动记录。
+
+群统计显示有效消息数、活跃人数、文字／表情、图片、视频、转发数量、
+小时分布及当日前30名。按消息逐条计数；撤回及违规消息、机器人消息、
+已识别管理命令不计，最近30秒等待核对，后台约20秒增量收集，
+页面约30秒刷新。显示“正在补齐”时不能把局部结果视作完整数据。
+重启沿用已保存的去重游标，仅从现有可信账本补齐昨日及今日，
+不重放消息或处罚，也不保存正文和图片内容。
+
+成员统计在同页输入名称或UID搜索，选择明确成员后查看当日／昨日条数、
+首次和最近发言及小时分布。当前完整目录有缓存时支持无发言成员；
+最近两天发过言的已离群成员也可查询。没有记录显示0，不从其他群猜人。
+**本页活跃前30名不是自动白名单授予榜**：自动白名单仍按昨日有效文字榜，
+保留每30秒最多一条、同文五分钟去重；前30名且至少101条新获自动资格。
+已达标者跨日保留，每次有效文字发言刷新7天保留期，连续7天无有效文字聊天退出；
+无需每天重新达标，总人数可超过20。只增加7天活跃时间摘要，不额外保留7天正文。
+手动白名单不变，明确移出不按旧资格加回，黑名单优先；加载状态另核对维护记录。
+
+## 管理授权变更与定时发言（2026-10-26）
+
+增减其他机器人管理员不再使已确认的定时发言和关键词回复永久失效。
+仅在原计划绑定当前群版本、同一入群代数且原创建人仍获授权时，
+与管理员变更在同一事务内更新版本绑定；后台总控创建的计划不依赖某一群管理员。
+已在途操作仍受旧版本阻断，下次轮次重新校验最新目录、原生权限和主动发送授权。
+创建人被撤权、群暂停、离群或机器人失去群管权限时不会自动恢复计划；
+此前已过期的版本也不会因再次授予权限而自行复活。
+
+历史漏发不补发，结果未知不重试。管理员可在原群预览并确认保存未改动的计划，
+恢复下一次未来时刻；文案、图片与发送时刻可保持原值。
+同账号跨群计划沿用串行发送、组间至少3秒间隔，图片先于正文且间隔至少1秒。
+
+## 名单指令清理与新增关键词（2026-10-25）
+
+群内真实`@一名成员 黑名单`、`@一名成员 白名单`等固定管理指令，
+管理员发送的**本条指令消息**与机器人处理结果沿用约12秒自动清理机制；
+不会因此撤回被@成员的其他消息。仅清理展示，不删除原始账本、处罚回执或审计，
+也不重试未知处罚。下方10月24日“保留管理员原消息”描述的是当时版本。
+发送者仍须同时具有本群原生群主／管理员身份和本群机器人管理授权；
+只有原生群管身份不会自动获得机器人权限，拒绝提示会说明这两个条件。
+
+默认广告审核关键词在原列表基础上追加`的来`、`私我`、`大秀`；
+汇赢1417872、鼎峰1459534、真龙1516387同步追加这三项，
+保留各群其余关键词、组合规则、图文计划、成员名单及管理授权。
+这些是审核关键词，不是关键词自动回复，也不改变既有警告和禁言递进规则。
+
+## 历史配置记录（2026-10-23 23:39）
+
+管理员原生@一人或回复其可核实的同群原消息发送`黑名单`，直接登记名单，
+**不立即禁言或踢出**；以后可信真实重新入群才按本机器人本群的已确认时长禁言。
+先移除另一名单再添加，不能同时新加黑白名单；群主、管理员和机器人仍受保护。
+移除黑名单不自动解禁，解禁也不会移除名单。
+
+23:39:48北京时间已读回确认：本次授权的三个群仅对齐群管拦截规则和重入禁言时长，
+使用**7天（10080分钟）**；一条指定白名单已移除，其黑名单保留。
+这是三个群的配置快照，**不把产品默认29天改为7天，也不自动同步其他群或成员名单**。
+未复制图文计划或关键词自动回复。离线回归通过不等于实际禁言已测；
+本轮未执行新的实群处罚，完整范围见[维护记录](../../wangshangliao-maintenance.md)。
+下方较早轮次的“无真实名单操作／历史交集保留”仍按原日期解释。
+
+## 历史黑名单流程与加载证据（2026-10-23）
+
+本节为2026-10-23当时契约：**黑名单不再踢人，每次可信真实重新入群直接禁言并留群**。
+北京时间2026-10-23 **20:02:56完整重启已加载**（PID3317496，NRestarts=0），在线配置流程验证通过；
+**本轮真实新重入／禁言处罚未测**，不能把离线回归或设置读回当作实群处罚验收。
+当日16:53:53加载及随后“三踢后长禁言”验收属于旧策略历史，不能作为新规则通过的证据。
+用户后续回复「看得见」，记录为对应展示的**用户手机显示确认**，不扩展为其他画面或新策略验收；
+29天后的真实到期尚未发生验证，不能以手机显示、平台受理或当前禁言状态替代。
+黑名单绑定**同一接收机器人账号＋同一群＋经核验的目标身份**，不能跨群或跨机器人沿用。
+
+列入后，只有可信的**实际重新入群**才触发该路径，首次及以后每次均按本机器人本群已确认的
+时长**直接禁言并留在群内，不再踢出**，不以前三次踢出或历史成功次数作为前置条件。
+普通发言、重复入群通知、重启或重复添加不触发处罚或续封。时长修改**只影响确认后新的可信真实重入**，
+不自动重设已有禁言、不追罚已在群成员、不追放历史通知，也不建立每日续封任务。
+回执未知时暂停该次处理，先核对原回执与平台状态，不重试、不清历史或伪造成功。
+2026-10-26起，已完成请求之后新发生的可信真实重入按上方隔离规则单独授权。
+后台移除名单**不解除已有禁言**。2026-11-02北京时间已加载修复：
+机器人命令／后台管理入口核验解禁后**同时移出本群当前黑名单**，
+名单版本变化、撤权、未知回执或核验失败不强删，分别显示平台及名单结果。
+手机端直接解禁暂未接入可信事件同步；自然到期和查询未禁言不会自动删名单。
+
+### 旧规则到新规则
+
+| 旧策略（2026-10-23较早轮次，仅历史） | 当前契约（已加载，真实重入未测） |
+| --- | --- |
+| 前三次真实重入成功踢出，累计到三 | 每次可信真实重入直接禁言并留群，不再踢出 |
+| 第四次及以后固定29天禁言 | 首次起使用本机器人本群已确认时长；默认29天，可设1..41760整分钟 |
+| 成功踢出计数决定处罚阶段 | 历史计数及回执保留作证据，不再驱动新处罚阶段 |
+| 后台「群管理 → 规则 → 黑名单」 | 后台「群管理 → 规则 → 黑名单设置」，名单及时长修改仍须预览本人确认 |
+
+群主、管理员、机器人受保护；唯一例外是**精确授权的隔离fixture**，
+仅用于限定机器人、群、目标、动作及有效窗口的测试，不授予正式群例外。
+发言白名单**不能覆盖黑名单**。普通广告／刷屏的自动踢出仍禁止；
+普通禁言的24小时上限不变，1..41760分钟的范围只限这条黑名单重入规则，不能用于延长普通处罚。
+管理员指引AI只能说明步骤，不能查询实时名单、执行、代确认或声称操作成功。
+
+**验证层级**：离线综合回归1229 passed／2 skipped／1条audioop警告；
+后补权限提示257 passed／2 skipped，覆盖重叠不累加。边界／换算、隔离、确认与保护等离线覆盖不等于真实处罚。
+三项并发补修已验证：旧通知不套新时长、最后同步权限fence、确证未提交不误记unknown；
+真正unknown保留、不重试。20:10:45测试群1459282在线41760→60→41760的
+读取／预览／本人确认提交／读回通过，预览不写入，默认已恢复。
+首次两次读取因接收机器人为普通成员被409保护拒绝，无写入；已补具体权限提示，
+成员操作重新搜索，时长操作重新预览。本轮无新踢人或禁言实际处罚。
+20:24:00保护复核完成，其他保护面匹配；测试版本217→220和已审计鼎峰后台并发version4／5保留，
+tenants原始整体hash不全同，不宣称正式群从未变动。详见[维护记录](../../wangshangliao-maintenance.md)。
+**仍未验证的是本轮新的真实重入／禁言及未来真实到期**。旧三踢、手机显示确认与新规则证据分开读取。
+本次文档更新不执行生产操作，重新生成教程／索引／PDF，不向dist同步。
+
+![黑名单设置与90分钟确认预览，2026-10-23的390px离线UI夹具，不代表发布、实群或手机验收](/images/wangshangliao/member-blacklist-mobile.png)
+
+![黑名单退群成员移除预览，2026-10-23的390px离线UI夹具；移除不解禁，不代表已加载或实群验收](/images/wangshangliao/member-blacklist-remove-mobile.png)
+
+## 关键词配图与三条错峰（2026-10-23）
+
+定时区域新增 **三条消息 · 每小时循环**，可选择三个已有计划，
+或用 **新增三条计划** 创建三个默认关闭的草稿。每条有独立正文、配图和每小时发送分钟；
+默认第1条00分、第2条20分、第3条40分，相隔20分钟，每条60分钟循环一次。
+可以改为不同间隔，例如00、15、45分，对应15／30／15分钟（最后一段跨到下一小时）。
+三条必须不同且按所列顺序绕一小时；应用后为全天24个北京时间固定时刻，
+会替换所选计划原先的时段／时刻。不想全天发送时继续使用单计划的每日时段模式。
+**应用三条时间** 只填入草稿、保留各计划启用状态，最后仍须 **预览修改 → 确认保存**。
+不会自动补内容、启用计划或向任何群发消息；原有配置不因上线自动改写。
+三条错峰是**三个独立计划**，不是同一计划一次连发三图。新计划须分别启用，
+核对00／20／40分及正文配图后预览并确认保存，不能仅点“应用三条时间”。
+
+2026-10-25调度修复：仅修改广告审核、防刷屏或拦截词时，原本有效的图文授权随群版本原子更新，
+不再要求重存轮播。改管理员、暂停、退群／重新入群、权限丢失或原授权已过期时不自动续接，
+后台显示授权变化并要求重新预览确认；已在途的旧版本任务仍会停止。
+同一机器人在多个群同刻到期时逐群排队，图片确认后至少等1秒发正文，一群结束后至少等3秒开始下一群。
+到期后最多允许120秒完成发送前入队／权限核验；超时跳过并记录原因，不补发错过时段。
+这是本地节流，不是平台限流额度承诺；被拒绝、未知或部分送达均不自动重试，
+未知／部分结果继续暂停核对。后台显示最近一轮发送前跳过或拒绝提示。
+
+上传失败：检查JPG／PNG／WebP静态格式、原图≤5MB、当前机器人／群及权限；
+等进度结束或超时控件恢复，先查是否已有素材／保存结果，再由本人重新选图、预览确认。
+结果未知先暂停核对，不重复上传或提交旧令牌；未保存、未启用都不代表已投放。
+选错群先取消草稿或等待收图，再重新选群；没有后台权限不索要总控密码。
+本次只更新说明；图片与三条错峰的新集成／手机客户端验收仍须另行计划，
+下方旧截图与日期证据不能替代本次验收。
+
+![关键词配图手机宽度表单，离线测试](/images/wangshangliao/keyword-image-mobile.png)
+
+![三条错峰时间表单，离线测试](/images/wangshangliao/three-message-timing.png)
+
+### 审核不等待聊天限流
+
+未启用模型审核时，可信新消息中的高置信广告、关键词及多词组合规则与刷屏
+走独立有界队列，不受聊天／AI回复排队影响。执行前仍核对当前群规则、原生权限、
+目标身份及发言白名单；管理员、群主和已接入机器人仍受保护。
+重复消息不重复处罚，未知回执不自动重试，也不补罚热加载前的广告。
+组合规则要求所有词同时出现，规则名称不是关键词。前三次成功撤回只警告的递进
+模式不变，不能把“命中”或“任务完成”当作平台已撤回／禁言。
+
+### 新群默认规则模板
+
+服务端维护 `open_store.py` 中版本化的 `DEFAULT_GROUP_RULES`。版本1启用广告审核、
+防刷屏，含21条高风险短语和11条多词同时命中的组合规则，覆盖收款截图招揽、
+账号出租、验证码接码、视频代发及项目群引流等。不把“宋、58、小额、兼职、
+蛋糕”等宽泛词或域名后缀作为模板的独立拦截词；举报、引用和反诈提醒继续受保护。
+
+原生“开通／认领”和服务端“规则开通”在同一授权事务内初始化模板：
+只有仍为初始空规则的群才复制；已定制的规则保留。仅发现或加入群不生效，
+未满足邀请／服务端准入、原生权限或版本检查时不写入。
+每群获得独立副本，后续修改、暂停恢复及重启不覆盖其他群；更新模板也不批量同步
+已开通群。服务端规则开通的确认令牌同时绑定模板内容和版本，模板变化须重新预览。
+激活审计保存实际规则及模板版本，历史消息只作离线分析，不重放或补罚。
+
+### 仅规则开通
+
+机器人主动入群时，服务端可在“开通与规则”选择一名经实时原生目录核验的群主／管理员，
+预览并确认“规则开通”。后台入口为 `rules_provision_preview`、`rules_provision`，
+只接受机器人账号、群号、租户版本、管理员 UID 及确认令牌，不接受套餐或任意配置。
+令牌绑定后台操作者、成员代次、版本及管理员真实发送者身份；撤权、换身份或超时均失效。
+
+关键词只在群内触发，普通成员可用，按机器人账号和群隔离。
+支持同义词、整句精确和包含匹配，不使用 AI、正则或语义猜测。
+精确优先，其他按保存顺序，只命中一条；默认同群同规则冷却30秒。
+“广告审核关键词”和“关键词自动回复”分别存储。业务回复和广告不按管理命令12秒撤回。
+
+### 升级正式 AI 准入
+
+服务端在“开通与规则”或“群聊与热群AI”选择已开通的仅规则群，
+点击“预览升级正式AI”，核对机器人账号、群号后“确认升级”。
+接口为 `ai_admission_preview`、`ai_admission`，只接受账号、群号、
+租户版本及确认令牌；群聊命令和普通管理员不能调用此服务端入口。
+群及服务必须未暂停，机器人和现有授权管理员须仍有经实时完整目录核验的原生管理身份。
+十分钟单次令牌绑定后台操作者、租户完整快照、成员代次、管理员发送者身份与服务版本；
+离群、撤权、改规则、身份变化或版本冲突后须重新预览。
+
+![正式AI准入预览（离线测试群）](/images/wangshangliao/ai-admission-desktop.png)
+
+![手机端升级确认（离线测试群）](/images/wangshangliao/ai-admission-mobile.png)
+
+### 本群发言白名单
+
+```text
+白名单
+@一名成员 白名单
+移除白名单 当前名／保存旧名／精确UID
+选择白名单 本次搜索结果序号
+确认白名单 预览令牌
+```
+
+群内直接添加在写入前和事务提交前复核原生管理权、目标真实@及完整目录。
+后台添加的搜索、选择、确认均核验完整原生成员目录；移除核对本群已保存记录，不要求目标仍在群。
+两种操作均重新检查权限和版本。预览十分钟有效，
+确认必须使用新消息；切换群、重新搜索、取消、操作者／机器人权限变化及名单版本冲突均拒绝旧选择。
+**仅添加**还会因目标成员身份或名称变化拒绝旧选择；
+**移除目标只绑定已存UID＋peer＋名单版本，不因目标改名或退群拒绝**，
+操作者和机器人的当前权限仍须强制核验。后台接口 `member_whitelist`
+添加仍接受版本化群作用域、名称查询、服务端选择令牌及结果序号，不提供任意成员账号写入；
+移除的精确UID查询仅定位同一作用域的已有记录，不能用于添加。
+变更持久化并独立审计，重启保留；已有服务端白名单记录兼容，不被覆盖。
+
+2026-10-22源码补充：`member_whitelist`守卫在`authority_guard()`后，将
+`service.store.tenant(account, group)`与原租户完整快照比较，变化即拒绝`tenant_changed`。
+入写前及事务提交前均复用该守卫；已纳入上述最终回归并随完整重启加载。
+
+### 仅白名单成员可发视频
+
+后台“群管理 → 规则”的**仅白名单成员可发视频**按机器人和群独立保存，旧群缺省关闭。
+开启后，仅对平台识别的真实视频消息执行：非白名单普通成员的视频撤回，
+不因此发送警告、增加广告违规次数或禁言；手动及有效自动白名单可发视频。
+群主、原生管理员和机器人仍受保护。图片、表情、语音、文件名不按视频处理；
+刷屏规则独立适用。后台保存前复核版本，旧页面漏传已存在的开关会拒绝，避免静默关闭。
+快速审核与普通消息处理共用同一原消息操作号，重复事件不重复撤回，未知回执不自动重试。
+
+![白名单列表与逐行移除图标，含退群、同名及历史双名单记录，2026-10-23离线UI夹具](/images/wangshangliao/member-whitelist-desktop.png)
+
+![白名单按已存UID移除退群成员的确认预览，2026-10-23的390px离线UI夹具；不自动解禁或删除另一名单](/images/wangshangliao/member-whitelist-mobile.png)
+
+## 群内命令
+
+群内默认当前群。本群授权管理可维护：
+
+```text
+关键词回复
+添加回复 名称|精确|词一/词二|回复正文
+添加回复 名称|包含|词一/词二|回复正文
+修改回复 序号 名称|精确|词一/词二|回复正文
+启用回复 序号
+停用回复 序号
+删除回复 序号
+确认回复 预览令牌
+定时广告
+添加广告 名称|每日|09:00,18:00|已确认文案
+添加广告 名称|间隔|09:00-22:00|60|已确认文案
+修改广告 序号 名称|每日|09:00|已确认文案
+启用广告 序号
+停用广告 序号
+删除广告 序号
+确认广告 预览令牌
+```
+
+所有增删改和启停先预览，再由同一发送者在同一对话两分钟内确认。
+版本或权限变化则拒绝旧提交。新规则默认关闭，不自动填链接、投放文案或开启正式群。
+
+## 广告发送
+
+![群规则与定时广告](/images/wangshangliao/business-rules-config.png)
+
+计划、游标及发送意图持久化。同一计划时刻只认领一次；断线、重启不补发错过时刻。
+未知发送回执暂停核对，不盲目重发。暂停、离群、撤权、失去机器人原生管理权限、
+关闭群回复或主动发送授权都停止投放。离群清理本账号本群的规则与游标，保留最小发送审计。
+
+## 加拿大28只读工具
+
+只访问固定 `https://pc28.world` 域名及固定 GET 接口：
+最新开奖、历史（10／20／30／50期）、遗漏、长龙、第三方下期预测。
+遵守每 IP 每分钟60次上限、短缓存及429退避，内部保留来源标识用于核验；接口说明：
+[pc28.world/apidoc](https://pc28.world/apidoc)。
+
+只采用“接口预测＋走势解读”，不自建选号算法。空预测、过期、休盘、超时或失败时明确说明，
+仅展示已核验历史或查询指引，不编造号码、下期概率或必中结论。
+群内输出不展示来源域名或链接，包括模型续答及固定失败模板；
+保留“第三方数据仅供参考，不保证下期结果”的提示，不影响内部来源核验。
+
+每轮最多一次工具查询、两次模型请求，整轮45秒。
+两次模型请求独立核价、计次、预算预留和结算；续调仅复用本轮冷却资格。
+第二次不能调用则展示固定模板的已核验数据或失败原因，不豁免额度或权限。
+第二段生成被截断或只返回思考草稿也走同一模板，不发送半成品；历史摘要只统计
+已核验期次的大小、单双次数，不构造预测算法。实际已发出的两段请求仍分别结算。
+`group_ai.py`在工具续调和投递前复核原生会话快照，删除、切换或编辑使旧快照失效。
+续调已发出但结果未知时以`model_result_unknown`锁定群AI，保留费用状态，
+不自动再次调用；不能用固定模板回退绕过这道守卫。
+历史统计和长龙分类直接使用确定性摘要，不再由第二段模型计算次数或把周期、
+交替误写为连续；这两类正常查询只需一次模型请求，同样隐藏来源链接并保留随机性提示。
+
+## 验收与回滚
+
+仅在测试群 `1459282` 的既有三账号受控窗口验收；缺少原生管理权限、预算、
+承担人本人确认时报告阻断，不自动扩大授权。验收结束恢复窗口和临时设置。
+不改变正式群 AI 开关，不修改财务账本，不重启连接器。
+发布前保留源码、静态页、配置和最小审计快照；通过全量回归与浏览器检查后再加载插件。
+
+### 真实对话实验
+
+`scripts/check_wsl_warm_dialogue_model.py` 使用当前热群配置、人格、真实模型和真实
+PC28接口，但以独立数据库、模拟群权限与投递核验模型和业务链路，不能代替实群
+原生发送验收。费用计量保存在实验库；供应商真实请求仍可能扣费。
+保留一分钟冷却，单次实验最多16次模型请求；`--cases` 可选择定向复测，
+不将超时或空预测说成正常查询成功。详细方法见[测试与验收](wangshangliao-testing.md)。
+
+### 2026-10-20 现场预检
+
+测试群 `1459282` 的既有三账号已核对在线。成员选择接口不列出机器人自身，
+不能把选择列表只有两名用户误判为机器人离群。
+当前原生机器人群管理权限缺失、测试群 AI 未由服务端开通、承担人未本人确认。
+因此本轮实群对话、昵称及12秒撤回验收尚未执行；没有为验收提升群权限、代为确认扣费、
+发送广告或调用真实模型。需补齐上述条件后再开启既有三账号受控窗口。
+
+配置、源码、财务只读证据及测试结果保存在私有发布目录
+`/opt/backups/wsl-service-rules-20261020-jq1hZG`，回滚步骤见同目录 `ROLLBACK.md`。
+回滚仅恢复本次涉及的代码、静态页及经版本核对的 AI 绑定；不得覆盖整库、财务账本、
+后续业务变更或其他插件。通过原有插件管理接口仅重载群管插件，不重启连接器。
+
+
+---
+
+# Document: Former rules and AI ownership
+
+Source: docs/en/platform/wangshangliao-rules-ai.md
+Kind: history
+Language: en
+Topics: rules, permissions
+Published: wangshangliao-rules-ai-en.html
+
+# Wangshangliao Rules And AI Ownership
+
+## Video Readback And Future Rounds (November 19, 2026, Beijing Time)
+
+Native video/thumbnail reads after upload retry the same file at most three
+times for 404, 408, 425, 429 and selected 5xx responses, with one/two-second
+delays. Uploads are never retried, redirects remain disabled, and size/hash
+equality and renewed authority are still required.
+Only a current result explicitly proving that group-message sending has not
+started, matching the durable job identity/version/result and completed local
+cleanup, may advance to a different future item at the original interval.
+The uncertain upload and its duplicate fence remain unchanged, without replay.
+Started or ambiguous sends, revoked authority and incomplete cleanup still pause.
+Missing group routes after reload wait for discovery without claiming a round;
+routes and authority are checked again before sending.
+Diagnostics retain only the file part and HTTP status, never URLs, bodies or
+tokens. See dated maintenance for loading and new receipts; provider acceptance
+does not establish mobile playback acceptance.
+
+## Eight-Ball Emoji Sanction (November 16, 2026, Beijing Time)
+
+New message bodies containing the eight-ball emoji receive a fixed one-minute
+mute followed by independent recall in active, advertising-enabled groups.
+The rule includes reported and quoted body text, but not validated native
+mention labels, nicknames, IDs or other ball emoji. No ordinary warnings are
+consumed or reset, and no blacklist entry is added. Existing native mutes are
+neither shortened nor extended. Administrator, bot and valid-whitelist protections,
+original ingress evidence, live authority and historical fences remain.
+Detection uses the fixed-sanction fastlane without waiting for OCR or AI.
+Unknown submissions are never retried. See content rules and dated maintenance
+for the exact character, loading and verification evidence.
+
+## Meeting/View-Reward Solicitation (November 15, 2026)
+
+A bounded combination of a meeting announcement, invitation to view and a
+per-person cash/red-envelope offer now classifies as ordinary high-confidence
+advertising. Whitespace, full-width digits and zero-width characters normalize.
+The November 19 extension recognizes bounded clause separators and invitations
+such as "come watch and get 18" or "viewers may claim 18", without requiring
+the original explicit "per person" wording, a fixed team name or account number.
+Isolated meeting notices, reward discussions, reports and quotations do not
+trigger this combination. Enabled advertising groups use the deterministic rule
+without overwriting their saved keyword lists.
+The existing three accepted recall warnings followed by the 1/3/10-minute mute
+cycle remains; eligible mutes precede independent cleanup. No new blacklisting
+or immediate long-term sanction is introduced. Existing administrator, bot and
+valid-whitelist protection, live authority and no historical replay remain.
+See content rules and dated maintenance for boundaries and loading evidence.
+
+## Bounded Video Compression (November 15, 2026, Beijing Time)
+
+CMS inputs are bounded at 256 MiB. Final uploads retain the group's configured
+limit and the 112 MiB platform ceiling; the twenty-minute duration limit remains.
+Small files are remuxed without transcoding. Oversized files may undergo one
+H.264/AAC transcode, with one low-priority, single-threaded compression process,
+a 180-second deadline, no upscaling, a 640-pixel maximum edge and at most 30 fps.
+The bitrate budget reserves mux overhead. No content is truncated to fit.
+Output size, codecs, audio presence, dimensions and full duration are rechecked.
+As of November 23, 2026, frames are capped at the lower of the source rate and
+30 fps before scaling, with the ultrafast encoder preset. CPU, size, duration
+and the 180-second compression deadline are unchanged; a tighter initial encoder
+buffer limits startup bitrate bursts.
+A busy compressor ends the round. A timed-out candidate receives a fifteen-minute
+cooldown and selection can continue within the existing 420-second round and
+candidate-count budgets. A source round that has not uploaded anything and fails
+on duration, size, format, manifest validity, compression timeout or exhausted
+preparation budget resumes its durable selection cursor after sixty seconds,
+only with a matching current failed/cleaned job and no asset or publication.
+A scan without eligible candidates also resumes after sixty seconds only when
+its current durable cursor progress is verified; generic CMS unavailability
+without that evidence retains the original interval.
+Busy compression, other media
+validation failures and source HTTP failures retain the original interval.
+Successful publication still waits the full configured interval, without queuing
+transcodes or running them in the group-message event loop.
+
+Obsolete final-size-only candidate cooldowns may be reconsidered for compression;
+new source-cap and compressed-size failures retain distinct bounded cooldowns.
+Accepted or uncertain publications remain deduplicated, never automatically retried.
+Followers reuse the same native asset instead of downloading or transcoding again.
+Live authority, per-group receipts and temporary-file cleanup remain mandatory.
+No new title, category-name, cover or frame filtering is added.
+See dated maintenance for actual loading and delivery evidence; provider acceptance
+does not establish mobile playback acceptance.
+
+## Buffered Violations And Recall Queues (November 15, 2026, Beijing Time)
+
+An accepted fixed numeric mute covers original same-scope messages already
+received before that acceptance. Those buffered messages require cleanup only,
+not repeated mute-list queries or another mute. The bounded hint retains at most
+256 entries for 60 seconds, bound to account, group, member, peer and generation.
+Rejected and unknown results never establish coverage. New messages received
+after acceptance still require live native mute state. A manual unmute is not
+undone because of older buffered messages. Coverage grants no action authority
+and does not claim either a new successful mute or a currently active mute.
+Every actual recall retains its existing native authorization checks.
+
+Recall-only video/forward rules use the existing bounded 256-item cleanup lane
+without holding the same-member sanction worker. Full queues retain synchronous
+fallback, cancellation and unknown evidence remain distinct, and unknowns are
+never retried. Ordinary warning counts still require successful recalls.
+See dated maintenance for isolated comparisons and actual loading evidence;
+simulated provider latency is not a production response-time guarantee.
+
+## Video Source Failure Isolation (November 15, 2026, Beijing Time)
+
+Before upload or submission, rejected source HTTP requests, invalid gateway
+responses and bounded media failures share the same candidate-skip classification.
+A regular preview examines at most twenty candidates. Durable scans may inspect
+up to 100 manifest candidates within five pages; attempts other than explicit
+manifest size/duration rejections retain the twenty-attempt budget. Declared
+oversize and over-twenty-minute media are skipped before download, without
+replacing final local probing. As of November 23, an unsubmitted source round
+failing on duration, source/final size, format, manifest validity, compression
+timeout or exhausted preparation budget resumes selection after sixty seconds,
+only with a matching current failed/cleaned job and no asset or publication.
+It retains the same durable cursor,
+cooldowns, five-page/100-record/20-costly-attempt bounds and 420-second deadline.
+An empty scan requires additional current durable cursor evidence for the shorter
+wait; stale or missing scan progress cannot authorize it.
+No concurrent scan backlog is introduced. Other failures retain their original
+interval/review policy; successful sends still wait the full configured interval.
+Selection failure no longer consumes a full publication interval.
+When the automatic cursor is beyond page one, each round refreshes the head
+before resuming the saved tail page and offset. Head checks never overwrite
+tail progress, and publications, unknown results and active cooldowns remain
+deduplicated. The head reserves at most twenty candidates and two costly attempts,
+sharing the original five-page, 100-record, twenty-costly-attempt and 420-second
+budgets with the tail. Head availability is not proof of usable media or delivery.
+Previously sent videos are not recycled; saved category IDs and resource limits
+remain unchanged.
+Valid oversized manifests no longer fall through to a public error page and
+become misleading manifest errors. Rejected range/tail HTTP responses are
+skippable source failures; malformed 206 range evidence still blocks processing.
+An oversized object total in the first range response stops further downloads;
+every subsequent range must declare the same object total.
+Redirect, public-address, byte-range, size, duration, format and live-authority
+checks remain unchanged. Returned failures after upload/submission normally pause
+for review, even when their error name also describes a skippable candidate.
+Only the narrowly verified pre-message readback case above, added November 19,
+may advance to a different future item.
+Historical unknown receipts remain unknown and are never replayed.
+HTTP failure logs contain only the status, not signed URLs or response bodies.
+See dated maintenance for actual loading, recovery and receipt evidence.
+
+## Coverage And Latency Fixes (November 15, 2026, Beijing Time)
+
+Newcomer observation no longer disables ordinary flood rules when no raid rule
+matches. Actual raid triggers retain priority without duplicate warnings or mutes.
+New automatic-whitelist grants use yesterday's first thirty ranks with at least
+101 eligible texts, without backfilling rank31. Public group rankings still show
+only twenty members. Existing deduplication and seven-day retention are unchanged.
+Numeric checks exclude only validated native UTF-16 mention labels, not typed
+mentions or malformed spans; ordinary body digits remain subject to the rule.
+
+Fixed numeric mutes omit a redundant preliminary roster read. Recent accepted
+receipts supply at most256 in-memory query hints lasting60 seconds, never cached
+authority. New follow-ups received after acceptance still read native mute state
+and target roles; earlier buffered messages use the cleanup-only coverage above.
+Unmute, identity changes, promotion and revocation cannot reuse stale permission.
+Unknown submissions are not retried and historical messages are not reprocessed.
+
+GIF, WebP and APNG inspection decodes at most12 frames/32 million total pixels,
+recognizing up to three changed views within a shared six-second budget and the
+existing outer timeout. The5MiB and16-million-pixel per-frame limits remain.
+Nonzero native dimensions must match; damaged, partial, timed-out or over-budget
+inspection is explicitly unchecked, never cached as clear. Flood counting does
+not wait for OCR. See dated maintenance for loading and observation evidence.
+
+## Six Consecutive Digits (November 14, 2026)
+
+New message text containing six or more consecutive digits in an active,
+advertising-enabled group receives a fixed one-minute mute before independent
+recall. This does not enroll the blacklist or consume/reset ordinary warnings.
+Full-width digits normalize to the same form; spaces, newlines and separators
+never join runs. Nicknames, sender IDs and transport metadata are not inspected.
+Long legitimate references and reported/quoted numbers can also match.
+Owners, administrators, bots and valid manual/automatic exemptions stay protected.
+Explicit blacklist signatures retain priority. Already-muted members are recalled
+without shortening or extending their existing native mute, with a final native
+submission check for intervening mutes. Detection does not wait for OCR or AI.
+Current authority, historical-message fences, independent receipts and no retries
+for unknown submissions remain in force. See dated maintenance for actual loading.
+
+The native mute-list read now runs at the final HTTP authorization fence without
+an additional preliminary roster/list round trip. Incomplete or unknown reads
+still block submission. Local recall-receipt reconciliation has at most one
+background task per account; it no longer holds new rule dispatch, and reload
+drains its actual database work. Native concurrency and queue bounds are unchanged.
+
+## Same-Round Native Video Fan-Out (November 14, 2026)
+
+An optional `follow_group_id` binds a destination to an enabled, independent
+source on the same native account, CMS endpoint, category and interval.
+Self references and recursive chains are rejected. Preview and confirmation
+persist an enrollment cutoff: pre-enrollment publications are never replayed,
+and re-enabling starts a new cutoff rather than backfilling disabled periods.
+
+The source selects, prepares and uploads once. Only its explicitly accepted
+native publication can supply the destination's exact account-bound video asset,
+source ID and digest. The destination does not independently select, download
+or upload another file. Each group retains its own live authorization checks,
+idempotency key, duplicate fences and receipt. Unknown source delivery never
+fans out; unknown destination delivery pauses without retry. Changed source
+configuration or missing asset evidence cannot fall back to independent selection.
+Local source bytes are removed through the existing cleanup path; no extra
+video copy is retained. The panel displays the binding and removes independent
+category actions for followers. See maintenance for actual loading, dual-group
+receipt evidence and the separate mobile acceptance boundary.
+
+## Mute Refusals And Buffered Violations (November 14, 2026)
+
+A valid integer1021 error from the native member-mute route is recorded as a
+provider refusal, without guessing whether the member departed, was already muted,
+or lost eligibility. Other routes, generic errors and transport uncertainty retain
+their existing treatment. Historical unknown receipts are not rewritten or replayed.
+A complete roster proving current absence blocks both initial and final submission
+checks with an explicit member-unavailable reason, not a command-format error.
+
+Before escalating while an accepted short mute has not expired, ordinary automatic
+sanctions check the current native mute list for the same account, group and frozen
+member identity. A still-muted target is not submitted again or counted as another
+successful escalation. Failed reads, revocation or identity changes block submission;
+an actual unmute or rejoin can still permit newly authorized violations. First
+sanctions, unrelated members and unrelated groups avoid the additional lookup.
+See dated maintenance for deployment evidence and the limits of historical diagnosis.
+
+## Scheduled Delivery And Bounded Ranking Reuse (November 13, 2026)
+
+Scheduled failures consult durable native image/text intents. A proven
+pre-submission rejection advances only to a future slot; partial and unknown
+delivery still pause for reconciliation and are never automatically retried.
+Existing messages, images and times remain unchanged when future cursors are
+restored through the normal preview/confirmation interface.
+
+Rankings retain at most512 batches of32 normalized candidates in memory, without
+message text or new disk storage. Immutable inbox row identity, state and pruning
+markers invalidate reuse; account, group, ledger, date and authority also bind it.
+Recall evidence, violations, settlement and managed identities remain live.
+Cancelled or revoked scans cannot publish late shared results. Qualification and
+expiration rules for automatic exemptions do not change.
+
+Authenticated native images with zero metadata placeholders may enter bounded
+group inspection. Actual downloads remain limited to5MiB and decoded dimensions
+to16384 per side and16 million pixels. Supplied nonzero dimensions must match.
+Unsupported formats, animation, duplicate attachments and arbitrary URLs remain
+rejected. Private intake does not return. Missing historical assets are not
+reconstructed or retrospectively punished; unresolved coverage records specific
+metadata errors instead of being reported as clear. See dated maintenance for
+deployment evidence and the separate offline1000-record throughput comparison.
+
+## Explicit Solicitation Phrases Enroll The Group Blacklist (November 13, 2026)
+
+In advertising-enabled groups, fixed solicitation phrases bind a new message to
+the receiving account's original inbox evidence. Matching senders are enrolled
+in that group's blacklist, muted for its existing configured duration, and their
+offending message is independently recalled. No three-warning grace, automatic
+kick, cross-group enrollment, AI authorization or retrospective punishment is added.
+Isolated common words and numbers, quotations and reports do not authorize enrollment.
+Owners, administrators, managed bots and valid manual/automatic exemptions remain
+protected. One durable keyword intent per enrollment prevents renewal on repetitions;
+unknown outcomes are never retried. Removal, revocation, promotion, changed identity
+or policy blocks unsubmitted actions. Mute failure does not skip independently
+authorized recall; pause or lost authority prevents any new native action.
+See the maintained content rules for exact signatures and dated maintenance for
+deployment and acceptance boundaries.
+
+## Separating Content Mutes From Recall Cleanup (November 13, 2026)
+
+After an earned advertising mute decision, bounded background cleanup no longer
+occupies that member's rule slot. The first three warnings still require accepted
+or verified original recalls; counts and the one/three/ten-minute cycle do not change.
+Pending, accepted, rejected and unknown receipts remain distinct. Cleanup failure
+never erases an accepted mute, and unknown actions are never retried.
+Ordinary progressive mutes omit one duplicate preliminary directory read.
+Native group permissions, a complete roster, the frozen transport identity and
+target role remain mandatory. Blacklist, anti-raid and delegated paths are unchanged.
+The existing256-recall limit and inline overflow fallback remain; this is not
+unlimited capacity or a promise of instant platform response. See dated maintenance
+evidence for actual loading, offline benchmarks and production acceptance limits.
+
+## Keeping Background Work Off The Message Loop (November 11, 2026)
+
+Keyword, scheduled-send and advertisement-replacement SQLite write transactions
+now wait on worker threads. Cancellation drains known-outcome bookkeeping
+without retrying delivery or downgrading accepted receipts. Native authorization
+still reads exact, current account/group versions synchronously and fails closed
+immediately on read-lock contention; permissions are not cached across awaits.
+Ranking decoding, normalization and ordered reduction run in batches of16 with
+explicit yields and fresh scope checks. Cancellation, revocation or changed
+account, group, ledger, day or test authority cannot publish stale shared caches.
+Counts, sorting and automatic exemption thresholds are unchanged.
+This improves responsiveness, not necessarily total ranking throughput.
+The historical1305.875ms stall has no captured stack; independent offline
+reproductions do not prove its cause or production peak-mute acceptance.
+See dated maintenance evidence for actual load status and measurements.
+
+## Ordinary Flood Preflight Deduplication (November 11, 2026; Loaded)
+
+After a burst's mute decision and original trigger processing have completed,
+continuations omit redundant preliminary roster reads, not native authorization
+for new recalls. Matching includes account, group, sender, peer, revision, time
+window and test generation. New warning batches and unfinished triggers retain
+preflight; protected identities, warning counts and mute cycles remain unchanged.
+Exact duplicate automatic mutes recognize their existing record before remote
+reconciliation of unrelated unknowns. Unknown receipts remain unknown and are
+never retried. Current mute state does not prove a historical request succeeded.
+A controlled full restart loaded this round at21:37:58 Beijing time, with the
+account online at21:38:16. Offline results are not production peak-latency
+acceptance. See dated maintenance evidence.
+
+## Unknown Blacklist Receipts And Current State (November 11, 2026)
+
+Sanction evidence retains safe error categories, bounded numeric provider codes,
+failure phases and timestamps, never response bodies or credentials. A timeout
+or generic provider error does not prove departure. Failed readback never
+downgrades an already accepted mutation receipt.
+Refreshing the WebUI blacklist separately checks current identities and native
+mute state for unknown receipts, with one shared group mute query and an extra
+eight-second budget. Failed checks remain unconfirmed. Current membership or
+mute state cannot establish the original request's outcome, actor or duration.
+Reads never rewrite unknown receipts, retry sanctions, extend mutes or remove
+list entries. Group commands and automatic moderation do not perform this extra
+readback; missing historical failure details are not fabricated.
+
+## Independent Burst Recall Cleanup (November 7, 2026)
+
+Qualifying mutes still precede recalls. A bounded per-bot cleanup lane admits at
+most 256 recalls with one worker, outside the four deterministic rule slots.
+Admission failure retains inline handling; it is not unlimited capacity.
+Queued cleanup is explicitly pending, never reported as recall success, and
+reserved messages cannot continue into AI or keyword replies. Warning cycles,
+protected members and final native authorization remain unchanged.
+Only preliminary flood checks may reuse a valid one-second complete member
+snapshot. New native mutations still reauthorize; burst counting never awaits OCR.
+Concurrent duplicates await the original receipt without resubmitting.
+Every five seconds, at most 32 unknown recall audits are compared against exact
+account, group, member, message, operation and route-fingerprint matches.
+Only terminal native receipts refine audits, preserving their original timestamps;
+accepted is not phone-verified. Unknown results are not retried.
+Busy database maintenance yields its turn. Supplemental group-role reads share
+an eight-second budget; unresolved roles and unverified pagination remain unknown.
+See dated maintenance evidence for separate offline and production measurements.
+
+## Scheduling And Unknown Mute Reconciliation (November 7, 2026)
+
+Completed deterministic workers wake the next item immediately, retaining four
+slots, a256-item backlog and per-member ordering. A healthy fastlane owns only
+matching trusted account/group/member/message/revision/time evidence; ordinary
+chat no longer waits for the same network work. Handoff is not sanction success.
+Rule queue and execution timings are separate from chat queue, directory and OCR.
+Existing recall receipts are read-only deduplication, including unknown outcomes;
+new recalls still require complete native membership authorization.
+
+An expired unknown automatic mute may be quarantined only with a matching
+submitted terminal-unknown receipt and a fresh authoritative native mute list
+showing the same verified member is not muted. Preserve the original unknown
+receipt and reconciliation evidence. Only a new violation can create a new
+operation; never replay the old message or operation. Final submission rechecks
+native mute state and authority. Existing mutes, failed reads, revocation and
+identity changes remain blocking. No policy, list, campaign or finance changes.
+Submitted requests remain nonpreemptible; offline scheduling is not phone or
+end-to-end latency acceptance. See dated maintenance evidence for deployment.
+
+## Advertising Line Limit (November 6, 2026)
+
+With group advertising review enabled, a message exceeding seven explicit lines
+(eight or more) follows the existing advertising warning, recall and mute cycle.
+Blank and trailing blank lines count; CRLF counts once. LF, CR and Unicode
+line/paragraph separators are recognized. Screen wrapping and literal `\n` do not count.
+This is a format restriction, including otherwise ordinary text and quoted reports,
+not a semantic claim that every multiline message is an advertisement.
+Seven lines or fewer do not trigger this check, replacing the previous five-line
+threshold. Other advertising keywords and solicitation rules still apply independently.
+Disabling advertising disables this check;
+owners, admins, robots and valid speech exemptions remain protected.
+No keyword, contact detail, download, OCR, historical replay or policy change is required.
+Deployment and live acceptance require separate dated evidence.
+
+## Flood Precedence For Restricted Media (November 5, 2026)
+
+A single restricted video or forwarded-chat card remains recall-only. When the
+same message has verified native-ingress flood evidence, the effective flood
+category takes precedence and follows the unchanged warning and mute cycle.
+Submit a qualifying mute before independent recalls, with notices last.
+Previously recalled messages remain valid burst evidence without resubmission.
+No video download, OCR wait, threshold change or exemption change is introduced.
+Loaded by plugin reload at00:42:09 Asia/Shanghai;1,187 regression tests passed,
+two conditionally skipped. Historical incidents were not replayed for sanctions.
+New live automatic sanctions and phone rendering require separate evidence.
+
+## Operator Nickname-prefix Blacklisting (November 3, 2026)
+
+Private per-instance `blacklist_prefixes.json` scopes the receiving bot and explicit
+display-name phrases. `groups` accepts an explicit list or `all_managed` for all
+current and future activated groups where that bot is a native admin or owner.
+Only current complete native rosters establish names and identities. Match the
+configured nickname prefix directly or after the `加` ("add") marker and a
+6-to-12-digit contact number. Full-width characters and letter case are normalized;
+chat text and inferred links between accounts do not qualify.
+Scan existing members, coalesce trusted joins, and reconcile periodically. In
+all-managed mode, run one scan per account at a time with at least three seconds
+between starts. The same group's normal and join-driven intervals are 120 and
+30 seconds respectively. At most twenty new sanctions are submitted per scan.
+No image download, OCR, AI, kicking or global mute is involved.
+Owners, admins and robots remain protected; manual whitelist conflicts are
+reported without silently deleting exemptions. Enrollment and sanctions retain
+separate audits. A prefix intent is distinct from real join rounds or administrator
+commands, once per enrollment; unknown outcomes are not retried and existing
+native mutes are neither shortened nor renewed. The initial nickname mute is
+fixed to seven days (10,080 minutes); later genuine rejoins retain the group's
+existing blacklist authorization and duration.
+Removing an entry while retaining a matching nickname can cause re-enrollment
+while the rule remains enabled. Disabling the private rule neither removes
+existing entries nor unmutes members or deletes audits. Chat and AI cannot edit
+this authorization. Deployment and live acceptance require separate dated evidence.
+
+## Mute-only Delegation (November 3, 2026)
+
+Explicit server-owned grants may authorize selected speech-report members to mute
+one real-mentioned ordinary member in a specific bot/group: `@MEMBER 禁言128`
+means128 minutes, with an explicit1..4320 whole-minute limit (three days).
+`@MEMBER 禁言4320` requests three days; longer requests are rejected.
+Ordinary automatic mute limits are unchanged. Reports or manager
+roles do not implicitly grant this capability. Kicking, unmuting, general list
+management, rules, finance and Dashboard authority are never delegated.
+Self, owners, admins, bots and existing native mutes remain protected, with specific denial messages.
+As of November 21, 2026, a valid delegated mute revokes the target's manual or
+currently effective automatic speech exemption in this exact bot/group at the
+final submission fence. It then submits the requested duration and, only after
+acceptance, queues the preceding thirty-minute recall. The existing explicit-removal
+tombstone prevents immediate renewal from the same old automatic qualification.
+Other members and groups are untouched; standalone exemption or blacklist management
+is not granted. Revocation, pause or promotion while waiting prevents removal.
+Removal is audited once. A later rejected or unknown mute is reported separately,
+without automatic whitelist restoration or retry. A subsequent administrator
+readdition stops unsubmitted recalls instead of being removed again.
+As of November 20, 2026, blacklist enrollment alone does not prove an active mute:
+a fresh authorized command may mute a currently unmuted ordinary blacklisted member
+for its explicit duration, still at most three days. Enrollment, rejoin duration
+and blacklist authority are unchanged; there is no automatic renewal or longer-mute
+delegation. Existing native mutes are never replaced. Accepted delegated mutes
+retain the independent, rate-limited recall of this group's preceding thirty minutes.
+Final submission rechecks current grants and complete native membership; unknown
+outcomes are not retried. Implementation does not establish deployment or phone acceptance.
+
+## Current Groups And WebUI
+
+Private menus, friend approval/welcomes, personal knowledge, support, private
+AI/admin guidance, finance chat and image intake are retired. Preserve historical
+business data. Fixed group rules, verified native mention/reply lists, and WebUI
+rules, images, activities and Invitation Settlement remain.
+Ordinary group admins receive no global Dashboard access.
+See [the migration mapping](wangshangliao-start.md) and
+[current commands](wangshangliao-command-tree.md).
+Loaded by a full restart at **01:48 Asia/Shanghai, November 2, 2026**.
+Mute-first is loaded; all six production raid switches remain off pending full live acceptance.
+
+Advertising and flood control share three recall/warning steps, then 1/3/10-minute
+mutes; expiry of the ten-minute penalty starts a fresh three-warning cycle.
+Per-member flood thresholds are five messages/three seconds, fifteen/ten seconds,
+or five identical texts/thirty seconds; supported media count toward rate limits.
+Submit a qualifying mute after authority/intent checks, then independently recall,
+with required notices last. Unknown/rejected mutes are not retried; recall checks
+its own authority, and notification failure cannot erase an accepted mute.
+New automatic-whitelist eligibility uses yesterday's Beijing top thirty with at
+least101 eligible texts, without backfilling rank31. Keep thirty-second settling/
+refresh, one count/member/thirty seconds and five-minute repeated-text suppression.
+Each eligible text renews seven days of existing eligibility; seven inactive days
+expire it. Retained plus new members may exceed thirty. Manual lists and blacklist
+priority remain unchanged, with all native role/identity protections intact.
+
+Images use WebUI upload only: one per keyword rule, up to three per scheduled plan,
+one rotated per occurrence; static JPG/PNG/WebP originals each ≤5MB, body ≤2000
+characters. Exact keywords win, otherwise saved order selects only one; default
+same-rule/group cooldown is thirty seconds. Matched, cooling-down or failed replies
+never fall through to AI. Image precedes text; partial/unknown deliveries never
+automatically replay. Three-message timing means three independent hourly plans at
+minutes00/20/40; applying times edits drafts, not confirmation or enablement.
+
+## Image Queue And Review Retention
+
+The loaded fix replaces rejection after four image jobs with bounded metadata
+queues:64 globally,32 per account and16 per group, plus at most two running jobs.
+Accounts and groups rotate fairly. Waiting consumes the original thirty-second
+message lifetime and never blocks flood detection or mute-first processing.
+Overload, expiry and revocation are explicitly unchecked, not clear verdicts or
+grounds for punishment. Sustained input beyond recognition capacity can still
+exceed the inspection deadline.
+
+Only resolved ReviewStore records older than ninety days, without unresolved
+references, are eligible for bounded background cleanup. Unknown receipts,
+progressive warning cycles and native operation idempotency remain protected.
+Stale messages and persisted flood-retention watermarks prevent historical replay
+from recreating retired work. Cleanup yields to business writers, never scanning
+and deleting history in every message handler.
+**Loaded November 2, 2026 Asia/Shanghai.** These changes do not establish live coverage or end-to-end
+acceptance. See [content rules](../../wangshangliao-content-rules.md) and
+[database maintenance](../../wangshangliao-database.md) for scope and limits.
+
+## Outcomes And Rejoin Latency (October 30, 2026 Fix)
+
+Dispatch completion is not sanction success. Content audits distinguish failed
+preflight verification, rejected execution and unknown results, retaining bounded
+error labels and numeric provider codes. Legacy recorded-only rows are labeled
+unconfirmed, never retrospectively rewritten as success or failure. Rule worker
+logs read persisted outcomes instead of emitting unconditional completed; incoming
+dispatch ends with dispatch_finished. A later notification failure cannot erase an
+accepted sanction. Failed or unknown writes are not automatically replayed.
+
+Persisted real join notifications directly wake bounded per-group workers without
+waiting for ordinary discovery. Unrelated joins do not fetch full rosters or join
+history. Matching blacklist entries still require a genuine new admission, complete
+current membership, and current creator/bot authority. Concurrent roster readers
+share in-flight verification. An unspecified -1 rejection permits one read retry;
+persistent rejection briefly suppresses duplicate reads, never using stale evidence.
+Zero latency during provider throttling or network faults is not guaranteed.
+
+Bound native group managers may use real mention or trusted-reply blacklist controls,
+removal, blacklist listing, and real-mention whitelist addition even when ordinary
+group replies are disabled. Only these fixed controls and one scoped result reply
+are admitted; general bot chat and all native target/authority protections remain.
+Consult maintenance evidence for loading and live acceptance, not offline results.
+
+## Membership Read Failures (October 30, 2026)
+
+Blacklist commands require a fresh complete member directory, never a stale
+fallback for administrator or target identity. An unspecified provider rejection
+with numeric code `-1` permits one further read after one second. This retries
+only directory reading, not a mute, recall, list mutation or unknown receipt.
+Authentication failures, secondary verification, rate limits, transport timeouts
+and malformed or conflicting member records do not use this retry.
+The original account, lifecycle and permissions remain binding; cancellation or
+revocation stops processing. Persistent rejections now explain that the member
+interface is unavailable, rather than blaming command syntax. Dashboard feedback
+also states that cached membership was not used. Earlier failed commands are not
+automatically replayed.
+Pending rejoin notices for a group whose bot has lost its native administrator
+role, left, or been deactivated are finalized as revoked before provider reads.
+They are not repeatedly polled or replayed when permissions are restored.
+
+## Obfuscated Advertising Combinations (October 29, 2026)
+
+Enabled advertising checks also recognize narrowly combined pointer solicitations,
+the Chinese benefit-solicitation phrase plus a 5-to-12-digit contact, and recurring
+influencer-video expose promotions paired with a 5-to-12-digit contact written in
+Arabic or digit-by-digit Chinese numerals. Full-width forms, whitespace,
+zero-width characters and pointer skin-tone variants are normalized or recognized.
+An isolated pointer, number, ordinary question, report or quotation is not enough.
+The numerals are promotion evidence, never member-identity evidence.
+Existing literal keywords, per-group advertising gates, administrator/bot/whitelist
+protection and progressive sanctions remain unchanged; no AI call is added.
+Only new messages are eligible. This shared-classifier fix does not prove complete
+live reception or successful native recalls; deployment evidence is recorded separately.
+
+## Bulk Flood Recall
+
+New entry: **Wangshangliao Management → Audit → Bulk flood recall**.
+Existing mute and audit entries are unchanged. Select the receiver and group,
+search a name or UID, explicitly select an ordinary member, and choose the last
+5, 15, 30 or 60 minutes. The end defaults to now; an explicit historical
+Asia/Shanghai end time is also supported, with the entire interval within 24 hours.
+Absent senders can be searched by original name or UID and are explicitly marked
+as having left. Identity requires this receiver's original same-group inbox and
+an unconflicted UID/native-peer binding verified by an earlier complete roster.
+Preview the member, exact IDs, count and Asia/Shanghai
+timestamps before confirming. Only authenticated, reproducible flood windows
+from this account and group are selected, not ordinary chat or client-supplied IDs.
+A batch is limited to 500 messages; narrow the interval rather than silently
+truncating an oversized selection.
+
+This is explicitly confirmed manual administration: whitelisted members can be
+processed without changing their exemption, blacklisting, warning or muting them.
+Owners, administrators and managed bots remain protected. Single-use previews
+expire after five minutes and bind the actor, receiver, group, native member
+identity, authorization version and exact stored envelopes.
+
+One batch per receiver runs serially, waiting three to five seconds after each
+receipt before the next request. Batches never fan out simultaneous requests,
+and a new batch retains the receiver's cooldown. Conservative pacing cannot
+guarantee that the platform will not apply its own abuse detection.
+Each action rechecks current authority, native identity and stored routing.
+An absent sender must remain absent from a fresh complete roster, with no current
+member using that peer. Rejoin, identity conflicts or managed-account promotion
+stop the old job and require a new preview. This is explicitly confirmed manual
+historical administration, not a broader automatic recall, blacklist or mute grant.
+Deploying the adapter contract change requires a controlled full restart.
+“Stop remaining recalls” prevents future submissions while retaining independent
+receipts for in-flight work. Progress separates acceptance, independently verified
+recalls, skipped messages, unknown results, rejection and unsubmitted messages.
+Acceptance alone does not prove disappearance on a phone. Accepted messages are
+skipped; existing unknown or rejected requests are not resubmitted.
+Ambiguous results, rejection, revoked authority, pauses or target promotion stop
+the batch. Jobs and receipts are durable, but interrupted jobs never resume on
+restart. Refresh to reconcile, then explicitly preview any new batch.
+Expired or platform-rejected messages cannot be guaranteed recallable.
+These are implementation semantics, not a production deployment or live-test claim.
+
+![Mobile recall preview](/images/wangshangliao/bulk-recall-mobile.png)
+![Desktop recall preview](/images/wangshangliao/bulk-recall-desktop.png)
+
+## Real Rejoins And Unknown Receipt Isolation (October 26, 2026)
+
+A historical unknown result must not permanently exempt a blacklisted member
+from future admissions. Each canonical join remains at-most-once: duplicate
+notices, commands, renames and restarts never replay the old mute. In-flight
+requests, missing immutable completion evidence, and admissions at or before
+that completion remain held for reconciliation.
+
+After a mute request has finished with immutable completion evidence, a strictly
+later actual admission may receive its own capability, using the configured
+duration for this bot and group. Fresh native admission history, a complete
+current roster, identity and current authorization are still required.
+Keep the original unknown receipt and audit unchanged; new commands cannot use
+this exception to retry it. Removal, promotion, lost bot permissions and pauses
+still revoke pending work. No automatic kick, ordinary cap increase or
+per-message mute renewal is introduced. Platform acceptance, current mute-list
+membership, phone display and eventual expiry remain separate evidence.
+
+## Daily Group And Member Activity (October 26, 2026)
+
+Open **Groups → Speech Activity**, select a bot and its enabled group.
+Dates use Asia/Shanghai: the current day starts from zero at midnight.
+Only today and yesterday's statistics are retained; older message identifiers,
+labels and collection cursors expire, including stores belonging to inactive bots.
+This retention applies only to the separate statistics store, not operational
+inboxes, sanction audits, finance or lottery records.
+
+The view shows message totals, active members, text/emoji, images, videos,
+forwards, hourly counts and the top 30. Messages count individually, excluding
+recalls, violations, bots and recognized management commands. The newest 30
+seconds await verification; a background collector imports small batches about
+every 20 seconds and the page refreshes about every 30 seconds. A catching-up
+notice means the displayed result is incomplete. Restart resumes durable cursors
+and backfills only the retained dates without dispatching messages or sanctions.
+Message bodies and media content are never copied into the statistics store.
+
+Search by name or UID, then select an exact scoped member to view their daily
+count, first/last activity and hourly distribution. Cached complete directories
+include members with no activity; recently departed speakers remain searchable
+within the two retained dates. The activity top 30 is **not** the automatic
+whitelist ranking. New eligibility requires yesterday's top thirty and at least
+101 eligible texts, with 30-second spacing and five-minute duplicate suppression.
+Existing automatic eligibility survives day changes; each eligible text refreshes
+a seven-day inactivity period. Seven idle days remove the automatic grant.
+Retained plus new members may exceed thirty. Only activity timestamps are retained
+for seven days, not chat bodies. Manual grants remain unchanged; explicit removal
+blocks historical readdition, and blacklists take priority. Check maintenance
+evidence separately for deployment status.
+
+## Management Changes And Scheduled Messages (October 26, 2026)
+
+Adding or removing other bot managers preserves current confirmed schedules and
+literal replies. Rebind only rules matching the current tenant version and join
+epoch, with their native creator still authorized before and after the change.
+Dashboard-owned rules do not depend on an individual group manager. Rebinding and
+the manager update share one transaction; already admitted work keeps its old
+version fence. Future occurrences still verify fresh native roles and send grants.
+Never revive stale rules, revoked creators, paused groups, departures or lost bot
+administrator permissions merely because a manager is subsequently added.
+
+Missed occurrences are not replayed and uncertain deliveries are not retried.
+Previewing and confirming an unchanged plan restores its next future occurrence
+without editing its text, images or clock. Existing same-account serialization,
+at least three seconds between groups, and image-before-text spacing remain.
+
+## Command Cleanup And Added Keywords (October 25, 2026)
+
+Fixed group controls such as an actual single mention plus `黑名单` or `白名单`
+now schedule the administrator's incoming command and the bot's response for the
+existing approximately twelve-second cleanup. This does not recall the mentioned
+member's other messages, delete audit evidence or retry unknown sanctions.
+The October24 statement about retaining the incoming command describes the older
+version. Both native group administrator/owner status and the exact group's bot
+management grant remain mandatory; denial replies explain both requirements.
+
+Append `的来`, `私我` and `大秀` to the existing default moderation keywords and
+to groups1417872,1459534,1516387. Preserve all other group rules, image/text
+campaigns, member lists and management grants. These are moderation triggers,
+not automatic-reply keywords, and do not change the warning/mute progression.
+
+## Historical Configuration Record (October 23, 2026; 23:39 Beijing Time)
+
+A native administrator's actual single mention, or a verifiable reply to the
+member's original message in the same group, followed by `黑名单` directly records
+the entry. **It does not immediately mute or kick.** Only a later trusted actual
+rejoin uses this robot/group's confirmed duration. Remove membership in the other
+list before adding; owners, administrators and bots remain protected.
+Blacklist removal does not unmute, and unmuting does not remove the entry.
+
+At23:39:48 Beijing time, deployed readback confirmed moderation-rule alignment and
+a **seven-day/10,080-minute** future-rejoin duration for three explicitly authorized
+groups, plus one authorized whitelist removal that retained its blacklist entry.
+This is a scoped deployment snapshot, **not a change to the29-day product default
+or automatic propagation to other groups or member lists**. Image/text plans and
+keyword auto-replies were not copied. Offline regression passed, but no actual
+group command or native sanction was exercised in this round.
+See the [maintenance record](../../wangshangliao-maintenance.md) for scope and
+evidence. Earlier dated “no member changes/overlap retained” records below describe
+their own earlier rounds only.
+
+## Historical Group Blacklist Flow (October 23, 2026)
+
+The October 23, 2026 requirement is now the current contract: **blacklists never
+kick; every trusted actual rejoin directly mutes the member in the group**.
+Code loaded after the full restart at **20:02:56 Beijing time, October 23, 2026**
+(PID3317496, NRestarts=0); the online configuration workflow passed.
+**No new actual rejoin/mute acceptance was performed.** Offline tests and settings
+readback do not prove native sanctions. The 16:53:53 Beijing-time loading
+and subsequent three-kick acceptance belong to the earlier policy, not this rule.
+The user's later “看得见” (“I can see it”) is recorded as **user-confirmed phone
+display** for that presentation only, not other screens or new-policy acceptance.
+Actual expiry after 29 days has not been verified; displayed duration, platform
+acceptance and current mute status do not prove that future expiry occurred.
+Entries bind the **same receiving robot account,
+same group and verified target identity**, never another group or robot.
+
+Only trusted **actual rejoins** after addition trigger enforcement. The first and
+every later rejoin use the confirmed duration for this robot/group to **mute and
+retain the member, never kick**, regardless of historical successful-kick counts.
+Ordinary messages, duplicate join notifications, restarts and repeated adds do not
+punish or renew a mute. Duration changes affect **only new trusted actual rejoins
+after confirmation**. They never reset existing mutes, punish current members,
+replay historical notices or create daily mute renewals.
+An unknown receipt pauses that occurrence for reconciliation against the original
+receipt and platform state; never retry, erase history or invent success.
+Since October26, a strictly later verified real admission after completion follows
+the independent authorization rules above.
+Removing an entry **does not unmute** an existing mute.
+The fix loaded on November 2, 2026 Asia/Shanghai makes an authorized bot command
+or dashboard unmute **also remove this group's current blacklist entry after
+native verification**. A changed list version, revoked authority, unknown receipt
+or failed verification never forces removal; outcomes remain separate.
+Phone-side unmute has no trusted-event synchronization yet. Natural expiry and
+reading an absent mute do not remove entries.
+
+### Old-To-New Mapping
+
+| Earlier policy (October 23, 2026 history only) | Current contract (loaded; actual rejoins untested this round) |
+| --- | --- |
+| First three actual rejoins were kicked, counting successful kicks | Every trusted actual rejoin directly mutes and retains the member; no kicking |
+| Fourth and later rejoins used a fixed 29-day mute | First and later rejoins use this robot/group's confirmed duration: default 29 days, configurable 1..41760 whole minutes |
+| Successful-kick count selected the sanction phase | Historical counts and receipts remain evidence, not inputs selecting a new sanction phase |
+| Dashboard Group Management → Rules → Blacklist | Group Management → Rules → Blacklist Settings; list/duration edits still require personal preview confirmation |
+
+Owners, administrators and bots are protected. The only exception is an **exactly
+authorized isolated fixture**, bounded to its robot, group, target, action and test
+window; it creates no production exception. The speech whitelist **does not override
+the blacklist**. Ordinary automatic kicking remains prohibited and the ordinary
+24-hour mute cap is unchanged. The 1..41760-minute range belongs only to this blacklist
+rejoin path. Guidance AI explains usage only: it cannot read live lists, execute,
+confirm on the caller's behalf or claim success.
+
+**Evidence levels:** final offline regression: 1,229 passed, 2 skipped and one
+audioop warning. Subsequent permission-hint tests: 257 passed, 2 skipped;
+coverage overlaps and must not be added. Offline bounds/conversion, isolation,
+confirmation and protection coverage is not native-sanction acceptance.
+All three concurrency fixes are verified: old notices cannot use a new duration,
+the final synchronous permission fence, and proven-unsent operations no longer
+misclassified as unknown. Genuine unknowns remain preserved, without retry.
+At20:10:45, test group1459282 passed online read/preview/personal commit/readback
+from41,760 to60 and back to41,760 minutes. Previews did not write; default restored.
+The first two reads were protective409 refusals because the receiver was a member,
+without writes. Specific permission hints were added; member actions require a new
+search, duration actions a new preview. No new kicks or actual mutes occurred.
+The20:24:00 protection review matched other protected surfaces and retained test
+tenant217→220 plus audited concurrent Dingfeng dashboard versions4/5. Raw tenants
+hashes differ; this is not a claim that formal groups never changed.
+See the [maintenance record](../../wangshangliao-maintenance.md).
+**New actual rejoin/mute acceptance and future actual expiry remain unverified.**
+Historical three-kick evidence and phone confirmation retain their separate scope.
+This documentation update performs no production operations; guide/index/PDF
+regeneration does not synchronize dist.
+
+![Blacklist settings and 90-minute confirmation preview, October 23, 2026 isolated 390px UI fixture, not release, live or phone acceptance](/images/wangshangliao/member-blacklist-mobile.png)
+
+![Blacklist removal preview for a departed member, October 23, 2026 isolated 390px UI fixture; removal does not unmute, not loading or live acceptance](/images/wangshangliao/member-blacklist-remove-mobile.png)
+
+## Keyword Images And Three-Message Timing (October 23, 2026)
+
+**Three messages · hourly cycle** selects three existing plans or creates three
+disabled drafts. Each plan keeps its own content and image. Defaults are minute
+00,20,40: one message every20 minutes, each message once per60-minute cycle.
+Different gaps are possible:00,15,45 gives15/30/15 minutes including the wrap into
+the next hour. The selected plans and minutes must be distinct and cyclically
+ordered. Applying replaces their old timing with24 daily Beijing-local fixed
+times, running all day; retain individual window schedules for limited hours.
+**Apply three times** only changes the local draft and preserves enabled states.
+Preview and explicit confirmation are still required. Deployment does not alter
+existing configurations, fill content, enable plans or send messages.
+These are **three independent plans**, not three images sent together by one plan.
+For new plans, explicitly enable each, check its content/images and minute 00/20/40,
+then preview and confirm save. Applying times alone does not enable anything.
+
+October 25 scheduler fix: moderation-only edits atomically carry forward an
+already-current business authorization. Manager changes, pauses, membership
+generation changes, lost permissions and already-stale authorizations never
+renew it automatically; review and confirmation remain required. In-flight work
+still carries its original version fence.
+Due campaigns serialize per receiving account. An accepted image precedes its
+caption by at least one second; the next campaign starts at least three seconds
+after the previous one ends. Preflight admission may wait up to120 seconds from
+the scheduled boundary, then skips with a durable reason instead of replaying.
+Local pacing does not guarantee a provider quota. Rejections, unknown results
+and partial delivery are not automatically retried; unknown/partial results
+remain paused for reconciliation. The form shows recent preflight skips and rejections.
+
+Upload failure: check static JPG/PNG/WebP format, the 5MB original limit, selected
+robot/group and permission. Wait for progress or timeout recovery, check for an
+existing asset/save receipt, then personally reselect, preview and confirm.
+An unknown result pauses for reconciliation, not duplicate upload or token submission.
+Unsaved or disabled content is not published. For a wrong group, cancel the draft
+or pending intake before selecting again; missing access never warrants password sharing.
+This pass only updates guidance. New integration and phone acceptance still need
+their own planned checks; the dated screenshots/evidence below do not establish them.
+
+![Mobile keyword image form using isolated fixtures](/images/wangshangliao/keyword-image-mobile.png)
+
+![Three-message timing form using isolated fixtures](/images/wangshangliao/three-message-timing.png)
+
+### Moderation Does Not Wait For Chat Throttling
+
+Without model-based review, trusted new-message evidence for high-confidence
+advertising, keywords, all-terms combinations and flooding uses an independent,
+bounded queue. Chat and AI reply throttling cannot stall this queue. Execution
+still rechecks current group rules, native roles, target identity and speech
+exemptions; owners, administrators and managed bots remain protected.
+Duplicate messages are not sanctioned twice, unknown receipts are not retried,
+and advertising from before a plugin reload is not replayed. Combination rules
+still require every term; their names are labels, not matching terms. The existing
+three-successful-recall warning period remains unchanged. A rule match or completed
+worker is not proof that the platform accepted a recall or mute.
+
+### Default Rules For New Groups
+
+The server owns versioned `DEFAULT_GROUP_RULES` in `open_store.py`. Version 1
+enables advertising moderation and flood protection with 21 high-risk phrases
+and eleven all-terms literal combinations for payment-screenshot solicitation,
+account rental, verification-code collection, video-posting recruitment and
+project-group promotion. Broad words, isolated numbers and domain suffixes are
+not standalone template triggers. Reporting, quotation and anti-scam protections
+continue to apply.
+
+Native activation/claim and server rules admission initialize the template within
+the existing authorization transaction, only when the scope still has untouched
+empty rules. Customized rules are preserved. Discovery or joining alone does not
+apply it, and failed admission, native-role or version checks cannot commit it.
+Groups receive independent copies. Editing, resuming or restarting never replaces
+other groups' settings; a template update does not bulk synchronize existing
+groups. Server admission confirmations bind template content and version, so
+changes require a new preview. Activation audits record actual rules and template
+version. Historical messages are analyzed offline, never replayed or sanctioned.
+
+Templates contain no administrators, support editors, business links, knowledge,
+AI switches, subscriptions, budgets, finance grants, ad content or schedules.
+Business keyword replies and scheduled ads are not created or enabled. Existing
+native-role, action-grant and sending checks still apply; matches never enable
+automatic kicking.
+
+### Rules-Only Admission
+
+For a proactively joined group, the server can select one live native owner or
+administrator and preview/confirm rules admission in **Admission and rules**.
+`rules_provision_preview` and `rules_provision` accept only account, group, tenant
+version, manager UID and the confirmation token. The token binds the dashboard
+actor, membership epoch, version and verified sender identity. Expiry, revocation
+or identity changes invalidate it.
+
+### Upgrade To Full AI Admission
+
+In **Admission and rules** or **Group AI**, select an active rules-only group,
+choose **预览升级正式AI**, verify the bot account and group, then **确认升级**.
+The server-only `ai_admission_preview` and `ai_admission` actions accept only
+account, group, tenant version and a confirmation token. Chat commands and
+ordinary group administrators cannot invoke this control-plane operation.
+The group and service must be unpaused. A complete live roster must verify the
+bot's native management role and every existing authorized administrator.
+The single-use ten-minute preview binds the dashboard actor, full tenant
+snapshot, membership epoch, administrator transport identities and service
+version. Departure, revocation, rule edits, identity changes or version conflicts
+require a new preview.
+
+Confirmation removes only that group's rules-only restriction and increments
+its tenant version. Moderation rules, managers and invitation attribution remain
+unchanged. It creates no subscription, payer consent, support-editor or finance
+grant, and does not change other groups. Group AI and all speaking modes remain
+off; inconsistent legacy enabled switches are disabled. Topics, hours, limits
+and unknown-result blocks are retained. The payer must still personally confirm
+shared usage, and model, budget and active shared-quota checks still apply before
+AI is enabled separately. Admission is not a plan upgrade, and server nomination
+is not payer consent.
+
+![AI admission preview in an offline test group](/images/wangshangliao/ai-admission-desktop.png)
+
+![Mobile upgrade confirmation in an offline test group](/images/wangshangliao/ai-admission-mobile.png)
+
+### Group Speech Whitelist
+
+```text
+白名单
+@ONE_REAL_MEMBER 白名单
+移除白名单 CURRENT_NAME/SAVED_OLD_NAME/EXACT_UID
+选择白名单 search-result-number
+确认白名单 preview-token
+```
+
+Direct group addition verifies the real mention, complete directory and native/tenant
+authority before writing and before transaction commit. Dashboard
+addition verifies complete native membership at search, selection and confirmation;
+removal checks saved entries in this group without requiring the target still to
+be a member. Both recheck actor/bot authority and revisions. Previews expire after
+ten minutes and chat confirmation requires a new message. Changing groups,
+searching again, cancellation, actor/bot permission changes and whitelist version
+conflicts invalidate old choices. **Target membership, identity or name changes
+invalidate addition choices only. Removal targets bind only the saved UID, peer
+and list version, so a target's rename or departure does not invalidate removal.**
+Current actor and bot permissions are still mandatory.
+Addition still uses a versioned group scope, name query, server-issued selection
+token and result index, never an arbitrary member identity. Exact UID removal lookup
+only locates an existing entry in that scope, never authorizes addition.
+Changes persist with a separate audit; restart and upgrades preserve existing
+server-maintained entries.
+
+### Whitelist-Only Videos
+
+**Group Management → Rules → 仅白名单成员可发视频** is scoped to this bot and group,
+defaulting off for existing groups without the field. When enabled, authenticated
+videos from ordinary non-whitelisted members are recalled only: no warning, mute
+or advertising strike is added merely for the video. Manual and currently valid
+yesterday-qualified automatic whitelist entries may send videos. Native owners,
+administrators and managed bots remain protected. Images, stickers, audio and
+filenames are not classified as videos. Independent flood rules still apply.
+Fast-lane and ordinary processing share the original recall operation key; duplicate
+events cannot duplicate recalls, and unknown results are never automatically retried.
+
+October 22 source update: after `authority_guard()`, the `member_whitelist` guard
+compares `service.store.tenant(account, group)` with the complete original tenant
+snapshot and rejects differences as `tenant_changed`. The same guard runs before
+writing and before transaction commit, covered by the final regression and loaded
+by the full restart.
+
+The exemption affects only this robot's automatic advertising, media and flood
+sanctions (mute and recall) in this group. It grants no management, support editing,
+AI allowance or finance rights and does not affect other administrators' manual
+actions. Adding an entry does not unmute an existing sanction; use the separately
+authorized unmute workflow. Administrator guidance explains the server manual and
+fixed commands without changing the list from natural language or inventing success.
+
+![Whitelist rows and removal icons with departed members, homonyms and historical overlaps, October 23, 2026 isolated UI fixture](/images/wangshangliao/member-whitelist-desktop.png)
+
+![Whitelist removal confirmation by saved UID for a departed member, October 23, 2026 isolated 390px UI fixture; no automatic unmute or deletion from the other list](/images/wangshangliao/member-whitelist-mobile.png)
+Guidance may explain how to configure a rule but never handles a real command twice.
+
+Keywords are group-only and available to ordinary members. Isolation is by robot
+account and group. Multiple literal synonyms, exact and contains matching are
+supported without regex or semantic guessing. Exact matches win; otherwise saved
+order decides one match. Default cooldown is thirty seconds per group/rule.
+Moderation keywords and automatic business replies have separate storage.
+Business replies and advertisements are not recalled after twelve seconds.
+
+## Group Commands
+
+The current group is implicit. Its authorized managers use:
+
+```text
+关键词回复
+添加回复 Name|精确|synonym1/synonym2|Confirmed reply
+添加回复 Name|包含|synonym1/synonym2|Confirmed reply
+修改回复 1 Name|精确|synonym1/synonym2|Confirmed reply
+启用回复 1
+停用回复 1
+删除回复 1
+确认回复 preview-token
+定时广告
+添加广告 Name|每日|09:00,18:00|Confirmed text and links
+添加广告 Name|间隔|09:00-22:00|60|Confirmed text and links
+修改广告 1 Name|每日|09:00|Confirmed text
+启用广告 1
+停用广告 1
+删除广告 1
+确认广告 preview-token
+```
+
+Every edit, deletion and enable/disable requires preview and confirmation by the
+same sender in the same conversation within two minutes. Changed revisions or
+authority invalidate the preview. New rules are disabled. No production copy,
+links or activation are fabricated.
+
+## Durable Advertisements
+
+Select a group under **Group Management → Rules**, then use **Keyword replies and
+scheduled messages**. Plans support text/links and up to three rotating images, daily fixed times or
+intervals within a daily window, including windows crossing midnight. All times
+are Beijing-local.
+
+![Business rules and advertisements](/images/wangshangliao/business-rules-config.png)
+
+Schedules, cursors and send intents persist. Each occurrence is claimed once.
+Disconnects and restarts skip missed occurrences. Unknown receipts pause for
+review rather than retry. Pause, departure, editor revocation, missing native bot
+administrator rights, disabled group replies or removed proactive-send grants stop
+delivery. Departure removes exact-account/group configuration and cursors while
+retaining minimal delivery audit.
+
+## Read-Only Canada28 Tool
+
+Only group/warm-group AI receives `pc28_analysis`; support and administrator
+guidance do not. The plugin dynamically supplies the tool in an authorized group
+request, independently of the persona's generic tool list. An empty generic list
+on the warm-group persona does not block this dedicated path or authorize other
+roles. Explicit PC28 requests require the tool call. If a supplier ignores it,
+unchecked model text is discarded in favor of a fixed failure notice.
+Requests select only `pc28_analysis`, with the per-turn protocol after persona
+and history; no generic tools are enabled. Risk-only questions about guaranteed
+wins or borrowing to recover losses need no forced lookup.
+The user must explicitly ask about Canada28/PC28, or immediately
+continue that established subject. Ordinary messages additionally require
+autonomous participation; native mentions require mention replies. Idle tasks
+never initiate predictions.
+
+Fixed GET paths on `https://pc28.world` provide latest draws, history windows of
+10/20/30/50, omissions, dragons and third-party next-draw forecasts. Requests obey
+the sixty-per-IP-minute cap, caching and 429 backoff. Source attribution remains
+internal for verification. See the
+[primary API documentation](https://pc28.world/apidoc).
+
+There is no local prediction algorithm. Empty, expired, resting or failed
+forecasts produce an explicit explanation and verified historical data or lookup
+guidance. No invented picks, next-draw probabilities or guaranteed outcomes.
+Group replies omit source domains and links, including model continuations and
+fixed failure templates. They retain a third-party-data disclaimer and the
+non-guarantee notice; internal source verification is unchanged.
+
+A turn allows one tool call, two independently priced/countable/settled model
+requests, and forty-five seconds total. Continuation reuses only the current
+turn's cooldown eligibility, never quota, budget or permission exemptions.
+If a second request cannot be admitted, a fixed template displays checked data
+or the failure reason.
+Truncated continuations and reasoning-only echoes use the same verified-data
+template instead of partial drafts. History summaries count checked draws, not
+predict future results. Both dispatched requests remain independently settled.
+`group_ai.py` rechecks the native conversation snapshot before tool continuation
+and delivery; deletion, switching or edits invalidate it. A dispatched continuation
+with an unknown outcome blocks group AI as `model_result_unknown`, retaining its
+billing state without another automatic call. Template fallback cannot bypass
+that guard.
+History counts and dragon classifications use deterministic summaries directly,
+without a second model calculating totals or relabeling periodic/alternating
+patterns as consecutive runs. These query types need one model request and retain
+the randomness warning without exposing source links.
+
+## Acceptance And Rollback
+
+Native acceptance is confined to test group `1459282` and the existing bounded
+three-account window. Missing native authority, budget or personal payer consent
+is a blocker, not permission to expand grants. Restore temporary state and close
+the window afterward. Do not change production group AI switches, finances or
+connector lifecycles. Keep source, page, configuration and audit snapshots before
+loading the plugin after regression and browser checks.
+
+### Real Conversation Experiments
+
+`scripts/check_wsl_warm_dialogue_model.py` uses the currently bound persona,
+configuration, real model and real PC28 API with isolated databases, simulated
+group authority and local delivery. This is not native group-send acceptance.
+Metering is local to the experiment; real supplier requests can still incur
+charges. The one-minute cooldown remains, with at most sixteen model requests
+per run. Use `--cases` for targeted retests; timeout or empty-forecast handling
+does not prove normal data availability.
+
+### October 20, 2026 Preflight
+
+The existing three accounts for test group `1459282` were verified online.
+The member picker excludes the robot itself; its two user entries do not indicate
+that the robot left the group. Native robot administrator rights are missing,
+group AI has not been provisioned by the server, and the payer has not personally
+confirmed consent. Native conversations, nickname display and twelve-second recall
+acceptance have therefore not been performed in this round. No native permission
+promotion, surrogate payer consent, advertisement or real model request was used
+to bypass these blockers. Complete the prerequisites before opening the existing
+three-account controlled window.
+
+### October 20, 2026 Release Result (Historical)
+
+On October 20, 2026, only the moderation plugin was hot-reloaded. One server
+guidance profile/persona and three account-specific support profiles/personas
+were created. Business knowledge, public links and editor grants remain
+unconfigured; no keyword or advertisement was automatically created or sent.
+Backend regression: 6,723 passed and 52 skipped. Frontend: 32 passed, with a passing
+type check. Compiled pages and live read-only data passed 390px/1440px checks.
+All 42 offline guides passed missing-image and overflow checks; four bilingual
+beginner/ownership PDFs were generated. Formal group configuration, 1,468
+financial entries and the main process were unchanged; connectors were not
+restarted. The three native prerequisites above still block real-group acceptance.
+Passing automated tests must not be represented as completed native acceptance.
+
+
+---
+
 # Document: 旺商聊私信我的邀请
 
 Source: docs/wangshangliao-private-invitations-20261011.md

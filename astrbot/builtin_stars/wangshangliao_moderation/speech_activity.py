@@ -301,7 +301,16 @@ class SpeechActivity:
                 db.execute("DELETE FROM speech_cursors WHERE updated<?", (yesterday,))
 
     def read(
-        self, instance, account, group, *, member="", query="", names=None, now=None
+        self,
+        instance,
+        account,
+        group,
+        *,
+        member="",
+        query="",
+        names=None,
+        account_ids=None,
+        now=None,
     ):
         """Read only yesterday/today aggregates and exact scoped member choices.
 
@@ -310,8 +319,9 @@ class SpeechActivity:
             account: Authorized robot account.
             group: Authorized enabled group.
             member: Optional exact member ID.
-            query: Optional literal name or UID substring.
+            query: Literal name or UID substring, or exact public account number.
             names: Cached complete native group directory labels.
+            account_ids: Verified display-only numbers for this group.
             now: Optional test clock.
 
         Returns:
@@ -320,6 +330,7 @@ class SpeechActivity:
         now = time.time() if now is None else now
         yesterday, today, tomorrow = day_window(now)
         names = dict(names or {})
+        account_ids = account_ids or {}
         with closing(self.database(instance)) as db, db:
             db.execute(
                 "DELETE FROM speech_messages WHERE day<? OR day>=?",
@@ -381,12 +392,31 @@ class SpeechActivity:
                 ):
                     if 0 <= hour < 24:
                         days[-1]["hours"][hour] = count
+
+            def choice(uid):
+                result = {"id": uid, "name": names[uid]}
+                if uid in account_ids:
+                    result["account_id"] = account_ids[uid]
+                return result
+
+            needle = query.casefold()
             matches = [
-                {"id": uid, "name": name}
+                choice(uid)
                 for uid, name in names.items()
-                if query and query.casefold() in f"{name} {uid}".casefold()
+                if query
+                and (
+                    query == account_ids.get(uid)
+                    or needle in f"{name} {uid}".casefold()
+                )
             ]
-            matches.sort(key=lambda row: (row["name"], row["id"]))
+            matches.sort(
+                key=lambda row: (
+                    query != row.get("account_id"),
+                    query != row["id"],
+                    row["name"],
+                    row["id"],
+                )
+            )
             return {
                 "timezone": "Asia/Shanghai",
                 "days": days,
@@ -395,7 +425,7 @@ class SpeechActivity:
                 "catching_up": bool(cursor["catching_up"]) if cursor else True,
                 "members": matches[:20],
                 "has_more": len(matches) > 20,
-                "selected_member": {"id": member, "name": names.get(member, member)}
+                "selected_member": choice(member)
                 if member and member in names
                 else None,
             }

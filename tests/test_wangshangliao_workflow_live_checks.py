@@ -9,7 +9,7 @@ import pytest
 
 from scripts import check_wsl_workflows_live as checks
 from scripts.check_wsl_authorization_live import GROUP, RECEIVER, SENDER, USER
-from scripts.check_wsl_migration_dialogue import PREFIX
+from scripts.check_wsl_flood_live import PREFIX
 
 
 @pytest.fixture

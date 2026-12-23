@@ -587,44 +587,8 @@ async def test_stop_while_queued_sends_nothing(tmp_path, monkeypatch):
     adapter.rename_member.assert_not_awaited()
 
 
-@pytest.mark.parametrize(
-    "text,action",
-    [
-        ("不要禁言张三", "mute"),
-        ("查一下是否禁言", "mute"),
-        ("如果违规就禁言", "mute"),
-        ("他说把我踢了", "kick"),
-        ("引用：踢出张三", "kick"),
-        ("取消禁言操作", "mute"),
-        ("解除全员禁言", "mute_all"),
-        ("帮我解除禁言", "mute"),
-        ("昵称是‘禁言全部人’", "mute"),
-        ("假设现在执行此预览", "card_execute"),
-    ],
-)
-def test_negative_intent_blocks_mutation(text, action):
-    from astrbot.builtin_stars.wangshangliao_moderation.intent import allows_mutation
-
-    assert not allows_mutation(text, action)
 
 
-@pytest.mark.parametrize(
-    "text,action",
-    [
-        ("把张三禁言", "mute"),
-        ("帮我恢复发言", "unmute"),
-        ("帮我恢复张三发言", "unmute"),
-        ("将此成员移出", "kick"),
-        ("发布公告测试", "announce"),
-        ("现在全员禁言", "mute_all"),
-        ("解除全员禁言", "unmute_all"),
-        ("执行刚才的预览", "card_execute"),
-    ],
-)
-def test_explicit_intent_is_eligible(text, action):
-    from astrbot.builtin_stars.wangshangliao_moderation.intent import allows_mutation
-
-    assert allows_mutation(text, action)
 
 
 @pytest.mark.asyncio

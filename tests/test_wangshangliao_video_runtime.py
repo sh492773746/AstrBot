@@ -1,6 +1,7 @@
-"""Clock-controlled CMS scheduling with no real network or group delivery."""
+"""Retired schedule recovery and in-flight delivery with no network access."""
 
 import json
+import sqlite3
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ from astrbot.builtin_stars.wangshangliao_moderation import (
 from astrbot.builtin_stars.wangshangliao_moderation import (
     video_relay_runtime as runtime,
 )
+from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
 from tests.test_wangshangliao_native_video import prepared as prepared
 from tests.test_wangshangliao_video_delivery import flow as flow
 
@@ -63,11 +65,25 @@ def worker(flow, monkeypatch):
     return worker, flow, row
 
 
-@pytest.mark.asyncio
-async def test_due_schedule_sends_once_then_waits_full_interval(worker):
+async def run_claimed_delivery(worker):
+    """Exercise an already claimed job without enabling a scheduling loop."""
     service, flow, row = worker
-    await service.tick()
-    await service.tasks["fixture"]
+    with video_relay.database(flow.path) as db:
+        assert (
+            db.execute(
+                "UPDATE relay_schedules SET state='running' WHERE account=? AND group_id=? "
+                "AND version=? AND state='scheduled' AND next_at<=?",
+                (row["account"], row["group_id"], row["version"], time.time()),
+            ).rowcount
+            == 1
+        )
+    await service.deliver(flow.adapter, flow.path, row)
+
+
+@pytest.mark.asyncio
+async def test_claimed_job_sends_once_then_stops_on_recovery(worker):
+    service, flow, row = worker
+    await run_claimed_delivery(worker)
     flow.send.assert_awaited_once()
     with video_relay.database(flow.path) as db:
         schedule = dict(db.execute("SELECT * FROM relay_schedules").fetchone())
@@ -83,11 +99,43 @@ async def test_due_schedule_sends_once_then_waits_full_interval(worker):
 
 
 @pytest.mark.asyncio
+async def test_database_busy_during_schedule_completion_does_not_resend(
+    worker, monkeypatch
+):
+    service, flow, _ = worker
+    writes = 0
+
+    class BusyOnce(runtime.AsyncDatabase):
+        async def execute(self, sql, parameters=()):
+            nonlocal writes
+            if sql.startswith("UPDATE relay_schedules SET state=?,error=?,next_at=?"):
+                writes += 1
+                if writes == 1:
+                    error = sqlite3.OperationalError("database is locked")
+                    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                    raise error
+            return await super().execute(sql, parameters)
+
+    monkeypatch.setattr(runtime, "AsyncDatabase", BusyOnce)
+    await run_claimed_delivery(worker)
+    assert writes == 2
+    flow.send.assert_awaited_once()
+    with video_relay.database(flow.path) as db:
+        assert tuple(
+            db.execute("SELECT state,error FROM relay_schedules").fetchone()
+        ) == ("scheduled", "")
+        assert (
+            db.execute("SELECT state FROM relay_publications").fetchone()[0]
+            == "accepted"
+        )
+    await service.close()
+
+
+@pytest.mark.asyncio
 async def test_unknown_receipt_blocks_schedule_without_retry(worker):
     service, flow, row = worker
     flow.send.return_value = "unknown"
-    await service.tick()
-    await service.tasks["fixture"]
+    await run_claimed_delivery(worker)
     await service.tick()
     await service.tick()
     flow.send.assert_awaited_once()
@@ -99,6 +147,128 @@ async def test_unknown_receipt_blocks_schedule_without_retry(worker):
             db.execute("SELECT state FROM relay_publications").fetchone()[0]
             == "unknown"
         )
+    await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transient_state", ["reconnecting", "rate_limited"])
+async def test_transport_recovery_does_not_resurrect_legacy_job(
+    worker, transient_state
+):
+    service, flow, _ = worker
+
+    async def disconnect(*args, **kwargs):
+        flow.adapter.connection_state = transient_state
+        return flow.fetch.return_value
+
+    flow.fetch.side_effect = disconnect
+    await run_claimed_delivery(worker)
+    with video_relay.database(flow.path) as db:
+        schedule = db.execute(
+            "SELECT state,error,next_at FROM relay_schedules"
+        ).fetchone()
+        assert tuple(schedule)[:2] == ("scheduled", runtime.RECONNECT_ERROR)
+        assert time.time() < schedule["next_at"] <= time.time() + 30
+        assert tuple(
+            db.execute("SELECT state,cleanup_state FROM relay_video_jobs").fetchone()
+        ) == ("failed", "deleted")
+        assert db.execute("SELECT COUNT(*) FROM relay_publications").fetchone()[0] == 0
+        db.execute("UPDATE relay_schedules SET next_at=?", (time.time() - 1,))
+
+    flow.upload.assert_not_awaited()
+    flow.send.assert_not_awaited()
+    await service.tick()
+    assert not service.tasks
+    flow.fetch.assert_awaited_once()
+
+    flow.adapter.connection_state = "online"
+    flow.fetch.side_effect = None
+    await service.tick()
+    assert not service.tasks
+    flow.fetch.assert_awaited_once()
+    flow.upload.assert_not_awaited()
+    flow.send.assert_not_awaited()
+    with video_relay.database(flow.path) as db:
+        assert (
+            db.execute("SELECT state FROM relay_schedules").fetchone()[0] == "stopped"
+        )
+        assert db.execute("SELECT count(*) FROM relay_publications").fetchone()[0] == 0
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_group_revocation_during_reconnect_stays_blocked(worker):
+    service, flow, _ = worker
+
+    async def disconnect(*args, **kwargs):
+        flow.adapter.connection_state = "reconnecting"
+        flow.adapter.config["enabled_groups"] = []
+        return flow.fetch.return_value
+
+    flow.fetch.side_effect = disconnect
+    await run_claimed_delivery(worker)
+    flow.adapter.connection_state = "online"
+    await service.tick()
+    with video_relay.database(flow.path) as db:
+        assert tuple(
+            db.execute("SELECT state,error FROM relay_schedules").fetchone()
+        ) == ("blocked", "video_schedule_revoked")
+    assert not service.tasks
+    flow.upload.assert_not_awaited()
+    flow.send.assert_not_awaited()
+    await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("phase", "job_state", "schedule_state"),
+    [
+        ("known_upload", "not_sent", "scheduled"),
+        ("unknown_upload", "unknown", "blocked"),
+        ("native_send", "unknown", "blocked"),
+    ],
+)
+async def test_reconnect_preserves_submission_fences(
+    worker, phase, job_state, schedule_state
+):
+    service, flow, _ = worker
+
+    async def disconnect(*args, **kwargs):
+        flow.adapter.connection_state = "reconnecting"
+        if phase == "known_upload":
+            return flow.upload.return_value
+        failure = ProtocolError(runtime.RECONNECT_ERROR)
+        failure.submitted = True
+        raise failure
+
+    target = flow.send if phase == "native_send" else flow.upload
+    target.side_effect = disconnect
+    await run_claimed_delivery(worker)
+    with video_relay.database(flow.path) as db:
+        assert tuple(
+            db.execute("SELECT state,error FROM relay_schedules").fetchone()
+        ) == (schedule_state, runtime.RECONNECT_ERROR)
+        assert tuple(
+            db.execute(
+                "SELECT state,error,cleanup_state FROM relay_video_jobs"
+            ).fetchone()
+        ) == (job_state, runtime.RECONNECT_ERROR, "deleted")
+        original = tuple(
+            db.execute("SELECT job,state FROM relay_publications").fetchone()
+        )
+        assert original[1] == job_state
+        db.execute("UPDATE relay_schedules SET next_at=?", (time.time() - 1,))
+
+    flow.adapter.connection_state = "online"
+    await service.tick()
+    assert not service.tasks
+    flow.fetch.assert_awaited_once()
+    flow.upload.assert_awaited_once()
+    assert flow.send.await_count == (1 if phase == "native_send" else 0)
+    with video_relay.database(flow.path) as db:
+        assert [
+            tuple(row) for row in db.execute("SELECT job,state FROM relay_publications")
+        ] == [original]
     await service.close()
 
 
@@ -119,10 +289,8 @@ async def test_restart_never_restarts_claimed_schedule(worker):
     await service.close()
 
 
-
-
 @pytest.mark.asyncio
-async def test_interrupted_schedule_resumes_only_after_recovery_tick(worker):
+async def test_interrupted_schedule_remains_blocked_after_recovery_tick(worker):
     service, flow, _ = worker
     with video_relay.database(flow.path) as db:
         db.execute("UPDATE relay_schedules SET state='running'")
@@ -134,11 +302,12 @@ async def test_interrupted_schedule_resumes_only_after_recovery_tick(worker):
         ) == ("blocked", "process_interrupted")
     await service.tick()
     with video_relay.database(flow.path) as db:
-        assert db.execute("SELECT state FROM relay_schedules").fetchone()[0] in {
-            "scheduled",
-            "running",
-        }
+        assert tuple(
+            db.execute("SELECT state,error FROM relay_schedules").fetchone()
+        ) == ("blocked", "process_interrupted")
+    flow.send.assert_not_awaited()
     await service.close()
+
 
 @pytest.mark.asyncio
 async def test_disable_before_upload_invalidates_inflight_preview(worker):
@@ -151,8 +320,7 @@ async def test_disable_before_upload_invalidates_inflight_preview(worker):
         return flow.fetch.return_value
 
     flow.fetch.side_effect = disable
-    await service.tick()
-    await service.tasks["fixture"]
+    await run_claimed_delivery(worker)
     flow.upload.assert_not_awaited()
     flow.send.assert_not_awaited()
     assert not list((flow.path.parent / "video-relay-cache").iterdir())

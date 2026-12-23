@@ -41,6 +41,8 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 ADMISSION_WINDOW_SECONDS = 120
 ACCOUNT_AD_GAP_SECONDS = 3
 IMAGE_TEXT_GAP_SECONDS = 1
+AD_TEXT_NOT_SENT = "advertisement_text_not_sent"
+AD_DELIVERY_UNKNOWN = "advertisement_delivery_unknown"
 
 
 class KeywordReply(BaseModel):
@@ -402,12 +404,11 @@ class RuleReplies:
             raise OpenError("permission_denied")
         tenant = dict(service.tenants.get((identity.account, group), {}))
         members = await service.roster(adapter, group)
-        if str(
-            members.get(identity.claimed_uid, {}).get("nimId", "")
-        ) != identity.peer or members.get(identity.claimed_uid, {}).get(
-            "groupRole"
-        ) not in {"GROUP_ROLE_OWNER", "GROUP_ROLE_ADMIN"}:
-            raise OpenError("permission_denied")
+        caller = members.get(identity.verified_uid, {})
+        if str(caller.get("nimId", "")) != identity.peer:
+            raise OpenError("command_actor_unverified")
+        if caller.get("groupRole") not in {"GROUP_ROLE_OWNER", "GROUP_ROLE_ADMIN"}:
+            raise OpenError("command_actor_not_native_admin")
         service.member_evidence[(identity.account, group)] = members
         authority = service.write_guard(
             adapter, event, group=group, tenant=tenant, members=members
@@ -459,7 +460,7 @@ class RuleReplies:
                 session,
                 guard=guard,
             )
-            return f"规则已保存（版本{result['version']}），不会开启AI。"
+            return f"规则已保存（版本{result['version']}）。"
         key = "ads" if "广告" in action else "keywords"
         items = row["config"][key]
         if action in {"关键词回复", "定时广告"}:
@@ -486,9 +487,8 @@ class RuleReplies:
                 + (
                     "\n添加回复 名称|精确或包含|词一/词二|回复正文"
                     if key == "keywords"
-                    else "\n直接新增：添加广告 通知|每日|09:00,18:00|通知正文"
-                    "\n图片可在插件页面上传；私信先选群，再发“广告图片 计划序号”并发送一张图片。\n"
-                    "每计划最多3张，每次轮换1张，图片须预览确认保存。"
+                    else "\n添加广告 通知|每日|09:00,18:00|通知正文"
+                    "\n配图请在 WebUI 上传。"
                 )
                 + "\n新规则默认关闭；修改、删除、启停均须预览确认。"
             )
@@ -739,7 +739,6 @@ class RuleReplies:
         if execution is not None:
             event.set_extra("_component_claimed", True)
             execution.claim()
-        self.service.group_ai.activity[(account, group)] = time.time()
         operation = f"keyword/{account}/{group}/{event.message_obj.message_id}"
         now = time.time()
         try:
@@ -880,6 +879,71 @@ class RuleReplies:
             finally:
                 self.ad_ready_at[account] = time.monotonic() + ACCOUNT_AD_GAP_SECONDS
 
+    async def _failed_ad_receipt(self, adapter, ledger, operation, *, image, text):
+        """Classify an interrupted send using only its exact native receipts.
+
+        Args:
+            adapter: The sender that owned the original operation.
+            ledger: Its frozen native outbox, never a replacement connection.
+            operation: This scheduled slot's logical operation key.
+            image: Whether this slot includes an image.
+            text: Whether this slot includes text.
+
+        Returns:
+            The delivery state and a fixed diagnostic code.
+        """
+        unknown = ("unknown", AD_DELIVERY_UNKNOWN)
+        connection = getattr(ledger, "db", None)
+        if connection is None or adapter.ledger is not ledger:
+            return "unknown", "advertisement_receipt_unavailable"
+        image_key, parts_prefix = operation + "/image", operation + "/part/"
+        receipts = await connection.execute_fetchall(
+            "SELECT key,state,server_id FROM outbox "
+            "WHERE key IN (?,?) OR (key>=? AND key<?) LIMIT 12",
+            (operation, image_key, parts_prefix, operation + "/part0"),
+        )
+        if ledger.db is not connection or adapter.ledger is not ledger:
+            return "unknown", "advertisement_receipt_unavailable"
+        if len(receipts) >= 12:
+            return unknown
+
+        accepted = {"accepted", "verified"}
+        known_not_sent = {"rejected", "not_sent"}
+        states = {}
+        for key, state, server_id in receipts:
+            if (
+                state not in accepted | known_not_sent
+                or bool(server_id) != (state in accepted)
+                or key == image_key
+                and not image
+                or key != image_key
+                and not text
+            ):
+                return unknown
+            states[key] = state
+        image_state, text_state = states.get(image_key), states.get(operation)
+        parts = [states[key] for key in states if key.startswith(parts_prefix)]
+        if (
+            image
+            and image_state not in accepted
+            and (text_state in accepted or accepted.intersection(parts))
+        ):
+            return unknown
+        if text_state in accepted:
+            if states.get(parts_prefix + "0") not in accepted or not all(
+                part in accepted for part in parts
+            ):
+                return unknown
+            return text_state, ""
+        if accepted.intersection(parts):
+            return "partial", "advertisement_text_partial"
+        if image_state in accepted:
+            return ("partial", AD_TEXT_NOT_SENT) if text else (image_state, "")
+        return (
+            "rejected",
+            "advertisement_image_not_sent" if image else AD_TEXT_NOT_SENT,
+        )
+
     async def _send_ad(self, adapter, cursor):
         """Claim one scheduled slot before native IO; never retry uncertain sends."""
         account, group, rule_id = (
@@ -902,6 +966,7 @@ class RuleReplies:
         superseded = False
         replace_previous = row["config"].get("replace_previous_ad", False)
         image_ids, image_position = ad.get("images", []), 0
+        has_text = bool(ad["text"].strip())
         try:
             if adapter is None:
                 error = "advertisement_adapter_unavailable"
@@ -963,9 +1028,9 @@ class RuleReplies:
                     lambda: self.send_guard(adapter, row, posting=True),
                     **({"retain_recall": True} if replace_previous else {}),
                 )
-            if ad["text"].strip() and (
-                not image_ids or state in {"accepted", "verified"}
-            ):
+                if state in {"not_sent", "rejected"}:
+                    error = "advertisement_image_not_sent"
+            if has_text and (not image_ids or state in {"accepted", "verified"}):
                 state = "unknown"
                 if image_ids:
                     await asyncio.sleep(IMAGE_TEXT_GAP_SECONDS)
@@ -978,10 +1043,12 @@ class RuleReplies:
                     authorize=lambda: self.send_guard(adapter, row, posting=True),
                     **({"retain_recall": True} if replace_previous else {}),
                 )
-                if image_ids and state in {"not_sent", "rejected"}:
-                    state, error = "partial", "advertisement_text_not_sent"
+                if state in {"not_sent", "rejected"}:
+                    error = AD_TEXT_NOT_SENT
+                    if image_ids:
+                        state = "partial"
             if state not in {"accepted", "verified", "not_sent", "rejected", "partial"}:
-                state = "unknown"
+                state, error = "unknown", AD_DELIVERY_UNKNOWN
         except asyncio.CancelledError:
             delivery_failed = True
             if state == "skipped":
@@ -995,40 +1062,33 @@ class RuleReplies:
             from astrbot.core.star.component_runtime import report_execution_fault
 
             report_execution_fault(exc)
-            error = (
-                "advertisement_delivery_unknown"
-                if claimed
-                else "advertisement_preflight_failed"
-            )
+            error = AD_DELIVERY_UNKNOWN if claimed else "advertisement_preflight_failed"
         finally:
 
             async def settle():
-                nonlocal state
+                nonlocal state, error
                 # Only the owning sender may advance or block this slot.
                 if superseded:
                     return
-                if claimed and delivery_failed and ledger is not None:
+                if (
+                    claimed
+                    and (delivery_failed or state == "partial")
+                    and ledger is not None
+                ):
                     try:
-                        # Native helpers reserve before submission. Absence or a
-                        # rejected intent proves no delivery; never infer from an
-                        # exception's wording or overwrite an ambiguous receipt.
-                        keys = [operation]
-                        if image_ids:
-                            keys.append(operation + "/image")
-                        receipts = [await ledger.receipt(key) for key in keys]
-                        statuses = {
-                            receipt["status"] for receipt in receipts if receipt
-                        }
-                        state = (
-                            "unknown"
-                            if statuses
-                            - {"accepted", "verified", "rejected", "not_sent"}
-                            else "partial"
-                            if statuses & {"accepted", "verified"}
-                            else "rejected"
+                        state, reason = await self._failed_ad_receipt(
+                            adapter,
+                            ledger,
+                            operation,
+                            image=bool(image_ids),
+                            text=has_text,
                         )
                     except Exception:
-                        state = "unknown"
+                        state, reason = "unknown", "advertisement_receipt_unavailable"
+                    if state != "rejected" or not error or error == AD_DELIVERY_UNKNOWN:
+                        error = reason
+                elif claimed and delivery_failed:
+                    state, error = "unknown", AD_DELIVERY_UNKNOWN
                 async with AsyncDatabase(self.media._connect, write=True) as db:
                     if not claimed and await db.fetchone(
                         "SELECT 1 FROM business_rule_sends WHERE operation=? "
@@ -1066,7 +1126,7 @@ class RuleReplies:
                             "delivery_unknown"
                             if state == "unknown"
                             else "partial_delivery"
-                            if state == "partial"
+                            if state == "partial" and error != AD_TEXT_NOT_SENT
                             else "",
                             account,
                             group,
@@ -1089,6 +1149,25 @@ class RuleReplies:
                                 error,
                             ),
                         )
+                diagnostics = getattr(adapter, "diagnostics", None)
+                if (
+                    claimed
+                    and diagnostics is not None
+                    and state not in {"accepted", "verified"}
+                ):
+                    diagnostics.emit(
+                        "advertisement_delivery",
+                        "image_only"
+                        if state == "partial" and error == AD_TEXT_NOT_SENT
+                        else state,
+                        operation,
+                        group=group,
+                        failed=True,
+                        terminal=state == "unknown"
+                        or state == "partial"
+                        and error != AD_TEXT_NOT_SENT,
+                        error=error,
+                    )
 
             await self._settle_send(settle())
         if claimed and state in {"accepted", "verified"} and replace_previous:

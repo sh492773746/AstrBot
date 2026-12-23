@@ -30,8 +30,8 @@
       "html": "wangshangliao-ai-index.html",
       "markdown": "wangshangliao-ai-index.md",
       "aggregate": "llms-full.txt",
-      "sha256": "6452e7f626ae2f2f96c4da90b0e3cf824fbea773c62b7057b31269dc1b08c92a",
-      "line_count": 778,
+      "sha256": "6b4237a21bb5a57f040915f6bf8f768f45e6addbff2b7f0eda7bc9c06864880b",
+      "line_count": 927,
       "headings": [
         {
           "level": 1,
@@ -41,309 +41,405 @@
         },
         {
           "level": 2,
-          "title": "2026-11-14 数字处罚与规则调度等待优化",
+          "title": "2026-12-21 群通话控制与屏幕画面选择",
           "line": 3,
-          "end_line": 10
+          "end_line": 16
+        },
+        {
+          "level": 2,
+          "title": "2026-11-23 首页刷新与后续分页公平性",
+          "line": 17,
+          "end_line": 28
+        },
+        {
+          "level": 2,
+          "title": "2026-11-23 选片失败与发送间隔分离",
+          "line": 29,
+          "end_line": 40
+        },
+        {
+          "level": 2,
+          "title": "2026-11-23 视频压缩超时与候选推进",
+          "line": 41,
+          "end_line": 48
+        },
+        {
+          "level": 2,
+          "title": "2026-11-21 委托禁言自动移除目标白名单",
+          "line": 49,
+          "end_line": 57
+        },
+        {
+          "level": 2,
+          "title": "2026-11-20 委托禁言与已有黑名单",
+          "line": 58,
+          "end_line": 65
+        },
+        {
+          "level": 2,
+          "title": "2026-11-19 开会邀约奖励变体",
+          "line": 66,
+          "end_line": 72
+        },
+        {
+          "level": 2,
+          "title": "2026-11-19 视频回读与调度恢复",
+          "line": 73,
+          "end_line": 82
+        },
+        {
+          "level": 2,
+          "title": "2026-11-27 “秒结账”直接禁言",
+          "line": 83,
+          "end_line": 87
+        },
+        {
+          "level": 2,
+          "title": "2026-11-16 指定表情直接禁言",
+          "line": 88,
+          "end_line": 94
+        },
+        {
+          "level": 2,
+          "title": "2026-11-16 压缩资源与重复扫描优化",
+          "line": 95,
+          "end_line": 103
+        },
+        {
+          "level": 2,
+          "title": "2026-11-15 开会观看红包广告",
+          "line": 104,
+          "end_line": 110
+        },
+        {
+          "level": 2,
+          "title": "2026-11-15 有界视频压缩",
+          "line": 111,
+          "end_line": 119
+        },
+        {
+          "level": 2,
+          "title": "2026-11-15 缓冲违规与清理通道",
+          "line": 120,
+          "end_line": 127
+        },
+        {
+          "level": 2,
+          "title": "2026-11-15 视频来源失败隔离",
+          "line": 128,
+          "end_line": 138
+        },
+        {
+          "level": 2,
+          "title": "2026-11-15 漏判与重复核权修复",
+          "line": 139,
+          "end_line": 147
+        },
+        {
+          "level": 2,
+          "title": "2026-11-14 数字处罚与规则调度等待优化",
+          "line": 148,
+          "end_line": 155
         },
         {
           "level": 2,
           "title": "2026-11-14 连续数字固定处罚",
-          "line": 11,
-          "end_line": 17
+          "line": 156,
+          "end_line": 162
         },
         {
           "level": 2,
           "title": "2026-11-14 同轮视频同步",
-          "line": 18,
-          "end_line": 25
+          "line": 163,
+          "end_line": 170
         },
         {
           "level": 2,
           "title": "2026-11-14 禁言拒绝与连续提交防护",
-          "line": 26,
-          "end_line": 34
+          "line": 171,
+          "end_line": 179
         },
         {
           "level": 2,
           "title": "2026-11-13 轮播及后台扫描修复",
-          "line": 35,
-          "end_line": 46
-        },
-        {
-          "level": 2,
-          "title": "先读什么",
-          "line": 47,
-          "end_line": 60
-        },
-        {
-          "level": 2,
-          "title": "广告禁言后的清理隔离（2026-11-13）",
-          "line": 61,
-          "end_line": 74
-        },
-        {
-          "level": 2,
-          "title": "秒级事件循环停顿排查（2026-11-11）",
-          "line": 75,
-          "end_line": 83
-        },
-        {
-          "level": 2,
-          "title": "普通刷屏续批次预检去重（2026-11-11，已加载）",
-          "line": 84,
-          "end_line": 92
-        },
-        {
-          "level": 2,
-          "title": "黑名单未知回执诊断（2026-11-11）",
-          "line": 93,
-          "end_line": 99
-        },
-        {
-          "level": 2,
-          "title": "防袭群清理隔离与通知公平调度（2026-11-10）",
-          "line": 100,
-          "end_line": 112
-        },
-        {
-          "level": 2,
-          "title": "警告等待与39号消息（2026-11-09）",
-          "line": 113,
-          "end_line": 120
-        },
-        {
-          "level": 2,
-          "title": "分档指定成员（2026-11-09）",
-          "line": 121,
-          "end_line": 139
-        },
-        {
-          "level": 2,
-          "title": "开奖公告按活动信息分段（2026-11-09）",
-          "line": 140,
-          "end_line": 149
-        },
-        {
-          "level": 2,
-          "title": "报名回执复用本期文案（2026-11-09）",
-          "line": 150,
-          "end_line": 159
-        },
-        {
-          "level": 2,
-          "title": "公开前20排行与私信删码（2026-11-08）",
-          "line": 160,
-          "end_line": 172
-        },
-        {
-          "level": 2,
-          "title": "批量撤回清理与回执竞态（2026-11-07）",
-          "line": 173,
-          "end_line": 182
-        },
-        {
-          "level": 2,
-          "title": "规则调度与旧未知禁言（2026-11-07）",
-          "line": 183,
+          "line": 180,
           "end_line": 191
         },
         {
           "level": 2,
-          "title": "新广告替换上一组（源码功能，2026-11-06）",
+          "title": "先读什么",
           "line": 192,
-          "end_line": 200
+          "end_line": 205
+        },
+        {
+          "level": 2,
+          "title": "广告禁言后的清理隔离（2026-11-13）",
+          "line": 206,
+          "end_line": 219
+        },
+        {
+          "level": 2,
+          "title": "秒级事件循环停顿排查（2026-11-11）",
+          "line": 220,
+          "end_line": 228
+        },
+        {
+          "level": 2,
+          "title": "普通刷屏续批次预检去重（2026-11-11，已加载）",
+          "line": 229,
+          "end_line": 237
+        },
+        {
+          "level": 2,
+          "title": "黑名单未知回执诊断（2026-11-11）",
+          "line": 238,
+          "end_line": 244
+        },
+        {
+          "level": 2,
+          "title": "防袭群清理隔离与通知公平调度（2026-11-10）",
+          "line": 245,
+          "end_line": 257
+        },
+        {
+          "level": 2,
+          "title": "警告等待与39号消息（2026-11-09）",
+          "line": 258,
+          "end_line": 265
+        },
+        {
+          "level": 2,
+          "title": "分档指定成员（2026-11-09）",
+          "line": 266,
+          "end_line": 284
+        },
+        {
+          "level": 2,
+          "title": "开奖公告按活动信息分段（2026-11-09）",
+          "line": 285,
+          "end_line": 294
+        },
+        {
+          "level": 2,
+          "title": "报名回执复用本期文案（2026-11-09）",
+          "line": 295,
+          "end_line": 304
+        },
+        {
+          "level": 2,
+          "title": "公开前20排行与私信删码（2026-11-08）",
+          "line": 305,
+          "end_line": 317
+        },
+        {
+          "level": 2,
+          "title": "批量撤回清理与回执竞态（2026-11-07）",
+          "line": 318,
+          "end_line": 327
+        },
+        {
+          "level": 2,
+          "title": "规则调度与旧未知禁言（2026-11-07）",
+          "line": 328,
+          "end_line": 336
+        },
+        {
+          "level": 2,
+          "title": "新广告替换上一组（源码功能，2026-11-06）",
+          "line": 337,
+          "end_line": 345
         },
         {
           "level": 2,
           "title": "入群欢迎与20秒撤回（2026-11-06，源码功能）",
-          "line": 201,
-          "end_line": 209
+          "line": 346,
+          "end_line": 354
         },
         {
           "level": 2,
           "title": "专门发言每小时明细与导出（2026-11-06）",
-          "line": 210,
-          "end_line": 220
+          "line": 355,
+          "end_line": 365
         },
         {
           "level": 2,
           "title": "受限视频／合并转发刷屏修复（2026-11-05）",
-          "line": 221,
-          "end_line": 230
+          "line": 366,
+          "end_line": 375
         },
         {
           "level": 2,
           "title": "广告审核超过七行（2026-11-06）",
-          "line": 231,
-          "end_line": 238
+          "line": 376,
+          "end_line": 383
         },
         {
           "level": 2,
           "title": "昵称前缀自动黑名单（2026-11-03）",
-          "line": 239,
-          "end_line": 250
+          "line": 384,
+          "end_line": 396
         },
         {
           "level": 2,
           "title": "专门汇报成员禁言专属授权（2026-11-03）",
-          "line": 251,
-          "end_line": 274
+          "line": 397,
+          "end_line": 423
         },
         {
           "level": 2,
           "title": "删白真实@与结果反馈（2026-11-03）",
-          "line": 275,
-          "end_line": 283
+          "line": 424,
+          "end_line": 432
         },
         {
           "level": 2,
           "title": "旺商聊视频体积分段验证（2026-11-13）",
-          "line": 284,
-          "end_line": 292
+          "line": 433,
+          "end_line": 441
         },
         {
           "level": 2,
           "title": "真龙群改国产自拍与5分钟间隔（2026-11-13）",
-          "line": 293,
-          "end_line": 301
+          "line": 442,
+          "end_line": 450
         },
         {
           "level": 2,
           "title": "视频预览卡死与取消入口（2026-11-13）",
-          "line": 302,
-          "end_line": 309
+          "line": 451,
+          "end_line": 458
         },
         {
           "level": 2,
           "title": "分类切换与天马清单尾部补齐（2026-11-13）",
-          "line": 310,
-          "end_line": 319
+          "line": 459,
+          "end_line": 468
         },
         {
           "level": 2,
           "title": "真龙看片群视频转发与权限证据刷新（2026-11-13）",
-          "line": 320,
-          "end_line": 330
+          "line": 469,
+          "end_line": 479
         },
         {
           "level": 2,
           "title": "视频转发按分类预览（2026-11-13）",
-          "line": 331,
-          "end_line": 338
+          "line": 480,
+          "end_line": 487
         },
         {
           "level": 2,
           "title": "天马私有解析网关（2026-11-13，源码与实发）",
-          "line": 339,
-          "end_line": 350
+          "line": 488,
+          "end_line": 499
         },
         {
           "level": 2,
           "title": "CMS自动发送与持久防重（2026-11-03，源码实现）",
-          "line": 351,
-          "end_line": 379
+          "line": 500,
+          "end_line": 528
         },
         {
           "level": 2,
           "title": "指向招揽与中文数字广告（2026-10-29）",
-          "line": 380,
-          "end_line": 389
+          "line": 529,
+          "end_line": 538
         },
         {
           "level": 2,
           "title": "拼手气人气王额外奖励（2026-10-28）",
-          "line": 390,
-          "end_line": 405
+          "line": 539,
+          "end_line": 554
         },
         {
           "level": 2,
           "title": "抽奖北京时间预约（2026-10-28）",
-          "line": 406,
-          "end_line": 416
+          "line": 555,
+          "end_line": 565
         },
         {
           "level": 2,
           "title": "白名单历史对话与合并复制（2026-10-28）",
-          "line": 417,
-          "end_line": 426
+          "line": 566,
+          "end_line": 575
         },
         {
           "level": 2,
           "title": "合并记录与本地图片审核（2026-10-28）",
-          "line": 427,
-          "end_line": 434
+          "line": 576,
+          "end_line": 583
         },
         {
           "level": 2,
           "title": "福利抽奖扩展（2026-10-27）",
-          "line": 435,
-          "end_line": 447
+          "line": 584,
+          "end_line": 596
         },
         {
           "level": 2,
           "title": "黑名单重入隔离（2026-10-26）",
-          "line": 448,
-          "end_line": 455
+          "line": 597,
+          "end_line": 604
         },
         {
           "level": 2,
           "title": "刷屏循环与自动白名单（2026-10-25）",
-          "line": 456,
-          "end_line": 473
+          "line": 605,
+          "end_line": 622
         },
         {
           "level": 2,
           "title": "最新真实 @ 验收与收尾（2026-10-24）",
-          "line": 474,
-          "end_line": 483
+          "line": 623,
+          "end_line": 632
         },
         {
           "level": 2,
           "title": "最新操作与源码发布入口（2026-10-23 23:39）",
-          "line": 484,
-          "end_line": 493
+          "line": 633,
+          "end_line": 642
         },
         {
           "level": 2,
           "title": "资料类别与冲突",
-          "line": 494,
-          "end_line": 508
+          "line": 643,
+          "end_line": 657
         },
         {
           "level": 2,
           "title": "名单互斥与移除补修（2026-10-23 22:59:23已加载）",
-          "line": 509,
-          "end_line": 536
+          "line": 658,
+          "end_line": 685
         },
         {
           "level": 2,
           "title": "黑名单时长基线（2026-10-23，已加载证据不覆盖本轮名单补修）",
-          "line": 537,
-          "end_line": 569
+          "line": 686,
+          "end_line": 718
         },
         {
           "level": 2,
           "title": "按任务查找",
-          "line": 570,
-          "end_line": 588
+          "line": 719,
+          "end_line": 737
         },
         {
           "level": 2,
           "title": "最近部署证据的定位",
-          "line": 589,
-          "end_line": 738
+          "line": 738,
+          "end_line": 887
         },
         {
           "level": 2,
           "title": "机器入口与按需读取",
-          "line": 739,
-          "end_line": 758
+          "line": 888,
+          "end_line": 907
         },
         {
           "level": 2,
           "title": "更新与安全边界",
-          "line": 759,
-          "end_line": 778
+          "line": 908,
+          "end_line": 927
         }
       ]
     },
@@ -481,21 +577,18 @@
     },
     {
       "source": "docs/zh/platform/wangshangliao-rules-ai.md",
-      "title": "规则与AI分权",
+      "title": "历史规则与AI分权",
       "language": "zh",
-      "kind": "current",
+      "kind": "history",
       "topics": [
         "rules",
-        "ai",
-        "permissions",
-        "whitelist",
-        "pc28"
+        "permissions"
       ],
       "html": "wangshangliao-rules-ai.html",
       "markdown": "wangshangliao-rules-ai.md",
-      "aggregate": "llms-full.txt",
-      "sha256": "5d07b901be407c997b4fad4571b1ddadecc5a09105dac6bff0efa06974511a5d",
-      "line_count": 575,
+      "aggregate": "llms-history.txt",
+      "sha256": "8f09c8076fd8938dc8b66497746e1d819a361c708d5b6547a59b14e5712c6f96",
+      "line_count": 709,
       "headings": [
         {
           "level": 1,
@@ -505,245 +598,284 @@
         },
         {
           "level": 2,
-          "title": "连续6位数字（2026-11-14）",
+          "title": "视频回读与后续轮播（2026-11-19，北京时间）",
           "line": 3,
-          "end_line": 17
+          "end_line": 15
+        },
+        {
+          "level": 2,
+          "title": "指定表情处罚（2026-11-16，北京时间）",
+          "line": 16,
+          "end_line": 24
+        },
+        {
+          "level": 2,
+          "title": "开会观看红包广告（2026-11-15）",
+          "line": 25,
+          "end_line": 37
+        },
+        {
+          "level": 2,
+          "title": "视频压缩发送（截至2026-12-10）",
+          "line": 38,
+          "end_line": 63
+        },
+        {
+          "level": 2,
+          "title": "缓冲违规与撤回排队（2026-11-15，北京时间）",
+          "line": 64,
+          "end_line": 78
+        },
+        {
+          "level": 2,
+          "title": "视频来源失败与轮播（2026-11-15，北京时间）",
+          "line": 79,
+          "end_line": 106
+        },
+        {
+          "level": 2,
+          "title": "漏判与延迟修复（2026-11-15，北京时间）",
+          "line": 107,
+          "end_line": 123
+        },
+        {
+          "level": 2,
+          "title": "连续6位数字（2026-11-14）",
+          "line": 124,
+          "end_line": 138
         },
         {
           "level": 2,
           "title": "指定广告短语直接拉黑（2026-11-13）",
-          "line": 18,
-          "end_line": 28
+          "line": 139,
+          "end_line": 149
         },
         {
           "level": 2,
           "title": "广告禁言与撤回分离（2026-11-13）",
-          "line": 29,
-          "end_line": 38
+          "line": 150,
+          "end_line": 159
         },
         {
           "level": 2,
           "title": "后台工作不长时间占用消息循环（2026-11-11）",
-          "line": 39,
-          "end_line": 49
-        },
-        {
-          "level": 2,
-          "title": "普通刷屏重复预检（2026-11-11，已加载）",
-          "line": 50,
-          "end_line": 59
-        },
-        {
-          "level": 2,
-          "title": "黑名单未知回执与当前状态（2026-11-11）",
-          "line": 60,
-          "end_line": 70
-        },
-        {
-          "level": 2,
-          "title": "刷屏撤回独立清理（2026-11-07）",
-          "line": 71,
-          "end_line": 82
-        },
-        {
-          "level": 2,
-          "title": "调度提速与未知禁言核对（2026-11-07）",
-          "line": 83,
-          "end_line": 94
-        },
-        {
-          "level": 2,
-          "title": "广告审核的行数规则（2026-11-06）",
-          "line": 95,
-          "end_line": 103
-        },
-        {
-          "level": 2,
-          "title": "视频、合并转发刷屏优先级（2026-11-05）",
-          "line": 104,
-          "end_line": 111
-        },
-        {
-          "level": 2,
-          "title": "昵称前缀自动拉黑（2026-11-03）",
-          "line": 112,
-          "end_line": 126
-        },
-        {
-          "level": 2,
-          "title": "当前群规则与WebUI",
-          "line": 127,
-          "end_line": 158
-        },
-        {
-          "level": 2,
-          "title": "图片排队与审核记录保留",
-          "line": 159,
+          "line": 160,
           "end_line": 170
         },
         {
           "level": 2,
-          "title": "处理结果与重入等待（2026-10-30修复）",
+          "title": "普通刷屏重复预检（2026-11-11，已加载）",
           "line": 171,
-          "end_line": 189
+          "end_line": 180
         },
         {
           "level": 2,
-          "title": "成员接口失败与黑名单提示（2026-10-30）",
-          "line": 190,
-          "end_line": 201
+          "title": "黑名单未知回执与当前状态（2026-11-11）",
+          "line": 181,
+          "end_line": 191
         },
         {
           "level": 2,
-          "title": "变体广告识别（2026-10-29）",
-          "line": 202,
-          "end_line": 210
+          "title": "刷屏撤回独立清理（2026-11-07）",
+          "line": 192,
+          "end_line": 203
         },
         {
           "level": 2,
-          "title": "刷屏消息批量撤回",
-          "line": 211,
-          "end_line": 242
+          "title": "调度提速与未知禁言核对（2026-11-07）",
+          "line": 204,
+          "end_line": 215
         },
         {
           "level": 2,
-          "title": "黑名单真实重入与未知回执隔离（2026-10-26）",
-          "line": 243,
-          "end_line": 256
+          "title": "广告审核的行数规则（2026-11-06）",
+          "line": 216,
+          "end_line": 224
         },
         {
           "level": 2,
-          "title": "每日群与成员发言统计（2026-10-26）",
-          "line": 257,
-          "end_line": 279
+          "title": "视频、合并转发刷屏优先级（2026-11-05）",
+          "line": 225,
+          "end_line": 232
         },
         {
           "level": 2,
-          "title": "管理授权变更与定时发言（2026-10-26）",
-          "line": 280,
+          "title": "昵称前缀自动拉黑（2026-11-03）",
+          "line": 233,
+          "end_line": 249
+        },
+        {
+          "level": 2,
+          "title": "当前群规则与WebUI",
+          "line": 250,
           "end_line": 292
         },
         {
           "level": 2,
-          "title": "名单指令清理与新增关键词（2026-10-25）",
+          "title": "图片排队与审核记录保留",
           "line": 293,
-          "end_line": 306
+          "end_line": 304
+        },
+        {
+          "level": 2,
+          "title": "处理结果与重入等待（2026-10-30修复）",
+          "line": 305,
+          "end_line": 323
+        },
+        {
+          "level": 2,
+          "title": "成员接口失败与黑名单提示（2026-10-30）",
+          "line": 324,
+          "end_line": 335
+        },
+        {
+          "level": 2,
+          "title": "变体广告识别（2026-10-29）",
+          "line": 336,
+          "end_line": 344
+        },
+        {
+          "level": 2,
+          "title": "刷屏消息批量撤回",
+          "line": 345,
+          "end_line": 376
+        },
+        {
+          "level": 2,
+          "title": "黑名单真实重入与未知回执隔离（2026-10-26）",
+          "line": 377,
+          "end_line": 390
+        },
+        {
+          "level": 2,
+          "title": "每日群与成员发言统计（2026-10-26）",
+          "line": 391,
+          "end_line": 413
+        },
+        {
+          "level": 2,
+          "title": "管理授权变更与定时发言（2026-10-26）",
+          "line": 414,
+          "end_line": 426
+        },
+        {
+          "level": 2,
+          "title": "名单指令清理与新增关键词（2026-10-25）",
+          "line": 427,
+          "end_line": 440
         },
         {
           "level": 2,
           "title": "历史配置记录（2026-10-23 23:39）",
-          "line": 307,
-          "end_line": 320
+          "line": 441,
+          "end_line": 454
         },
         {
           "level": 2,
           "title": "历史黑名单流程与加载证据（2026-10-23）",
-          "line": 321,
-          "end_line": 341
+          "line": 455,
+          "end_line": 475
         },
         {
           "level": 3,
           "title": "旧规则到新规则",
-          "line": 342,
-          "end_line": 372
+          "line": 476,
+          "end_line": 506
         },
         {
           "level": 2,
           "title": "关键词配图与三条错峰（2026-10-23）",
-          "line": 373,
-          "end_line": 404
+          "line": 507,
+          "end_line": 538
         },
         {
           "level": 3,
           "title": "审核不等待聊天限流",
-          "line": 405,
-          "end_line": 413
+          "line": 539,
+          "end_line": 547
         },
         {
           "level": 3,
           "title": "新群默认规则模板",
-          "line": 414,
-          "end_line": 427
+          "line": 548,
+          "end_line": 561
         },
         {
           "level": 3,
           "title": "仅规则开通",
-          "line": 428,
-          "end_line": 439
+          "line": 562,
+          "end_line": 573
         },
         {
           "level": 3,
           "title": "升级正式 AI 准入",
-          "line": 440,
-          "end_line": 453
+          "line": 574,
+          "end_line": 587
         },
         {
           "level": 3,
           "title": "本群发言白名单",
-          "line": 454,
-          "end_line": 478
+          "line": 588,
+          "end_line": 612
         },
         {
           "level": 3,
           "title": "仅白名单成员可发视频",
-          "line": 479,
-          "end_line": 491
+          "line": 613,
+          "end_line": 625
         },
         {
           "level": 2,
           "title": "群内命令",
-          "line": 492,
-          "end_line": 517
+          "line": 626,
+          "end_line": 651
         },
         {
           "level": 2,
           "title": "广告发送",
-          "line": 518,
-          "end_line": 525
+          "line": 652,
+          "end_line": 659
         },
         {
           "level": 2,
           "title": "加拿大28只读工具",
-          "line": 526,
-          "end_line": 548
+          "line": 660,
+          "end_line": 682
         },
         {
           "level": 2,
           "title": "验收与回滚",
-          "line": 549,
-          "end_line": 555
+          "line": 683,
+          "end_line": 689
         },
         {
           "level": 3,
           "title": "真实对话实验",
-          "line": 556,
-          "end_line": 563
+          "line": 690,
+          "end_line": 697
         },
         {
           "level": 3,
           "title": "2026-10-20 现场预检",
-          "line": 564,
-          "end_line": 575
+          "line": 698,
+          "end_line": 709
         }
       ]
     },
     {
       "source": "docs/en/platform/wangshangliao-rules-ai.md",
-      "title": "Rules and AI ownership",
+      "title": "Former rules and AI ownership",
       "language": "en",
-      "kind": "current",
+      "kind": "history",
       "topics": [
         "rules",
-        "ai",
-        "permissions",
-        "whitelist",
-        "pc28"
+        "permissions"
       ],
       "html": "wangshangliao-rules-ai-en.html",
       "markdown": "wangshangliao-rules-ai-en.md",
-      "aggregate": "llms-full.txt",
-      "sha256": "fc3cc46ea9e0256612e412959f457cf5274ea898b48697801d7615c62ff9d743",
-      "line_count": 907,
+      "aggregate": "llms-history.txt",
+      "sha256": "6c2e130e786c3a7fdb4147cd73ee3ef44c4e4c5ae27880e20ae178b3514d32a1",
+      "line_count": 1095,
       "headings": [
         {
           "level": 1,
@@ -753,255 +885,297 @@
         },
         {
           "level": 2,
-          "title": "Six Consecutive Digits (November 14, 2026)",
+          "title": "Video Readback And Future Rounds (November 19, 2026, Beijing Time)",
           "line": 3,
-          "end_line": 23
+          "end_line": 19
+        },
+        {
+          "level": 2,
+          "title": "Eight-Ball Emoji Sanction (November 16, 2026, Beijing Time)",
+          "line": 20,
+          "end_line": 32
+        },
+        {
+          "level": 2,
+          "title": "Meeting/View-Reward Solicitation (November 15, 2026)",
+          "line": 33,
+          "end_line": 49
+        },
+        {
+          "level": 2,
+          "title": "Bounded Video Compression (November 15, 2026, Beijing Time)",
+          "line": 50,
+          "end_line": 85
+        },
+        {
+          "level": 2,
+          "title": "Buffered Violations And Recall Queues (November 15, 2026, Beijing Time)",
+          "line": 86,
+          "end_line": 104
+        },
+        {
+          "level": 2,
+          "title": "Video Source Failure Isolation (November 15, 2026, Beijing Time)",
+          "line": 105,
+          "end_line": 145
+        },
+        {
+          "level": 2,
+          "title": "Coverage And Latency Fixes (November 15, 2026, Beijing Time)",
+          "line": 146,
+          "end_line": 169
+        },
+        {
+          "level": 2,
+          "title": "Six Consecutive Digits (November 14, 2026)",
+          "line": 170,
+          "end_line": 190
         },
         {
           "level": 2,
           "title": "Same-Round Native Video Fan-Out (November 14, 2026)",
-          "line": 24,
-          "end_line": 43
+          "line": 191,
+          "end_line": 210
         },
         {
           "level": 2,
           "title": "Mute Refusals And Buffered Violations (November 14, 2026)",
-          "line": 44,
-          "end_line": 60
+          "line": 211,
+          "end_line": 227
         },
         {
           "level": 2,
           "title": "Scheduled Delivery And Bounded Ranking Reuse (November 13, 2026)",
-          "line": 61,
-          "end_line": 84
+          "line": 228,
+          "end_line": 251
         },
         {
           "level": 2,
           "title": "Explicit Solicitation Phrases Enroll The Group Blacklist (November 13, 2026)",
-          "line": 85,
-          "end_line": 100
+          "line": 252,
+          "end_line": 267
         },
         {
           "level": 2,
           "title": "Separating Content Mutes From Recall Cleanup (November 13, 2026)",
-          "line": 101,
-          "end_line": 114
+          "line": 268,
+          "end_line": 281
         },
         {
           "level": 2,
           "title": "Keeping Background Work Off The Message Loop (November 11, 2026)",
-          "line": 115,
-          "end_line": 130
+          "line": 282,
+          "end_line": 297
         },
         {
           "level": 2,
           "title": "Ordinary Flood Preflight Deduplication (November 11, 2026; Loaded)",
-          "line": 131,
-          "end_line": 144
+          "line": 298,
+          "end_line": 311
         },
         {
           "level": 2,
           "title": "Unknown Blacklist Receipts And Current State (November 11, 2026)",
-          "line": 145,
-          "end_line": 158
+          "line": 312,
+          "end_line": 325
         },
         {
           "level": 2,
           "title": "Independent Burst Recall Cleanup (November 7, 2026)",
-          "line": 159,
-          "end_line": 177
+          "line": 326,
+          "end_line": 344
         },
         {
           "level": 2,
           "title": "Scheduling And Unknown Mute Reconciliation (November 7, 2026)",
-          "line": 178,
-          "end_line": 197
+          "line": 345,
+          "end_line": 364
         },
         {
           "level": 2,
           "title": "Advertising Line Limit (November 6, 2026)",
-          "line": 198,
-          "end_line": 212
+          "line": 365,
+          "end_line": 379
         },
         {
           "level": 2,
           "title": "Flood Precedence For Restricted Media (November 5, 2026)",
-          "line": 213,
-          "end_line": 224
+          "line": 380,
+          "end_line": 391
         },
         {
           "level": 2,
           "title": "Operator Nickname-prefix Blacklisting (November 3, 2026)",
-          "line": 225,
-          "end_line": 245
+          "line": 392,
+          "end_line": 417
         },
         {
           "level": 2,
           "title": "Mute-only Delegation (November 3, 2026)",
-          "line": 246,
-          "end_line": 258
+          "line": 418,
+          "end_line": 446
         },
         {
           "level": 2,
           "title": "Current Groups And WebUI",
-          "line": 259,
-          "end_line": 292
+          "line": 447,
+          "end_line": 480
         },
         {
           "level": 2,
           "title": "Image Queue And Review Retention",
-          "line": 293,
-          "end_line": 312
+          "line": 481,
+          "end_line": 500
         },
         {
           "level": 2,
           "title": "Outcomes And Rejoin Latency (October 30, 2026 Fix)",
-          "line": 313,
-          "end_line": 336
+          "line": 501,
+          "end_line": 524
         },
         {
           "level": 2,
           "title": "Membership Read Failures (October 30, 2026)",
-          "line": 337,
-          "end_line": 353
+          "line": 525,
+          "end_line": 541
         },
         {
           "level": 2,
           "title": "Obfuscated Advertising Combinations (October 29, 2026)",
-          "line": 354,
-          "end_line": 367
+          "line": 542,
+          "end_line": 555
         },
         {
           "level": 2,
           "title": "Bulk Flood Recall",
-          "line": 368,
-          "end_line": 413
+          "line": 556,
+          "end_line": 601
         },
         {
           "level": 2,
           "title": "Real Rejoins And Unknown Receipt Isolation (October 26, 2026)",
-          "line": 414,
-          "end_line": 431
+          "line": 602,
+          "end_line": 619
         },
         {
           "level": 2,
           "title": "Daily Group And Member Activity (October 26, 2026)",
-          "line": 432,
-          "end_line": 462
+          "line": 620,
+          "end_line": 650
         },
         {
           "level": 2,
           "title": "Management Changes And Scheduled Messages (October 26, 2026)",
-          "line": 463,
-          "end_line": 478
+          "line": 651,
+          "end_line": 666
         },
         {
           "level": 2,
           "title": "Command Cleanup And Added Keywords (October 25, 2026)",
-          "line": 479,
-          "end_line": 493
+          "line": 667,
+          "end_line": 681
         },
         {
           "level": 2,
           "title": "Historical Configuration Record (October 23, 2026; 23:39 Beijing Time)",
-          "line": 494,
-          "end_line": 513
+          "line": 682,
+          "end_line": 701
         },
         {
           "level": 2,
           "title": "Historical Group Blacklist Flow (October 23, 2026)",
-          "line": 514,
-          "end_line": 548
+          "line": 702,
+          "end_line": 736
         },
         {
           "level": 3,
           "title": "Old-To-New Mapping",
-          "line": 549,
-          "end_line": 590
+          "line": 737,
+          "end_line": 778
         },
         {
           "level": 2,
           "title": "Keyword Images And Three-Message Timing (October 23, 2026)",
-          "line": 591,
-          "end_line": 632
+          "line": 779,
+          "end_line": 820
         },
         {
           "level": 3,
           "title": "Moderation Does Not Wait For Chat Throttling",
-          "line": 633,
-          "end_line": 645
+          "line": 821,
+          "end_line": 833
         },
         {
           "level": 3,
           "title": "Default Rules For New Groups",
-          "line": 646,
-          "end_line": 671
+          "line": 834,
+          "end_line": 859
         },
         {
           "level": 3,
           "title": "Rules-Only Admission",
-          "line": 672,
-          "end_line": 680
+          "line": 860,
+          "end_line": 868
         },
         {
           "level": 3,
           "title": "Upgrade To Full AI Admission",
-          "line": 681,
-          "end_line": 708
+          "line": 869,
+          "end_line": 896
         },
         {
           "level": 3,
           "title": "Group Speech Whitelist",
-          "line": 709,
-          "end_line": 735
+          "line": 897,
+          "end_line": 923
         },
         {
           "level": 3,
           "title": "Whitelist-Only Videos",
-          "line": 736,
-          "end_line": 772
+          "line": 924,
+          "end_line": 960
         },
         {
           "level": 2,
           "title": "Group Commands",
-          "line": 773,
-          "end_line": 800
+          "line": 961,
+          "end_line": 988
         },
         {
           "level": 2,
           "title": "Durable Advertisements",
-          "line": 801,
-          "end_line": 816
+          "line": 989,
+          "end_line": 1004
         },
         {
           "level": 2,
           "title": "Read-Only Canada28 Tool",
-          "line": 817,
-          "end_line": 863
+          "line": 1005,
+          "end_line": 1051
         },
         {
           "level": 2,
           "title": "Acceptance And Rollback",
-          "line": 864,
-          "end_line": 872
+          "line": 1052,
+          "end_line": 1060
         },
         {
           "level": 3,
           "title": "Real Conversation Experiments",
-          "line": 873,
-          "end_line": 882
+          "line": 1061,
+          "end_line": 1070
         },
         {
           "level": 3,
           "title": "October 20, 2026 Preflight",
-          "line": 883,
-          "end_line": 894
+          "line": 1071,
+          "end_line": 1082
         },
         {
           "level": 3,
           "title": "October 20, 2026 Release Result (Historical)",
-          "line": 895,
-          "end_line": 907
+          "line": 1083,
+          "end_line": 1095
         }
       ]
     },
@@ -1253,8 +1427,8 @@
       "html": "wangshangliao-start.html",
       "markdown": "wangshangliao-start.md",
       "aggregate": "llms-full.txt",
-      "sha256": "92edf01cd9572b6a2d96061aae03ac3dab60af0a6ef89d3d5b94a7866787a801",
-      "line_count": 548,
+      "sha256": "58d6e76f43f4445734457f9fa175e220a3c138c74ba769d86ccf61af47453fed",
+      "line_count": 583,
       "headings": [
         {
           "level": 1,
@@ -1272,139 +1446,133 @@
           "level": 2,
           "title": "当前入口：群内命令与WebUI",
           "line": 20,
-          "end_line": 43
+          "end_line": 59
         },
         {
           "level": 3,
           "title": "今日发言排行",
-          "line": 44,
-          "end_line": 52
+          "line": 60,
+          "end_line": 68
         },
         {
           "level": 3,
           "title": "入群欢迎",
-          "line": 53,
-          "end_line": 75
+          "line": 69,
+          "end_line": 91
         },
         {
           "level": 3,
           "title": "CMS视频转发",
-          "line": 76,
-          "end_line": 136
+          "line": 92,
+          "end_line": 157
         },
         {
           "level": 3,
           "title": "禁言专属授权",
-          "line": 137,
-          "end_line": 164
+          "line": 158,
+          "end_line": 188
         },
         {
           "level": 3,
           "title": "群内名单",
-          "line": 165,
-          "end_line": 212
+          "line": 189,
+          "end_line": 235
         },
         {
           "level": 2,
           "title": "禁言与撤回顺序（2026-11-02，已加载）",
-          "line": 213,
-          "end_line": 219
+          "line": 236,
+          "end_line": 242
         },
         {
           "level": 2,
           "title": "防袭群（2026-10-31）",
-          "line": 220,
-          "end_line": 243
+          "line": 243,
+          "end_line": 266
         },
         {
           "level": 2,
           "title": "网页开启活动、整数红包与满员开奖（2026-10-28）",
-          "line": 244,
-          "end_line": 269
+          "line": 267,
+          "end_line": 299
         },
         {
           "level": 2,
           "title": "随机红包与人气王额外奖励（2026-10-28）",
-          "line": 270,
-          "end_line": 288
+          "line": 300,
+          "end_line": 318
         },
         {
           "level": 2,
           "title": "抽奖按北京时间定时发布（2026-10-28）",
-          "line": 289,
-          "end_line": 311
+          "line": 319,
+          "end_line": 343
         },
         {
           "level": 2,
           "title": "白名单最近100条对话与复制（2026-10-28）",
-          "line": 312,
-          "end_line": 327
+          "line": 344,
+          "end_line": 359
         },
         {
           "level": 2,
           "title": "合并记录、二维码和数字图片（2026-10-28）",
-          "line": 328,
-          "end_line": 340
+          "line": 360,
+          "end_line": 374
         },
         {
           "level": 2,
           "title": "每日发言统计（2026-10-26）",
-          "line": 341,
-          "end_line": 370
+          "line": 375,
+          "end_line": 404
         },
         {
           "level": 2,
           "title": "自动白名单",
-          "line": 371,
-          "end_line": 381
+          "line": 405,
+          "end_line": 415
         },
         {
           "level": 2,
           "title": "现在从这里操作（2026-10-22）",
-          "line": 382,
-          "end_line": 383
+          "line": 416,
+          "end_line": 417
         },
         {
           "level": 3,
           "title": "新广告替换上一组",
-          "line": 384,
-          "end_line": 414
+          "line": 418,
+          "end_line": 448
         },
         {
           "level": 2,
           "title": "1. 登录机器人",
-          "line": 415,
-          "end_line": 433
+          "line": 449,
+          "end_line": 467
         },
         {
           "level": 3,
           "title": "管理页入口调整（2026-10-22）",
-          "line": 434,
-          "end_line": 501
+          "line": 468,
+          "end_line": 542
         },
         {
           "level": 2,
           "title": "2. 开通一个群",
-          "line": 502,
-          "end_line": 512
+          "line": 543,
+          "end_line": 553
         },
         {
           "level": 3,
           "title": "黑名单历史加载证据（2026-10-23）",
-          "line": 513,
-          "end_line": 531
-        },
-        {
-          "level": 3,
-          "title": "AI说明与实际权限",
-          "line": 532,
-          "end_line": 535
+          "line": 554,
+          "end_line": 572
         },
         {
           "level": 2,
           "title": "7. 离群和排障",
-          "line": 536,
-          "end_line": 548
+          "line": 573,
+          "end_line": 583
         }
       ]
     },
@@ -1422,8 +1590,8 @@
       "html": "wangshangliao-start-en.html",
       "markdown": "wangshangliao-start-en.md",
       "aggregate": "llms-full.txt",
-      "sha256": "2202cccdd101327532e1430a3cf0a7e2210a4eeec4637c713a2bf2dca13c529c",
-      "line_count": 821,
+      "sha256": "38c6191741751e3a293133b6a64f45a69c0e72adfa42df0ca92b828f100d9737",
+      "line_count": 840,
       "headings": [
         {
           "level": 1,
@@ -1441,139 +1609,133 @@
           "level": 2,
           "title": "Current Entrances: Groups And WebUI",
           "line": 26,
-          "end_line": 56
+          "end_line": 80
         },
         {
           "level": 3,
           "title": "Today's Speech Ranking",
-          "line": 57,
-          "end_line": 69
+          "line": 81,
+          "end_line": 93
         },
         {
           "level": 3,
           "title": "Group Join Welcomes",
-          "line": 70,
-          "end_line": 98
+          "line": 94,
+          "end_line": 122
         },
         {
           "level": 3,
           "title": "CMS Video Relay",
-          "line": 99,
-          "end_line": 181
+          "line": 123,
+          "end_line": 214
         },
         {
           "level": 3,
           "title": "Mute-only Delegation",
-          "line": 182,
-          "end_line": 216
+          "line": 215,
+          "end_line": 255
         },
         {
           "level": 3,
           "title": "Group Lists",
-          "line": 217,
-          "end_line": 285
+          "line": 256,
+          "end_line": 323
         },
         {
           "level": 2,
           "title": "Mute Before Recall (November 2, 2026; Loaded)",
-          "line": 286,
-          "end_line": 294
+          "line": 324,
+          "end_line": 332
         },
         {
           "level": 2,
           "title": "Group-Scoped Raid Defense (October 31, 2026)",
-          "line": 295,
-          "end_line": 324
+          "line": 333,
+          "end_line": 362
         },
         {
           "level": 2,
           "title": "WebUI Controls, Whole Yuan And Full-Capacity Draws (October 28, 2026)",
-          "line": 325,
-          "end_line": 364
+          "line": 363,
+          "end_line": 408
         },
         {
           "level": 2,
           "title": "Random Packets And The Luckiest Winner Bonus (October 28, 2026)",
-          "line": 365,
-          "end_line": 389
+          "line": 409,
+          "end_line": 433
         },
         {
           "level": 2,
           "title": "Scheduled Lottery Publication In Beijing Time (October 28, 2026)",
-          "line": 390,
-          "end_line": 418
+          "line": 434,
+          "end_line": 466
         },
         {
           "level": 2,
           "title": "Whitelist History And Combined Copy (October 28, 2026)",
-          "line": 419,
-          "end_line": 438
+          "line": 467,
+          "end_line": 486
         },
         {
           "level": 2,
           "title": "Merged Chats And Local Image Inspection (October 28, 2026)",
-          "line": 439,
-          "end_line": 455
+          "line": 487,
+          "end_line": 506
         },
         {
           "level": 2,
           "title": "Daily Speech Activity (October 26, 2026)",
-          "line": 456,
-          "end_line": 500
+          "line": 507,
+          "end_line": 551
         },
         {
           "level": 2,
           "title": "Current Starting Point (October 25, 2026)",
-          "line": 501,
-          "end_line": 502
+          "line": 552,
+          "end_line": 553
         },
         {
           "level": 3,
           "title": "Replace The Previous Advertisement",
-          "line": 503,
-          "end_line": 569
+          "line": 554,
+          "end_line": 620
         },
         {
           "level": 2,
           "title": "1. Sign In",
-          "line": 570,
-          "end_line": 592
+          "line": 621,
+          "end_line": 643
         },
         {
           "level": 3,
           "title": "Dashboard Navigation Changes (October 22, 2026)",
-          "line": 593,
-          "end_line": 687
+          "line": 644,
+          "end_line": 749
         },
         {
           "level": 2,
           "title": "2. Activate A Group",
-          "line": 688,
-          "end_line": 698
+          "line": 750,
+          "end_line": 760
         },
         {
           "level": 2,
           "title": "4. Manage Rules And Activities",
-          "line": 699,
-          "end_line": 734
+          "line": 761,
+          "end_line": 796
         },
         {
           "level": 3,
           "title": "Historical Blacklist Loading Evidence (October 23, 2026)",
-          "line": 735,
-          "end_line": 764
-        },
-        {
-          "level": 3,
-          "title": "Isolated Native Warm-Group Acceptance",
-          "line": 765,
-          "end_line": 804
+          "line": 797,
+          "end_line": 826
         },
         {
           "level": 2,
           "title": "7. Lifecycle And Troubleshooting",
-          "line": 805,
-          "end_line": 821
+          "line": 827,
+          "end_line": 840
         }
       ]
     },
@@ -1590,8 +1752,8 @@
       "html": "wangshangliao-command-tree.html",
       "markdown": "wangshangliao-command-tree.md",
       "aggregate": "llms-full.txt",
-      "sha256": "0e2813f918eb64c66c1419cacedf4d983677062d687878b18e71ccbdfc105d2e",
-      "line_count": 94,
+      "sha256": "22f98a7f4575e9d711c29224305efc7c6d189c08e741e763e531f8e3da40bf6e",
+      "line_count": 101,
       "headings": [
         {
           "level": 1,
@@ -1603,25 +1765,25 @@
           "level": 2,
           "title": "当前群内流程",
           "line": 3,
-          "end_line": 35
+          "end_line": 42
         },
         {
           "level": 3,
           "title": "名单简写",
-          "line": 36,
-          "end_line": 49
+          "line": 43,
+          "end_line": 56
         },
         {
           "level": 2,
           "title": "旧入口迁移",
-          "line": 50,
-          "end_line": 65
+          "line": 57,
+          "end_line": 72
         },
         {
           "level": 2,
           "title": "活动、名片与后台入口",
-          "line": 66,
-          "end_line": 94
+          "line": 73,
+          "end_line": 101
         }
       ]
     },
@@ -1638,8 +1800,8 @@
       "html": "wangshangliao-command-tree-en.html",
       "markdown": "wangshangliao-command-tree-en.md",
       "aggregate": "llms-full.txt",
-      "sha256": "7a11c3d647842fe9a23bc9a5d4b528d1fa3507db3e1b5026580c46ee8616c4a0",
-      "line_count": 107,
+      "sha256": "8fccff2f4522b9bb82e6e79fd7d57e7444b7395f796ac29f43fccb9a2d770234",
+      "line_count": 118,
       "headings": [
         {
           "level": 1,
@@ -1651,25 +1813,25 @@
           "level": 2,
           "title": "Current Group Workflows",
           "line": 3,
-          "end_line": 34
+          "end_line": 45
         },
         {
           "level": 3,
           "title": "Short List Aliases",
-          "line": 35,
-          "end_line": 50
+          "line": 46,
+          "end_line": 61
         },
         {
           "level": 2,
           "title": "Old-To-New Mapping",
-          "line": 51,
-          "end_line": 69
+          "line": 62,
+          "end_line": 80
         },
         {
           "level": 2,
           "title": "Activities, Cards and Navigation",
-          "line": 70,
-          "end_line": 107
+          "line": 81,
+          "end_line": 118
         }
       ]
     },
@@ -4239,8 +4401,8 @@
       "html": "wangshangliao-plugin.html",
       "markdown": "wangshangliao-plugin.md",
       "aggregate": "llms-full.txt",
-      "sha256": "bf9cd5ece36d78ceb2a198431f1520a572dbd7c16ffd4cf716959b679648a9d4",
-      "line_count": 435,
+      "sha256": "a9924321e7cd0addb125b73f602a2b7003ad4bc8c215a757e59f17b7653eb349",
+      "line_count": 448,
       "headings": [
         {
           "level": 1,
@@ -4252,115 +4414,99 @@
           "level": 2,
           "title": "昵称前缀自动黑名单",
           "line": 3,
-          "end_line": 17
+          "end_line": 20
         },
         {
           "level": 2,
           "title": "视频转发管理入口",
-          "line": 18,
-          "end_line": 84
+          "line": 21,
+          "end_line": 87
         },
         {
           "level": 2,
           "title": "群内与WebUI使用规范",
-          "line": 85,
-          "end_line": 111
+          "line": 88,
+          "end_line": 114
         },
         {
           "level": 3,
           "title": "今日发言排行",
-          "line": 112,
-          "end_line": 121
+          "line": 115,
+          "end_line": 124
         },
         {
           "level": 2,
           "title": "名单、阈值与验收边界",
-          "line": 122,
-          "end_line": 181
+          "line": 125,
+          "end_line": 191
         },
         {
           "level": 2,
-          "title": "WebUI图文与群AI",
-          "line": 182,
-          "end_line": 220
+          "title": "WebUI图文",
+          "line": 192,
+          "end_line": 228
         },
         {
           "level": 2,
           "title": "本群黑名单历史流程（2026-10-23）",
-          "line": 221,
-          "end_line": 264
+          "line": 229,
+          "end_line": 272
         },
         {
           "level": 2,
           "title": "2026-10-27 自定义口令与多档红包",
-          "line": 265,
-          "end_line": 282
+          "line": 273,
+          "end_line": 297
         },
         {
           "level": 2,
           "title": "2026-10-22 管理入口与红包抽奖",
-          "line": 283,
-          "end_line": 302
+          "line": 298,
+          "end_line": 317
         },
         {
           "level": 2,
           "title": "阅读入口",
-          "line": 303,
-          "end_line": 321
+          "line": 318,
+          "end_line": 330
         },
         {
           "level": 2,
           "title": "开通与使用",
-          "line": 322,
-          "end_line": 332
+          "line": 331,
+          "end_line": 341
         },
         {
           "level": 2,
           "title": "完整命令索引",
-          "line": 333,
-          "end_line": 362
+          "line": 342,
+          "end_line": 375
         },
         {
           "level": 3,
           "title": "数值范围",
-          "line": 363,
-          "end_line": 377
+          "line": 376,
+          "end_line": 390
         },
         {
           "level": 2,
           "title": "审核与执行",
-          "line": 378,
-          "end_line": 406
+          "line": 391,
+          "end_line": 419
         },
         {
           "level": 2,
           "title": "代码结构",
-          "line": 407,
-          "end_line": 422
+          "line": 420,
+          "end_line": 435
         },
         {
           "level": 2,
           "title": "验证与发布",
-          "line": 423,
-          "end_line": 435
+          "line": 436,
+          "end_line": 448
         }
       ]
-    },
-    {
-      "source": "astrbot/builtin_stars/wangshangliao_moderation/assets/xiaoman-group-persona.md",
-      "title": "小满热群人格",
-      "language": "zh",
-      "kind": "example",
-      "topics": [
-        "persona",
-        "ai"
-      ],
-      "html": "wangshangliao-xiaoman-persona.html",
-      "markdown": "wangshangliao-xiaoman-persona.md",
-      "aggregate": null,
-      "sha256": "2560d2ce3f1867b073ea8d04f4b3caece61d35727de353a07d43b1ecbfda03ac",
-      "line_count": 19,
-      "headings": []
     },
     {
       "source": "astrbot/core/platform/sources/wangshangliao/README.md",
@@ -4375,38 +4521,38 @@
       "html": "wangshangliao-development.html",
       "markdown": "wangshangliao-development.md",
       "aggregate": "llms-full.txt",
-      "sha256": "0555f078a6fd7bf86d8a331427d9c23b55d02912868d4bd127dd700708bcd51e",
-      "line_count": 138,
+      "sha256": "7de28950d1cf2f1948b2f79392e694e467bdbee17ac0b2b66b3889ef1f29c7f5",
+      "line_count": 130,
       "headings": [
         {
           "level": 1,
           "title": "旺商聊接入器开发说明",
           "line": 1,
-          "end_line": 44
+          "end_line": 36
         },
         {
           "level": 2,
           "title": "接口不变量",
-          "line": 45,
-          "end_line": 66
+          "line": 37,
+          "end_line": 58
         },
         {
           "level": 2,
           "title": "V1 动作入口",
-          "line": 67,
-          "end_line": 109
+          "line": 59,
+          "end_line": 101
         },
         {
           "level": 2,
           "title": "生命周期与证据边界",
-          "line": 110,
-          "end_line": 129
+          "line": 102,
+          "end_line": 121
         },
         {
           "level": 2,
           "title": "开发与发布",
-          "line": 130,
-          "end_line": 138
+          "line": 122,
+          "end_line": 130
         }
       ]
     },
@@ -5067,8 +5213,8 @@
       "html": "wangshangliao-content-rules.html",
       "markdown": "wangshangliao-content-rules.md",
       "aggregate": "llms-full.txt",
-      "sha256": "d9167aa73cbe64f4480a5bf9e42a225c1ea86fe6609fa198bbbb1e5c6bb767a7",
-      "line_count": 789,
+      "sha256": "5b364b393d2beede8c5a1d0a626bc86c8366b7b45b12969f4993a77c8fb59400",
+      "line_count": 859,
       "headings": [
         {
           "level": 1,
@@ -5078,201 +5224,225 @@
         },
         {
           "level": 2,
-          "title": "连续数字直接禁言与撤回（2026-11-14）",
+          "title": "“秒结账”直接禁言与撤回（2026-11-27，北京时间）",
           "line": 3,
-          "end_line": 24
+          "end_line": 10
+        },
+        {
+          "level": 2,
+          "title": "指定球形表情直接处罚（2026-11-16，北京时间）",
+          "line": 11,
+          "end_line": 21
+        },
+        {
+          "level": 2,
+          "title": "开会观看红包引流（2026-11-15，北京时间）",
+          "line": 22,
+          "end_line": 45
+        },
+        {
+          "level": 2,
+          "title": "漏判修复与重复核权优化（2026-11-15，北京时间）",
+          "line": 46,
+          "end_line": 72
+        },
+        {
+          "level": 2,
+          "title": "连续数字直接禁言与撤回（2026-11-14）",
+          "line": 73,
+          "end_line": 94
         },
         {
           "level": 2,
           "title": "指定广告短语拉黑、禁言及撤回（2026-11-13）",
-          "line": 25,
-          "end_line": 42
+          "line": 95,
+          "end_line": 112
         },
         {
           "level": 2,
           "title": "广告禁言后的撤回隔离（2026-11-13）",
-          "line": 43,
-          "end_line": 59
+          "line": 113,
+          "end_line": 129
         },
         {
           "level": 2,
           "title": "消息循环与后台统计隔离（2026-11-11）",
-          "line": 60,
-          "end_line": 74
-        },
-        {
-          "level": 2,
-          "title": "普通刷屏续批次去重（2026-11-11，已加载）",
-          "line": 75,
-          "end_line": 97
-        },
-        {
-          "level": 2,
-          "title": "防袭群撤回调度与通知公平性（2026-11-10）",
-          "line": 98,
-          "end_line": 125
-        },
-        {
-          "level": 2,
-          "title": "警告通知隔离与游戏消息计数（2026-11-09）",
-          "line": 126,
+          "line": 130,
           "end_line": 144
         },
         {
           "level": 2,
-          "title": "批量撤回隔离与回执核对（2026-11-07）",
+          "title": "普通刷屏续批次去重（2026-11-11，已加载）",
           "line": 145,
-          "end_line": 162
+          "end_line": 167
+        },
+        {
+          "level": 2,
+          "title": "防袭群撤回调度与通知公平性（2026-11-10）",
+          "line": 168,
+          "end_line": 195
+        },
+        {
+          "level": 2,
+          "title": "警告通知隔离与游戏消息计数（2026-11-09）",
+          "line": 196,
+          "end_line": 214
+        },
+        {
+          "level": 2,
+          "title": "批量撤回隔离与回执核对（2026-11-07）",
+          "line": 215,
+          "end_line": 232
         },
         {
           "level": 2,
           "title": "快速通道调度与旧未知隔离（2026-11-07）",
-          "line": 163,
-          "end_line": 182
+          "line": 233,
+          "end_line": 252
         },
         {
           "level": 2,
           "title": "超过七行的广告格式规则（2026-11-06）",
-          "line": 183,
-          "end_line": 194
+          "line": 253,
+          "end_line": 264
         },
         {
           "level": 2,
           "title": "受限媒体与刷屏同时命中（2026-11-05）",
-          "line": 195,
-          "end_line": 206
+          "line": 265,
+          "end_line": 276
         },
         {
           "level": 2,
           "title": "处罚执行顺序（2026-11-02，已加载）",
-          "line": 207,
-          "end_line": 215
+          "line": 277,
+          "end_line": 285
         },
         {
           "level": 2,
           "title": "按群防袭群（2026-10-31，待受控验收）",
-          "line": 216,
-          "end_line": 243
+          "line": 286,
+          "end_line": 313
         },
         {
           "level": 2,
           "title": "指向招揽与中文数字联系方式（2026-10-29）",
-          "line": 244,
-          "end_line": 261
+          "line": 314,
+          "end_line": 331
         },
         {
           "level": 2,
           "title": "白名单历史对话的只读边界（2026-10-28）",
-          "line": 262,
-          "end_line": 272
+          "line": 332,
+          "end_line": 342
         },
         {
           "level": 2,
           "title": "合并记录与本地图片识别（2026-10-28）",
-          "line": 273,
-          "end_line": 310
+          "line": 343,
+          "end_line": 380
         },
         {
           "level": 3,
           "title": "审核工作记录保留",
-          "line": 311,
-          "end_line": 322
+          "line": 381,
+          "end_line": 392
         },
         {
           "level": 2,
           "title": "黑名单重入规则与普通审核的边界（2026-10-23）",
-          "line": 323,
-          "end_line": 373
+          "line": 393,
+          "end_line": 443
         },
         {
           "level": 2,
           "title": "白名单快捷添加与视频限制（2026-10-25）",
-          "line": 374,
-          "end_line": 386
+          "line": 444,
+          "end_line": 456
         },
         {
           "level": 2,
           "title": "发言排行与昨日达标自动白名单",
-          "line": 387,
-          "end_line": 412
+          "line": 457,
+          "end_line": 482
         },
         {
           "level": 2,
           "title": "普通审核仅手动踢出",
-          "line": 413,
-          "end_line": 426
+          "line": 483,
+          "end_line": 496
         },
         {
           "level": 2,
           "title": "独立审核与历史模型配置",
-          "line": 427,
-          "end_line": 466
+          "line": 497,
+          "end_line": 536
         },
         {
           "level": 2,
           "title": "递进禁言与强制撤回",
-          "line": 467,
-          "end_line": 474
+          "line": 537,
+          "end_line": 544
         },
         {
           "level": 3,
           "title": "撤回与禁言的判定边界",
-          "line": 475,
-          "end_line": 560
+          "line": 545,
+          "end_line": 630
         },
         {
           "level": 3,
           "title": "2026-10-20 警告姓名与撤回修正（已加载并完成限定实测）",
-          "line": 561,
-          "end_line": 589
+          "line": 631,
+          "end_line": 659
         },
         {
           "level": 2,
           "title": "刷屏整批处理",
-          "line": 590,
-          "end_line": 627
+          "line": 660,
+          "end_line": 697
         },
         {
           "level": 2,
           "title": "规则兜底与有效时间",
-          "line": 628,
-          "end_line": 634
+          "line": 698,
+          "end_line": 704
         },
         {
           "level": 3,
           "title": "管理员撤回样本补充",
-          "line": 635,
-          "end_line": 674
+          "line": 705,
+          "end_line": 744
         },
         {
           "level": 3,
           "title": "拆分发送的联系方式",
-          "line": 675,
-          "end_line": 696
+          "line": 745,
+          "end_line": 766
         },
         {
           "level": 3,
           "title": "本群管理员录入与修改",
-          "line": 697,
-          "end_line": 744
+          "line": 767,
+          "end_line": 814
         },
         {
           "level": 2,
           "title": "旧自动踢出配置",
-          "line": 745,
-          "end_line": 755
+          "line": 815,
+          "end_line": 825
         },
         {
           "level": 2,
           "title": "人工踢出",
-          "line": 756,
-          "end_line": 772
+          "line": 826,
+          "end_line": 842
         },
         {
           "level": 2,
           "title": "配置、审计与维护",
-          "line": 773,
-          "end_line": 789
+          "line": 843,
+          "end_line": 859
         }
       ]
     },
@@ -6165,8 +6335,8 @@
       "html": "wangshangliao-diagnostics.html",
       "markdown": "wangshangliao-diagnostics.md",
       "aggregate": "llms-full.txt",
-      "sha256": "b60d814f33477bbd1255a5b5eb8685f46f36d205a8a26175dd7e0a1aa4dc0538",
-      "line_count": 276,
+      "sha256": "62370ad7b92ff2b7e2dc3334e74647564671e748d300a10d66a12b7f348df70e",
+      "line_count": 285,
       "headings": [
         {
           "level": 1,
@@ -6190,61 +6360,61 @@
           "level": 2,
           "title": "收件兼容分类与“没有积压但漏读”（2026-10-25）",
           "line": 58,
-          "end_line": 78
+          "end_line": 87
         },
         {
           "level": 2,
           "title": "定时计划启用但未发送（2026-10-25）",
-          "line": 79,
-          "end_line": 92
+          "line": 88,
+          "end_line": 101
         },
         {
           "level": 2,
           "title": "定时图片为空白气泡，但文字正常",
-          "line": 93,
-          "end_line": 103
+          "line": 102,
+          "end_line": 112
         },
         {
           "level": 2,
           "title": "常见问题定位",
-          "line": 104,
-          "end_line": 105
+          "line": 113,
+          "end_line": 114
         },
         {
           "level": 3,
           "title": "解析、排队与图片耗时（2026-10-31）",
-          "line": 106,
-          "end_line": 123
+          "line": 115,
+          "end_line": 132
         },
         {
           "level": 3,
           "title": "图片审核没有撤回（2026-10-28）",
-          "line": 124,
-          "end_line": 203
+          "line": 133,
+          "end_line": 212
         },
         {
           "level": 2,
           "title": "状态不能混淆",
-          "line": 204,
-          "end_line": 222
+          "line": 213,
+          "end_line": 231
         },
         {
           "level": 2,
           "title": "隐私边界",
-          "line": 223,
-          "end_line": 234
+          "line": 232,
+          "end_line": 243
         },
         {
           "level": 2,
           "title": "已知接收与后台限制",
-          "line": 235,
-          "end_line": 249
+          "line": 244,
+          "end_line": 258
         },
         {
           "level": 2,
           "title": "2026-10-20运行快照",
-          "line": 250,
-          "end_line": 276
+          "line": 259,
+          "end_line": 285
         }
       ]
     },
@@ -6261,8 +6431,8 @@
       "html": "wangshangliao-database.html",
       "markdown": "wangshangliao-database.md",
       "aggregate": "llms-full.txt",
-      "sha256": "9d7e3c46b4dbb2c4866a1c5e26f4508b5668fb361e189878014099bb945daf71",
-      "line_count": 274,
+      "sha256": "5ac7f5147179da81be422d16476fe61982c22a141e31a25f8b92ca01ac4688c9",
+      "line_count": 303,
       "headings": [
         {
           "level": 1,
@@ -6272,69 +6442,75 @@
         },
         {
           "level": 2,
-          "title": "审核去重清理候选修复（尚未部署）",
+          "title": "重复扫描与压缩CPU预算（2026-11-16）",
           "line": 7,
-          "end_line": 38
+          "end_line": 35
+        },
+        {
+          "level": 2,
+          "title": "审核去重清理候选修复（尚未部署）",
+          "line": 36,
+          "end_line": 67
         },
         {
           "level": 2,
           "title": "数据放在哪里",
-          "line": 39,
-          "end_line": 88
+          "line": 68,
+          "end_line": 117
         },
         {
           "level": 3,
           "title": "2026-10-20 隔离实测与死代码清理",
-          "line": 89,
-          "end_line": 99
+          "line": 118,
+          "end_line": 128
         },
         {
           "level": 3,
           "title": "离群清理与保留的区别",
-          "line": 100,
-          "end_line": 109
+          "line": 129,
+          "end_line": 138
         },
         {
           "level": 2,
           "title": "已有索引与连接优化",
-          "line": 110,
-          "end_line": 141
+          "line": 139,
+          "end_line": 170
         },
         {
           "level": 2,
           "title": "结账台读取优化（2026-10-14）",
-          "line": 142,
-          "end_line": 176
+          "line": 171,
+          "end_line": 205
         },
         {
           "level": 3,
           "title": "哪些规则没有改变",
-          "line": 177,
-          "end_line": 187
+          "line": 206,
+          "end_line": 216
         },
         {
           "level": 2,
           "title": "离线基准及限制",
-          "line": 188,
-          "end_line": 214
+          "line": 217,
+          "end_line": 243
         },
         {
           "level": 2,
           "title": "安全升级",
-          "line": 215,
-          "end_line": 251
+          "line": 244,
+          "end_line": 280
         },
         {
           "level": 2,
           "title": "验收与回滚",
-          "line": 252,
-          "end_line": 265
+          "line": 281,
+          "end_line": 294
         },
         {
           "level": 3,
           "title": "仍需关注",
-          "line": 266,
-          "end_line": 274
+          "line": 295,
+          "end_line": 303
         }
       ]
     },
@@ -6351,8 +6527,8 @@
       "html": "wangshangliao-scripts.html",
       "markdown": "wangshangliao-scripts.md",
       "aggregate": "llms-full.txt",
-      "sha256": "6679303d013f82de066470c8622b1b68269a91a5a208f33155349e8c40c8019b",
-      "line_count": 448,
+      "sha256": "280bcdf061ea6997ba48babb974c2bdf2a497afd9de8384084ec58336bb19c37",
+      "line_count": 432,
       "headings": [
         {
           "level": 1,
@@ -6382,61 +6558,61 @@
           "level": 2,
           "title": "推荐入口 / Current Entry Points",
           "line": 75,
-          "end_line": 106
+          "end_line": 104
         },
         {
           "level": 3,
           "title": "当前证据与旧前置条件 / Current Evidence And Stale Preconditions",
-          "line": 107,
-          "end_line": 250
+          "line": 105,
+          "end_line": 248
         },
         {
           "level": 2,
           "title": "专项与历史验收 / Targeted And Historical Checks",
-          "line": 251,
-          "end_line": 288
+          "line": 249,
+          "end_line": 286
         },
         {
           "level": 2,
           "title": "管理及一次性修复 / Administrative Tools",
-          "line": 289,
-          "end_line": 315
+          "line": 287,
+          "end_line": 313
         },
         {
           "level": 2,
           "title": "拒绝兼容与已删除 / Retirement",
-          "line": 316,
-          "end_line": 376
+          "line": 314,
+          "end_line": 374
         },
         {
           "level": 2,
           "title": "Scheduled Image Rehearsal",
-          "line": 377,
-          "end_line": 385
+          "line": 375,
+          "end_line": 383
         },
         {
           "level": 2,
           "title": "Native Quote Rehearsal",
-          "line": 386,
-          "end_line": 397
+          "line": 384,
+          "end_line": 395
         },
         {
           "level": 2,
-          "title": "AI Page Deployment Regression",
-          "line": 398,
-          "end_line": 409
+          "title": "Read-only Mac Verification",
+          "line": 396,
+          "end_line": 402
         },
         {
           "level": 2,
           "title": "离线验证索引 / Offline Verification Index",
-          "line": 410,
-          "end_line": 432
+          "line": 403,
+          "end_line": 425
         },
         {
           "level": 2,
-          "title": "Real AI Dialogue Experiments",
-          "line": 433,
-          "end_line": 448
+          "title": "Retired AI Dialogue Experiments",
+          "line": 426,
+          "end_line": 432
         }
       ]
     },

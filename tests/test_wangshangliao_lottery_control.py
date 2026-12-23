@@ -97,11 +97,94 @@ async def control_body(client, *, action="start", operation="webui-operation-000
     }
 
 
+@pytest.mark.asyncio
+async def test_claims_dashboard_is_group_scoped_and_read_only(controlled_page, headers):
+    app, _, adapter, roster, _ = controlled_page
+    adapter.members = {"5": {uid: m["nimId"] for uid, m in roster.items()}}
+    result = [{"uid": "2", "peer": "902", "name": "Winner", "amount": 18800}]
+    with database(adapter) as db:
+        db.execute(
+            "INSERT INTO lotteries(id,account,group_id,prize,status,results) "
+            "VALUES('round-a','1','5','Test','finished',?)", (json.dumps(result),),
+        )
+        db.execute("INSERT INTO lottery_claim_rounds VALUES('round-a',100,'verified')")
+        db.execute("INSERT INTO lottery_claims VALUES('round-a','2','902','ABCD123456',110,NULL,NULL)")
+    url = PREFIX + "/lottery-claims"
+    params = {"bot_id": "fixture", "group_id": "5"}
+    body = {**params, "lottery_id": "round-a", "reference": "ABCD123456", "confirm": True}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture", headers=headers,
+    ) as client:
+        first = await client.get(url, params=params)
+        assert first.status_code == 200, first.text
+        data = first.json()["data"]
+        assert data["selected"] == "round-a" and data["rounds"][0]["notice"] == "verified"
+        item = data["items"][0]
+        assert item["name"] == "Winner" and item["award"] == "188元"
+        assert not {"uid", "peer", "member"}.intersection(item)
+        assert (await client.get(url, params={**params, "lottery_id": "other"})).status_code == 404
+        assert (await client.post(url, json=body)).status_code in (404, 405)
+        final = (await client.get(url, params=params)).json()["data"]["items"][0]
+        assert not final["paid"] and "paid_by" not in final
+        state = (await client.get(PREFIX + "/activities", params=params)).json()["data"]
+        assert state["lottery"]["settlement_hours"] == 8
+        opened = await client.post(PREFIX + "/lottery-control", json=await control_body(client))
+        assert opened.status_code == 200, opened.text
+        assert opened.json()["data"]["state"]["current_lottery"]["settlement_hours"] == 8
+        adapter.send_reply_text.assert_awaited_once()
+
+
 def test_short_public_entry_phrase_is_exact_and_valid():
     assert validate_entry_phrase("参与抽奖") == "参与抽奖"
     assert recognize_command("参与抽奖") == "参加抽奖"
     assert not recognize_command("请参与抽奖")
     assert not recognize_command("参与抽奖 2")
+
+
+@pytest.mark.asyncio
+async def test_entry_reply_draft_validation_and_round_snapshot(
+    controlled_page, headers
+):
+    app, _, _, _, _ = controlled_page
+    params = {"bot_id": "fixture", "group_id": "5"}
+    url = PREFIX + "/activities"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://fixture",
+        headers=headers,
+    ) as client:
+        data = (await client.get(url, params=params)).json()["data"]
+        assert data["lottery"]["entry_reply"] == ""
+
+        async def save(**changes):
+            draft = {**data["lottery"], "draft_only": True}
+            draft.pop("entry_reply")
+            return await client.post(
+                url,
+                json={
+                    **params,
+                    "revision": data["revision"],
+                    "lottery": {**draft, **changes},
+                },
+            )
+
+        for value in (None, 4, "a" * 129, "bad\x00text", "<think>hidden</think>"):
+            assert (await save(entry_reply=value)).status_code == 400
+        custom = "已报名！\n目前共{人数}人"
+        saved = await save(entry_reply=" " + custom + " ")
+        assert saved.status_code == 200, saved.text
+        data = saved.json()["data"]
+        assert data["lottery"]["entry_reply"] == custom
+        data = (await save()).json()["data"]
+        assert data["lottery"]["entry_reply"] == custom
+        opened = await client.post(
+            PREFIX + "/lottery-control", json=await control_body(client)
+        )
+        data = opened.json()["data"]["state"]
+        assert data["current_lottery"]["entry_reply"] == custom
+        data = (await save(entry_reply="  \n ")).json()["data"]
+        assert data["lottery"]["entry_reply"] == ""
+        assert data["current_lottery"]["entry_reply"] == custom
 
 
 @pytest.mark.asyncio
@@ -182,6 +265,23 @@ async def test_control_refuses_invalid_authority_or_scope(
     with database(adapter) as db:
         assert db.execute("SELECT COUNT(*) FROM lotteries").fetchone()[0] == 0
     adapter.send_reply_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_draw_returns_finished_without_sending(controlled_page, headers):
+    app, _, adapter, _, _ = controlled_page
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture", headers=headers
+    ) as client:
+        await client.post(PREFIX + "/lottery-control", json=await control_body(client))
+        body = await control_body(client, action="cancel")
+        with database(adapter) as db:
+            db.execute("UPDATE lotteries SET status='finished'")
+        reply = await client.post(PREFIX + "/lottery-control", json=body)
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["data"]["state"]["current_lottery"]["status"] == "finished"
+        assert "已开奖" in reply.json()["data"]["result"]
+        adapter.send_reply_text.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -388,6 +488,74 @@ async def test_unknown_deadline_notice_is_not_replayed_or_used_to_reroll(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not os.environ.get("WSL_ACTIVITY_PAGE"), reason="Opt-in compiled UI")
+async def test_compiled_claims_page(controlled_page, headers, tmp_path):
+    from playwright.async_api import async_playwright, expect
+
+    app, _, adapter, roster, _ = controlled_page
+    adapter.members = {"5": {uid: m["nimId"] for uid, m in roster.items()}}
+    result = [{"uid": "2", "peer": "902", "name": "测试同名成员", "amount": 18800}]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture", headers=headers,
+    ) as client, async_playwright() as pw:
+        async def api(_source, method, endpoint, body=None):
+            response = await client.request(
+                method, PREFIX + "/" + endpoint,
+                **({"params": body or {}} if method == "GET" else {"json": body}),
+            )
+            assert response.status_code == 200, response.text
+            return response.json()["data"]
+
+        browser = await pw.chromium.launch(args=["--no-sandbox"])
+        try:
+            for width in (320, 390, 1440):
+                key = f"test-{width}"
+                ref = f"{width:010d}"
+                with database(adapter) as db:
+                    db.execute(
+                        "INSERT INTO lotteries(id,account,group_id,prize,status,results) "
+                        "VALUES(?,'1','5','测试','finished',?)", (key, json.dumps(result)),
+                    )
+                    db.execute("INSERT INTO lottery_claim_rounds VALUES(?,100,'verified')", (key,))
+                    db.execute("INSERT INTO lottery_claims VALUES(?,'2','902',?,110,NULL,NULL)", (key, ref))
+                page = await browser.new_page(viewport={"width": width, "height": 900})
+                page.set_default_timeout(4500)
+                errors = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                await page.expose_binding("fixtureAPI", api)
+                await page.add_init_script("""
+                    Object.defineProperty(window, "AstrBotPluginPage", {value:{
+                        ready:async()=>({}),getLocale:()=> "zh-CN",onContext:()=>()=>{},
+                        apiGet:(endpoint,body)=>window.fixtureAPI("GET",endpoint,body),
+                        apiPost:(endpoint,body)=>window.fixtureAPI("POST",endpoint,body),
+                    }});
+                """)
+                await page.goto(Path(os.environ["WSL_ACTIVITY_PAGE"]).resolve().as_uri())
+                for name in ("活动与财务", "玩家福利抽奖"):
+                    await page.get_by_role("tab", name=name, exact=True).click()
+                await page.get_by_role("button", name="领奖核验", exact=True).click()
+                section = page.locator(".claims")
+                await expect(section).to_contain_text("已回查确认")
+                await section.get_by_label("核奖编号或昵称").fill(ref)
+                await expect(section.locator("li")).to_contain_text("测试同名成员")
+                assert await section.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+                await expect(section.get_by_role("button", name="确认已发放")).to_have_count(0)
+                await expect(section.locator("li")).to_contain_text("已登记")
+                await page.screenshot(path=tmp_path / f"claims-{width}.png")
+                with database(adapter) as db:
+                    from astrbot.builtin_stars.wangshangliao_moderation.activity_store import (
+                        settle_claims,
+                    )
+                    assert settle_claims(db, "1", key, 30000)
+                await section.get_by_role("button", name="刷新领奖记录").click()
+                await expect(section.locator("li")).to_contain_text("已结算")
+                assert not errors
+                await page.close()
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(
     not os.environ.get("WSL_ACTIVITY_PAGE"), reason="Opt-in compiled UI"
 )
@@ -471,19 +639,27 @@ async def test_compiled_page_controls_immediate_and_scheduled_draws(
                     await section.get_by_label("报名口令（整句）", exact=True).fill(
                         "参与抽奖"
                     )
+                    receipt = section.get_by_label("报名成功回复（选填）", exact=True)
+                    await receipt.fill("已参加！共{人数}人")
+                    await expect(section.locator("small.lottery-entry-reply")).to_contain_text(
+                        "已参加！共12人"
+                    )
                     start_time = section.get_by_label(
                         "开始时间（北京时间，留空立即发送）", exact=True
                     )
                     await start_time.fill("")
                     await section.get_by_role(
-                        "button", name="保存抽奖参数", exact=True
+                        "button", name="保存草稿", exact=True
                     ).click()
                     await expect(browser_page.get_by_role("status")).to_contain_text(
-                        "活动参数已保存"
+                        "草稿已保存"
                     )
                     await section.get_by_role(
                         "button", name="开启活动", exact=True
                     ).click()
+                    dialog = browser_page.get_by_role("dialog")
+                    await expect(dialog).to_contain_text("已参加！共{人数}人")
+                    await dialog.get_by_role("button", name="确认", exact=True).click()
                     if width == 320:
                         await expect(section.get_by_role("alert")).to_contain_text(
                             "请刷新核对当前活动"
@@ -499,6 +675,9 @@ async def test_compiled_page_controls_immediate_and_scheduled_draws(
                         await expect(
                             browser_page.get_by_role("status")
                         ).to_contain_text("抽奖已开启")
+                    await expect(section.locator("dd.lottery-entry-reply")).to_have_text(
+                        "已参加！共{人数}人"
+                    )
                     await browser_page.screenshot(
                         path=str(output / f"lottery-control-{width}.png"),
                         full_page=True,
@@ -509,29 +688,36 @@ async def test_compiled_page_controls_immediate_and_scheduled_draws(
                     await section.get_by_role(
                         "button", name="取消活动", exact=True
                     ).click()
+                    await dialog.get_by_role("button", name="确认取消", exact=True).click()
                     await expect(browser_page.get_by_role("status")).to_contain_text(
                         "活动已取消"
                     )
                     value = (
                         datetime.now(ZoneInfo("Asia/Shanghai")) + timedelta(hours=1)
                     ).strftime("%Y-%m-%dT%H:%M")
+                    await receipt.fill("")
                     await start_time.fill(value)
                     await section.get_by_role(
-                        "button", name="保存抽奖参数", exact=True
+                        "button", name="保存草稿", exact=True
                     ).click()
                     await expect(browser_page.get_by_role("status")).to_contain_text(
-                        "活动参数已保存"
+                        "草稿已保存"
                     )
                     await section.get_by_role(
                         "button", name="预约发布", exact=True
                     ).click()
+                    await dialog.get_by_role("button", name="确认", exact=True).click()
                     await expect(browser_page.get_by_role("status")).to_contain_text(
                         "已预约抽奖"
                     )
+                    await section.get_by_role("button", name="草稿", exact=True).click()
                     await expect(start_time).to_have_value(value)
+                    await expect(receipt).to_have_value("")
+                    await section.get_by_role("button", name="进行中", exact=True).click()
                     await section.get_by_role(
                         "button", name="取消活动", exact=True
                     ).click()
+                    await dialog.get_by_role("button", name="确认取消", exact=True).click()
                     await expect(browser_page.get_by_role("status")).to_contain_text(
                         "活动已取消"
                     )

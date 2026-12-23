@@ -1,9 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch } from "vue";
-import { ArrowUpCircle, KeyRound, RefreshCw, Save, ShieldCheck } from "@lucide/vue";
+import { computed, onBeforeUnmount, onMounted, ref, toRaw } from "vue";
+import { KeyRound, RefreshCw, Save, ShieldCheck } from "@lucide/vue";
 import { getPlatformInstanceName } from "../../src/utils/platformInstanceName.mjs";
-import AIProfileEditor from "./AIProfileEditor.vue";
-import AIPlansPanel from "./AIPlansPanel.vue";
 import GroupRulesEditor from "./GroupRulesEditor.vue";
 import MemberBlacklistPanel from "./MemberBlacklistPanel.vue";
 import MemberWhitelistPanel from "./MemberWhitelistPanel.vue";
@@ -16,14 +14,10 @@ import type { MemberBlacklistApi } from "./memberBlacklistControl";
 const props = defineProps<{ bridge: { apiGet: Function; apiPost: Function }; view?: string }>();
 const viewNames: Record<string, string> = {
   groups: "开通", rules: "规则",
-  "group-ai": "群聊与热群AI",
-  plans: "套餐与额度", model: "模型与预算",
   runtime: "服务总控", audit: "群管审计",
 };
 const localView = ref("groups");
 const view = computed(() => props.view && props.view in viewNames ? props.view : localView.value);
-const visited = ref(new Set<string>());
-watch(view, value => visited.value.add(value), { immediate: true });
 const state = ref<any>(null);
 const selectableGroups = computed(() => {
   const accounts = new Set((state.value?.accounts || []).map((a: any) => a.account));
@@ -35,7 +29,7 @@ const notice = ref("");
 const selected = ref("");
 const tenant = ref<any>(null);
 const keywordText = ref("");
-const members = ref<Array<{ id: string; name: string; role?: string }>>([]);
+const members = ref<Array<{ id: string; name: string; role?: string; account_id?: string }>>([]);
 const memberSearch = ref("");
 const selectedManagers = ref<string[]>([]);
 const managerCandidates = computed(() => members.value.filter(m =>
@@ -45,57 +39,12 @@ const invalidManagers = computed(() => membersReady.value ? selectedManagers.val
 ) : []);
 const visibleManagers = computed(() => managerCandidates.value.filter(m =>
   selectedManagers.value.includes(m.id)
-    || `${m.name} ${m.id}`.toLowerCase().includes(memberSearch.value.toLowerCase())));
+    || m.account_id === memberSearch.value.trim()
+    || `${m.name} ${m.id}`.toLowerCase().includes(memberSearch.value.trim().toLowerCase())));
 const membersReady = ref(false);
 let selectionSequence = 0;
-const adminText = ref("");
 const code = ref("");
 const pendingTenant = ref<any>(null);
-const pendingAdmission = ref<any>(null);
-const model = ref({ provider_id: "" });
-const profileDefaults = {
-  config_id: "", persona_id: "", provider_id: "", temperature: null,
-  top_p: null, max_tokens: null, history_turns: null,
-};
-const defaultGroupProfile = ref<Record<string, any>>({ ...profileDefaults });
-const tenantProfile = ref<Record<string, any>>({ ...profileDefaults });
-const useDefaultGroupProfile = ref(true);
-const profileChoices = computed(() => state.value?.ai_choices || { configs: [], personas: [] });
-const budgetProvider = ref("");
-function savedProfile(kind: string, account = "", group = "") {
-  return state.value?.ai_profiles?.find((r: any) =>
-    r.kind === kind && r.account === account && r.group_id === group);
-}
-async function saveProfile(kind: string, forGroup = false) {
-  if (kind !== "group" || (forGroup && !tenant.value)) return;
-  const account = forGroup ? tenant.value.account : "";
-  const group = forGroup ? tenant.value.group_id : "";
-  const selection = forGroup ? (useDefaultGroupProfile.value ? null : tenantProfile.value)
-    : defaultGroupProfile.value;
-  await api("ai_profile", {
-    kind, account, group_id: group, version: savedProfile(kind, account, group)?.version || 0,
-    selection, ...(forGroup ? { tenant_version: tenant.value.version } : {}),
-  });
-  await reload();
-  notice.value = "群聊AI配置已保存";
-}
-const budgetEvidence = ref("");
-const budgetConfirmed = ref(false);
-const aiDefaults = {
-  enabled: false, mentions: true, autonomous: false, idle: false, interval_minutes: 15,
-  daily_limit: 0, start_hour: 9, end_hour: 23,
-  topic: "友善、轻松的日常交流，不发布广告。",
-};
-const groupAI = ref({ ...aiDefaults });
-const allDay = computed({
-  get: () => groupAI.value.start_hour === groupAI.value.end_hour,
-  set: value => {
-    groupAI.value.start_hour = value ? 0 : 9;
-    groupAI.value.end_hour = value ? 0 : 23;
-  },
-});
-const groupAIRow = ref<any>(null);
-const resumeGroupAI = ref(false);
 const endpoint = "open-service";
 
 async function api(action: string, payload: any = {}) {
@@ -127,31 +76,17 @@ async function reload() {
     throw new Error("独立开放服务已停用，请在 AstrBot 中启用合并模式后刷新。");
   }
   state.value = current;
-  adminText.value = (state.value.admins || []).join("\n");
-  model.value = { provider_id: state.value.model?.provider_id || "" };
-  defaultGroupProfile.value = { ...(savedProfile("group")?.selection || profileDefaults) };
-  budgetProvider.value = state.value.ai_budget?.provider || model.value.provider_id;
-  budgetConfirmed.value = Boolean(state.value.ai_budget?.confirmed);
-  budgetEvidence.value = "";
   await choose();
 }
 async function choose() {
   const sequence = ++selectionSequence;
   code.value = "";
   pendingTenant.value = null;
-  pendingAdmission.value = null;
   const row = selectableGroups.value.find((g: any) => `${g.account}/${g.group_id}` === selected.value);
   if (!row) selected.value = "";
   tenant.value = row ? structuredClone(toRaw(row)) : null;
   keywordText.value = row?.rules.keywords.join("\n") || "";
   selectedManagers.value = [...(row?.managers || [])];
-  groupAIRow.value = state.value?.group_ai?.find((item: any) =>
-    item.account === row?.account && item.group_id === row?.group_id) || null;
-  groupAI.value = { ...aiDefaults, ...(groupAIRow.value?.config || {}) };
-  resumeGroupAI.value = false;
-  const profile = savedProfile("group", row?.account, row?.group_id);
-  useDefaultGroupProfile.value = !profile?.selection;
-  tenantProfile.value = { ...(profile?.selection || defaultGroupProfile.value) };
   members.value = [];
   membersReady.value = false;
   memberSearch.value = "";
@@ -164,18 +99,6 @@ async function choose() {
     tenant.value.native_capability = response.native_capability || tenant.value.native_capability;
     membersReady.value = true;
   }
-}
-async function saveGroupAI() {
-  const row = tenant.value;
-  if (!row) return;
-  await api("group_ai", {
-    account: row.account, group_id: row.group_id, tenant_version: row.version,
-    version: groupAIRow.value?.version || 0,
-    config: { ...groupAI.value }, resume: resumeGroupAI.value,
-  });
-  await reload();
-  notice.value = state.value.ai_budget?.confirmed
-    ? "本群AI设置已保存" : "本群AI设置已保存，预算核验前不调用模型";
 }
 async function saveTenant() {
   if (!tenant.value) return;
@@ -216,21 +139,6 @@ async function previewRulesProvision() {
     action: "rules_provision",
   };
 }
-async function previewAIAdmission() {
-  const row = tenant.value;
-  if (!row?.active || !row.rules_only) return;
-  const sequence = selectionSequence;
-  const payload = { account: row.account, group_id: row.group_id, version: row.version };
-  const preview = await api("ai_admission_preview", payload);
-  if (sequence !== selectionSequence || selected.value !== `${row.account}/${row.group_id}`) return;
-  pendingAdmission.value = { ...payload, confirmation: preview.confirmation };
-}
-async function confirmAIAdmission() {
-  if (!pendingAdmission.value) return;
-  await api("ai_admission", pendingAdmission.value);
-  await reload();
-  notice.value = "正式AI准入已确认；AI仍关闭，承担人确认与预算校验保持独立";
-}
 async function resumeReview() {
   const row = tenant.value;
   if (!row || !window.confirm("确认已复核丢失的审核证据，并恢复本群后续自动审核？")) return;
@@ -242,11 +150,9 @@ async function saveLimits() {
   const s = state.value.settings;
   await api("limits", {
     version: s.version, paused: Boolean(s.paused),
-    personal_limit: 20, global_limit: Number(s.global_limit),
-    admins: adminText.value.split(/\s+/).filter(Boolean),
   });
   await reload();
-  notice.value = "额度及服务状态已保存";
+  notice.value = "服务状态已保存";
 }
 function membershipStatus(row: any): string {
   if (row.cleanup_epoch > row.cleanup_done) return "离群清理中";
@@ -282,30 +188,28 @@ onBeforeUnmount(() => { selectionSequence++; });
       <div v-show="view === 'runtime'">
       <ComponentRuntimePanel v-if="view === 'runtime'" :api="api" />
       <div class="runtime" role="status">
-        <strong>{{ state.settings.paused ? "开放服务已暂停" : "开放服务运行中" }}</strong>
+        <strong>{{ state.settings.paused ? "开放服务已暂停" : state.operating_count ? "开放服务运行中" : "开放服务已启用" }}</strong>
         <span>占用开通名额 {{ state.allocated_count }} / {{ state.group_limit }} 群</span>
         <span>正在运行 {{ state.operating_count }} 群</span>
-        <span>{{ state.ai_budget?.confirmed ? "AI硬预算已核验" : "AI未开放 · 硬预算待核验" }}</span>
         <span v-if="state.health">磁盘余量 {{ (state.health.disk_free_bytes / 1024 ** 3).toFixed(1) }} GiB</span>
         <span v-if="state.health?.capacity_paused" class="error">存储异常，自动暂停新增操作</span>
         <span v-else-if="state.health?.disk_warning" class="error">磁盘余量不足 2 GiB</span>
         <span v-for="q in state.queue_health" :key="q.account">
-          消息待处理 {{ q.pending }} · 拒绝积压 {{ q.rejected }}
+          <template v-if="state.accounts.some((a: any) => a.account === q.account && a.state === 'online')">
+            消息待处理 {{ q.pending }} · 拒绝积压 {{ q.rejected }}
+          </template>
+          <template v-else>账号 {{ q.account }} 离线，暂无实时队列数据</template>
           <template v-if="q.review_groups.length"> · {{ q.review_groups.length }} 群审核已暂停待复核</template>
         </span>
-        <span v-if="state.usage">今日AI {{ state.usage.used }} / {{ state.settings.global_limit }} · 超管 {{ state.usage.exempt_used }} 次</span>
         <span v-for="a in state.accounts" :key="a.instance_id">{{ getPlatformInstanceName({ type: "wangshangliao", id: a.instance_id, account_id: a.account, nickname: a.nickname }) }}<template v-if="a.nickname"> · {{ a.account }}</template> · {{ a.state }} · 已启用 {{ a.enabled_groups }} 群</span>
       </div>
       <div class="fields">
-        <label>试用每日共享次数<input :value="20" type="number" readonly /></label>
-        <label>全站每日调用安全上限<input v-model.number="state.settings.global_limit" type="number" min="1" max="100000" /></label>
         <label class="check"><input v-model="state.settings.paused" type="checkbox" :true-value="1" :false-value="0" />暂停群聊开放服务</label>
-        <label>AI免每日次数账号（仍受费用预算保护）<textarea v-model="adminText" rows="2" /></label>
       </div>
-      <button type="button" :disabled="busy" @click="run(saveLimits)"><Save :size="16" />保存额度与状态</button>
+      <button type="button" :disabled="busy" @click="run(saveLimits)"><Save :size="16" />保存服务状态</button>
       </div>
 
-      <div v-show="['groups', 'rules', 'group-ai', 'plans'].includes(view)" class="tenant-scope">
+      <div v-show="['groups', 'rules'].includes(view)" class="tenant-scope">
       <label>群聊<select v-model="selected" aria-label="群聊" :disabled="busy" @change="run(choose)">
         <option value="">选择群聊</option>
         <option v-for="g in selectableGroups" :key="`${g.account}/${g.group_id}`" :value="`${g.account}/${g.group_id}`">
@@ -319,30 +223,12 @@ onBeforeUnmount(() => { selectionSequence++; });
         </p>
       </template>
       </div>
-      <div v-if="['groups', 'group-ai'].includes(view) && tenant?.active && tenant.rules_only"
-        class="ai-admission">
-        <button type="button"
-          :disabled="busy || Boolean(pendingTenant) || Boolean(pendingAdmission) || !membersReady || Boolean(tenant.paused) || Boolean(state.settings.paused) || tenant.native_capability?.state !== 'available'"
-          @click="run(previewAIAdmission)"><ArrowUpCircle :size="16" />预览升级正式AI</button>
-        <div v-if="pendingAdmission" role="alertdialog" aria-label="确认正式AI准入" class="confirmation">
-          <strong>升级正式AI准入 · {{ tenant.name }}</strong>
-          <p>机器人 {{ pendingAdmission.account }} · 群 {{ pendingAdmission.group_id }}</p>
-          <p>保留本群审核规则与管理员；AI仍关闭，不授予套餐或财务权限。</p>
-          <p>AI发话仍须承担人本人确认、有效额度及预算核验。</p>
-          <div class="actions">
-            <button type="button" :disabled="busy" @click="run(confirmAIAdmission)">
-              <ShieldCheck :size="16" />确认升级
-            </button>
-            <button type="button" :disabled="busy" @click="pendingAdmission = null">取消</button>
-          </div>
-        </div>
-      </div>
       <div v-show="view === 'groups'">
       <template v-if="tenant">
         <label v-if="tenant.active" class="check"><input v-model="tenant.paused" type="checkbox" :true-value="1" :false-value="0" />暂停本群</label>
         <fieldset v-if="tenant.active || membersReady" class="member-grants">
           <legend>群管理员 · {{ selectedManagers.length }} / 20</legend>
-          <label>查找群主或管理员<input v-model="memberSearch" type="search" :disabled="!membersReady || busy" /></label>
+          <label>查找群主或管理员<input v-model="memberSearch" type="search" placeholder="群昵称、旺商号或内部 UID" :disabled="!membersReady || busy" /></label>
           <div v-if="invalidManagers.length" class="confirmation" role="alert">
             <strong>以下旧授权已不符合群管理身份，请移除后保存：</strong>
             <label v-for="uid in invalidManagers" :key="uid" class="check">
@@ -353,12 +239,12 @@ onBeforeUnmount(() => { selectionSequence++; });
           <div class="member-list">
             <label v-for="member in visibleManagers" :key="member.id" class="check">
               <input v-model="selectedManagers" type="checkbox" :value="member.id" :disabled="busy || !membersReady || (!selectedManagers.includes(member.id) && selectedManagers.length >= 20)" />
-              <span>{{ member.name }} · {{ member.role === 'GROUP_ROLE_OWNER' ? '群主' : '管理员' }}<small>{{ member.id }}</small></span>
+              <span>{{ member.name }} · {{ member.role === 'GROUP_ROLE_OWNER' ? '群主' : '管理员' }}<small v-if="member.account_id">旺商号 {{ member.account_id }}</small><small>内部 UID {{ member.id }}</small></span>
             </label>
             <p v-if="membersReady && !visibleManagers.length">没有符合条件的群主或管理员。</p>
           </div>
         </fieldset>
-        <button v-if="tenant.active" type="button" :disabled="busy || Boolean(pendingTenant) || Boolean(pendingAdmission) || !membersReady || Boolean(invalidManagers.length)" @click="run(saveTenant)"><Save :size="16" />保存本群</button>
+        <button v-if="tenant.active" type="button" :disabled="busy || Boolean(pendingTenant) || !membersReady || Boolean(invalidManagers.length)" @click="run(saveTenant)"><Save :size="16" />保存本群</button>
         <button v-else-if="membersReady" type="button"
           :disabled="busy || Boolean(pendingTenant) || selectedManagers.length !== 1 || Boolean(invalidManagers.length)"
           @click="run(previewRulesProvision)"><ShieldCheck :size="16" />预览规则开通</button>
@@ -366,7 +252,7 @@ onBeforeUnmount(() => { selectionSequence++; });
           <strong>{{ pendingTenant.action ? '确认规则开通' : '确认群配置变更' }} · {{ tenant.name }}</strong>
           <p>原管理员：{{ pendingTenant.previous.join('、') }}</p>
           <p>新管理员：{{ (pendingTenant.payload.managers || [pendingTenant.payload.manager]).join('、') || '无' }}</p>
-          <p v-if="pendingTenant.action">仅规则 · AI关闭 · 不开通套餐或财务权限</p>
+          <p v-if="pendingTenant.action">仅开通群管规则，不授予财务权限</p>
           <div class="actions">
             <button type="button" :disabled="busy" @click="run(async () => {
               await api(pendingTenant.action || 'tenant', { ...pendingTenant.payload, confirmation: pendingTenant.confirmation });
@@ -401,7 +287,7 @@ onBeforeUnmount(() => { selectionSequence++; });
           type="button" :disabled="busy" @click="run(resumeReview)"><ShieldCheck :size="16" />复核并恢复审核</button>
         <div class="fields">
           <label class="check"><input v-model="tenant.rules.advertising" type="checkbox" />广告审核与递进禁言</label>
-          <label class="check"><input v-model="tenant.rules.flood" type="checkbox" />防刷屏</label>
+          <label class="check"><input v-model="tenant.rules.flood" type="checkbox" />防刷屏（图片和表情包合计10秒5张或30秒8张，直接禁言1分钟并撤回）</label>
           <label class="check"><input v-model="tenant.rules.raid_defense_enabled" type="checkbox" />防袭群</label>
           <label class="check"><input v-model="tenant.rules.video_whitelist_only" type="checkbox" />仅白名单成员可发视频</label>
           <label class="check"><input v-model="tenant.rules.recall_forward" type="checkbox" />撤回合并聊天记录（白名单除外）</label>
@@ -435,86 +321,6 @@ onBeforeUnmount(() => { selectionSequence++; });
       </template>
       <p v-else class="capability">请选择已开通的群聊。</p>
       </div>
-      <div v-show="view === 'group-ai'">
-        <p v-if="tenant?.rules_only" class="capability" role="status">本群仅开放规则功能，AI不可启用。</p>
-        <template v-else-if="tenant?.active && state.group_ai">
-          <div v-if="groupAIRow?.readiness" class="capability" role="status">
-            <strong>{{ groupAIRow.readiness.ready ? '基础条件已满足' : '设置已保存，当前不能发话' }}</strong>
-            <ul v-if="groupAIRow.readiness.reasons.length">
-              <li v-for="reason in groupAIRow.readiness.reasons" :key="reason">{{ reason }}</li>
-            </ul>
-          </div>
-          <div class="fields">
-            <label class="check"><input v-model="groupAI.enabled" type="checkbox" />启用本群AI</label>
-            <label class="check"><input v-model="groupAI.mentions" type="checkbox" />@机器人热群对话</label>
-            <label class="check"><input v-model="groupAI.autonomous" type="checkbox" />普通聊天自主接话</label>
-            <label class="check"><input v-model="groupAI.idle" type="checkbox" />冷场时主动发起话题</label>
-            <label>冷场间隔（分钟）<input v-model.number="groupAI.interval_minutes" type="number" min="5" max="1440" /></label>
-            <label>本群额外每日限额（0为仅用共享池）<input v-model.number="groupAI.daily_limit" type="number" min="0" max="5000" /></label>
-            <label class="check"><input v-model="allDay" type="checkbox" />全天可接话</label>
-            <template v-if="!allDay">
-              <label>开始时间（北京时间，小时）<input v-model.number="groupAI.start_hour" type="number" min="0" max="23" /></label>
-              <label>结束时间（北京时间，小时）<input v-model.number="groupAI.end_hour" type="number" min="0" max="23" /></label>
-            </template>
-            <label>聊天主题<textarea v-model="groupAI.topic" maxlength="500" rows="3" /></label>
-          </div>
-          <div v-if="groupAIRow?.blocked" role="alert" class="confirmation">
-            <strong>上次AI调用或消息发送结果待核对，自动发话已暂停。</strong>
-            <label class="check"><input v-model="resumeGroupAI" type="checkbox" />已核对结果，恢复本群AI</label>
-          </div>
-          <button type="button" :disabled="busy || !membersReady" @click="run(saveGroupAI)"><Save :size="16" />保存本群AI</button>
-          <label class="check"><input v-model="useDefaultGroupProfile" type="checkbox" />使用群聊AI默认配置</label>
-          <AIProfileEditor v-if="!useDefaultGroupProfile" v-model="tenantProfile"
-            :choices="profileChoices" :providers="state.providers" label="本群AI" />
-          <button type="button" :disabled="busy || !membersReady"
-            @click="run(() => saveProfile('group', true))"><Save :size="16" />保存本群AI配置</button>
-        </template>
-        <p v-else class="capability">请选择已开通的群聊。</p>
-      </div>
-
-      <div v-show="view === 'plans'">
-        <AIPlansPanel v-if="visited.has('plans') && state.billing" :billing="state.billing" :tenant="tenant"
-          :members="members" :providers="state.providers" :api="api" :disabled="busy"
-          @saved="run(reload)" />
-        <p v-else-if="!state.billing" class="capability">套餐状态暂不可用，请刷新核对。</p>
-      </div>
-      <div v-show="view === 'group-ai'">
-      <h3>群聊 / 热群AI默认配置</h3>
-      <AIProfileEditor v-model="defaultGroupProfile" :choices="profileChoices"
-        :providers="state.providers" label="群聊默认" />
-      <button type="button" :disabled="busy" @click="run(() => saveProfile('group'))"><Save :size="16" />保存群聊默认配置</button>
-      </div>
-      <div v-show="view === 'model'">
-      <h3>共用备用模型与预算</h3>
-      <div class="fields">
-        <label>模型<select v-model="model.provider_id" aria-label="群聊AI备用模型">
-          <option value="">选择模型</option>
-          <option v-for="p in state.providers" :key="p.id" :value="p.id">{{ p.id }} · {{ p.model }}</option>
-        </select></label>
-      </div>
-      <button type="button" :disabled="busy" @click="run(async () => {
-        await api('model', {provider_id: model.provider_id});
-        await reload(); notice = '模型配置已保存';
-      })"><Save :size="16" />保存备用模型</button>
-      <div v-if="state.ai_budget" class="fields">
-        <label>预算核验模型<select v-model="budgetProvider" aria-label="预算核验模型">
-          <option v-for="p in state.providers" :key="p.id" :value="p.id">{{ p.id }} · {{ p.model }}</option>
-        </select></label>
-        <label class="check"><input v-model="budgetConfirmed" type="checkbox" />供应商已设置可阻止超额调用的硬限额</label>
-        <label>硬限额核验记录<input v-model="budgetEvidence" maxlength="500" autocomplete="off" /></label>
-      </div>
-      <button v-if="state.ai_budget" type="button"
-        :disabled="busy || !budgetProvider || (budgetConfirmed && !budgetEvidence.trim())"
-        @click="run(async () => {
-          await api('ai_budget', {
-            version: state.ai_budget.version, confirmed: budgetConfirmed,
-            provider: budgetProvider,
-            evidence: budgetEvidence,
-          });
-          await reload(); notice = 'AI预算门禁已保存';
-        })"><ShieldCheck :size="16" />保存预算核验</button>
-      </div>
-
       <div v-show="view === 'audit'">
       <ul class="audit"><li v-for="a in state.audit" :key="a.id">{{ new Date(a.created * 1000).toLocaleString() }} · {{ a.actor }} · {{ a.action }}</li></ul>
       <p v-if="!state.audit.length" class="capability">暂无群管操作记录。</p>

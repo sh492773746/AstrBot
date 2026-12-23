@@ -1,4 +1,4 @@
-"""Retired tools are absent and group AI never inherits execution authority."""
+"""Group messages cannot enter the model pipeline or inherit tool access."""
 
 import ast
 import inspect
@@ -26,7 +26,7 @@ def test_private_management_method_and_tool_registration_do_not_exist():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("admin", [False, True])
 @pytest.mark.parametrize("value", ["1", "{}", "确认设置 stolen", "x" * 4097])
-async def test_group_ai_strips_cached_tools_and_rejects_direct_execution(admin, value):
+async def test_model_pipeline_disabled_and_cached_tools_rejected(admin, value):
     event = native_event(value)
     event.role = "admin" if admin else "member"
     event.send = AsyncMock()
@@ -52,37 +52,10 @@ async def test_group_ai_strips_cached_tools_and_rejects_direct_execution(admin, 
             )
         ]
     )
-    history = [
-        {"role": "user", "content": "previous"},
-        {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": "cached-management",
-                    "type": "function",
-                    "function": {"name": "wsl_private_management", "arguments": value},
-                }
-            ],
-        },
-        {"role": "tool", "content": "cached management result"},
-    ]
-    request = SimpleNamespace(
-        func_tool=shared_tools,
-        tool_calls_result="cached result",
-        contexts=history,
-        system_prompt="Existing persona",
-    )
     try:
-        await plugin.plain_text_request(event, request)
-        assert request.func_tool.empty()
-        assert request.func_tool is not shared_tools
-        assert len(shared_tools.tools) == 3
-        assert request.tool_calls_result is None
-        assert request.contexts == [history[0]]
-        assert len(history) == 3
-        assert request.system_prompt.startswith("Existing persona")
-        assert event.get_extra("wsl_ai_role") == "customer"
-        assert event.get_extra("_api_key_allow_admin_role") is False
+        assert not hasattr(plugin, "plain_text_request")
+        assert event.call_llm is True
+        assert event.get_extra("_context_only") is True
         run = SimpleNamespace(context=SimpleNamespace(event=event, context=context))
         for tool in shared_tools.tools:
             results = [

@@ -20,7 +20,6 @@ def migration(tmp_path, monkeypatch):
     policy = {
         "enabled_groups": ["5"],
         "reply_groups": {"5": True},
-        "ai_routes": {"groups": {"5": "group-model"}},
         "moderation": {"enabled": True, "permissions": {"5": ["mute", "recall"]}},
     }
     (backup / "cmd_config.json").write_text(

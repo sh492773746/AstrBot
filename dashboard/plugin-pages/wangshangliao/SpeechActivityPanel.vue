@@ -4,7 +4,7 @@ import { Check, Copy, LoaderCircle, RefreshCw, Search, X } from "@lucide/vue";
 import { copyToClipboard } from "../../src/utils/clipboard";
 import FocusedSpeechReport from "./FocusedSpeechReport.vue";
 
-type Member = { id: string; name: string };
+type Member = { id: string; name: string; account_id?: string };
 type Day = {
   date: string; total: number; active_members: number;
   kinds: Record<string, number>; top: Array<Member & { count: number }>;
@@ -182,7 +182,7 @@ onBeforeUnmount(() => {
         </header>
         <form class="search-row" @submit.prevent="search">
           <label>当前群成员<input v-model="query" type="search" maxlength="64"
-            aria-label="搜索统计成员" placeholder="成员名称或UID" autocomplete="off" /></label>
+            aria-label="搜索统计成员" placeholder="成员名称、旺商号或内部 UID" autocomplete="off" /></label>
           <button type="submit" :disabled="searching || !query.trim()"><Search :size="16" />搜索</button>
         </form>
         <p v-if="memberError" class="error" role="alert">{{ memberError }}</p>
@@ -192,13 +192,14 @@ onBeforeUnmount(() => {
         <ul v-if="choices.length && !selected" class="choices" aria-label="统计成员搜索结果">
           <li v-for="member in choices" :key="member.id">
             <button type="button" :disabled="searching" @click="choose(member)">
-              <span>{{ member.name }}</span><small>UID {{ member.id }}</small>
+              <span>{{ member.name }}</span><small><template v-if="member.account_id">旺商号 {{ member.account_id }} · </template>内部 UID {{ member.id }}</small>
             </button>
           </li>
         </ul>
         <div v-if="selected" class="member-result" aria-label="所选成员统计">
           <strong>{{ memberData?.selected_member?.name || selected.name }}</strong>
-          <small>UID {{ selected.id }}</small>
+          <small v-if="memberData?.selected_member?.account_id">旺商号 {{ memberData.selected_member.account_id }}</small>
+          <small>内部 UID {{ selected.id }}</small>
           <template v-if="memberData">
             <span>{{ selectedDay?.date }} · {{ selectedDay?.member?.count || 0 }} 条有效消息</span>
             <span>首次 {{ clock(selectedDay?.member?.first_at || 0) }} · 最近 {{ clock(selectedDay?.member?.last_at || 0) }}</span>

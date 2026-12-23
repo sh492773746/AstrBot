@@ -8,7 +8,6 @@ import time
 import pytest
 from pydantic import ValidationError
 
-from astrbot.builtin_stars.wangshangliao_moderation.group_ai import DEFAULT
 from astrbot.builtin_stars.wangshangliao_moderation.open_rpc import OpenCall, OpenRPC
 from astrbot.builtin_stars.wangshangliao_moderation.open_store import (
     DEFAULT_GROUP_RULES,
@@ -65,12 +64,11 @@ async def test_rules_admission_is_atomic_scoped_and_does_not_grant_ai(rpc_scope)
     assert not tenant["auto_claim"]
     assert tenant["inviter"] == tenant["evidence"] == ""
     assert value.store.tenant("99", "6") == other
-    config = value.group_ai.configs["99", "5"]["config"]
-    assert not any(config[k] for k in ("enabled", "mentions", "autonomous", "idle"))
-    assert not group_config(adapter.config, "5")["moderation"]["semantic"]["enabled"]
+    assert not hasattr(value, "group_ai")
+    assert "semantic" not in group_config(adapter.config, "5")["moderation"]
     assert "5" in adapter.config["proactive_send"]["targets"]
     assert "recall" in adapter.config["moderation"]["permissions"]["5"]
-    assert not value.plans.payer("99", "5")
+    assert not hasattr(value, "plans")
     with value.store.connect() as db:
         token = db.execute(
             "SELECT digest,used FROM capabilities WHERE kind='rules_provision'"
@@ -80,7 +78,9 @@ async def test_rules_admission_is_atomic_scoped_and_does_not_grant_ai(rpc_scope)
             token["digest"]
             == hashlib.sha256(preview["confirmation"].encode()).hexdigest()
         )
-        assert db.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='calls'"
+        ).fetchone()
     with pytest.raises(OpenError, match="tenant_changed"):
         await invoke(
             value, {**payload, "confirmation": preview["confirmation"]}, commit=True
@@ -130,7 +130,9 @@ async def test_rules_admission_initializes_template_without_overwriting_custom_r
         assert detail["template_version"] == (
             None if customized else DEFAULT_GROUP_TEMPLATE_VERSION
         )
-        assert db.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='calls'"
+        ).fetchone()
 
 
 @pytest.mark.asyncio
@@ -187,7 +189,7 @@ async def test_preview_is_revoked_by_scope_identity_or_policy_change(rpc_scope, 
         rows[1]["nimId"] = "9001"
     elif change == "paused":
         value.store.configure(
-            value.store.settings()["version"], True, 20, 1000, "dashboard/offline"
+            value.store.settings()["version"], True, "dashboard/offline"
         )
         await value.refresh()
     else:
@@ -246,26 +248,5 @@ async def test_revocation_at_commit_rolls_back_admission_and_token(
             == 0
         )
         assert not db.execute(
-            "SELECT 1 FROM group_ai WHERE account='99' AND group_id='5'"
+            "SELECT 1 FROM sqlite_master WHERE name='group_ai'"
         ).fetchone()
-
-
-@pytest.mark.asyncio
-async def test_rules_manager_cannot_enable_group_ai_even_from_total_control(rpc_scope):
-    value, _, _ = rpc_scope
-    payload = await prepare(rpc_scope)
-    preview = await invoke(value, payload)
-    await invoke(
-        value, {**payload, "confirmation": preview["confirmation"]}, commit=True
-    )
-    with pytest.raises(OpenError, match="group_ai_rules_only"):
-        value.group_ai.configure(
-            "99",
-            "5",
-            1,
-            value.store.tenant("99", "5")["version"],
-            {**DEFAULT, "enabled": True},
-            "dashboard/offline",
-            control=True,
-            guard=lambda: None,
-        )

@@ -1,8 +1,56 @@
 """Account-scoped lottery state, invitation credits and membership snapshots."""
 
+import gzip
+import json
 import sqlite3
 
 from astrbot.core.platform.sources.wangshangliao.storage import instance_dir
+
+DUE_CLAIMS = """
+    SELECT l.id FROM lottery_claim_rounds c
+    JOIN lotteries l ON l.id=c.lottery
+    LEFT JOIN lottery_claim_archives a ON a.lottery=l.id
+    WHERE l.account=? AND l.status='finished' AND a.lottery IS NULL
+    AND c.published + l.settlement_hours * 3600 <= ?
+    ORDER BY c.published LIMIT 8
+"""
+
+
+def settle_claims(db, account, identifier, now):
+    """A single private archive closes the whole round; it is not a payment receipt."""
+    row = db.execute(
+        "SELECT l.rowid AS number,l.id,l.results FROM lotteries l "
+        "JOIN lottery_claim_rounds c ON c.lottery=l.id "
+        "LEFT JOIN lottery_claim_archives a ON a.lottery=l.id "
+        "WHERE l.account=? AND l.id=? AND l.status='finished' AND a.lottery IS NULL "
+        "AND c.published + l.settlement_hours * 3600 <= ?",
+        (account, identifier, now),
+    ).fetchone()
+    if not row:
+        return False
+    winners = json.loads(row["results"])
+    pairs = {(w["uid"], w["peer"]) for w in winners}
+    if (
+        not pairs
+        or any(not isinstance(v, str) or not v.strip() for pair in pairs for v in pair)
+        or len({u for u, _ in pairs}) != len(winners)
+        or len({p for _, p in pairs}) != len(winners)
+    ):
+        raise ValueError("invalid_lottery_winners")
+    document = {
+        "number": row["number"],
+        "winners": [{"name": w.get("name") or "", "uid": w["uid"]} for w in winners],
+    }
+    packed = gzip.compress(
+        json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode(),
+        compresslevel=6,
+        mtime=0,
+    )
+    db.execute(
+        "INSERT INTO lottery_claim_archives(lottery,completed,roster_gzip) VALUES(?,?,?)",
+        (identifier, now, packed),
+    )
+    return True
 
 
 def database(adapter):
@@ -41,6 +89,18 @@ def database(adapter):
         CREATE TABLE IF NOT EXISTS lottery_entries(
             lottery TEXT, member TEXT, peer TEXT, name TEXT, joined REAL,
             PRIMARY KEY(lottery,member));
+        CREATE TABLE IF NOT EXISTS lottery_claim_rounds(
+            lottery TEXT PRIMARY KEY, published REAL NOT NULL,
+            notice TEXT NOT NULL DEFAULT 'pending');
+        CREATE TABLE IF NOT EXISTS lottery_claim_archives(
+            lottery TEXT PRIMARY KEY, completed REAL NOT NULL,
+            roster_gzip BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS lottery_claims(
+            lottery TEXT NOT NULL, member TEXT NOT NULL, peer TEXT NOT NULL,
+            reference TEXT NOT NULL UNIQUE, requested REAL NOT NULL,
+            paid REAL, paid_by TEXT,
+            PRIMARY KEY(lottery,member),
+            CHECK ((paid IS NULL) = (paid_by IS NULL)));
         CREATE TABLE IF NOT EXISTS lottery_controls(
             id TEXT PRIMARY KEY, lottery TEXT NOT NULL, actor TEXT NOT NULL,
             action TEXT NOT NULL, value TEXT NOT NULL, previous TEXT NOT NULL,
@@ -100,11 +160,19 @@ def database(adapter):
             ("by_invites", "INTEGER NOT NULL DEFAULT 0"),
             ("remarks", "TEXT NOT NULL DEFAULT ''"),
             ("entry_phrase", "TEXT NOT NULL DEFAULT '参与玩家福利抽奖'"),
+            ("entry_reply", "TEXT NOT NULL DEFAULT ''"),
             ("prize_tiers", "TEXT NOT NULL DEFAULT '[]'"),
             ("start_at", "TEXT NOT NULL DEFAULT ''"),
+            ("fixed_ends", "INTEGER NOT NULL DEFAULT 0"),
             ("luckiest_bonus", "INTEGER NOT NULL DEFAULT 0"),
             ("integer_packets", "INTEGER NOT NULL DEFAULT 0"),
             ("draw_on_full", "INTEGER NOT NULL DEFAULT 0"),
+            ("open_enrollment", "INTEGER NOT NULL DEFAULT 0"),
+            ("reminder_minutes", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "settlement_hours",
+                "INTEGER NOT NULL DEFAULT 8 CHECK(settlement_hours BETWEEN 1 AND 24)",
+            ),
             ("reserved_members", "TEXT NOT NULL DEFAULT '[]'"),
         ):
             if name not in fields:
@@ -117,6 +185,8 @@ def database(adapter):
         ("unclaimed_amount", "INTEGER NOT NULL DEFAULT 0"),
         ("starts", "REAL NOT NULL DEFAULT 0"),
         ("control_actor", "TEXT NOT NULL DEFAULT ''"),
+        ("reminder_at", "REAL NOT NULL DEFAULT 0"),
+        ("roster_reminder_at", "REAL NOT NULL DEFAULT 0"),
     ):
         if name not in columns:
             db.execute(f"ALTER TABLE lotteries ADD COLUMN {name} {declaration}")

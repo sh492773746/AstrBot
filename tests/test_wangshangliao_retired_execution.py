@@ -83,6 +83,11 @@ async def test_obsolete_service_cannot_execute_inprocess_mutations(action, error
             "api_key": "secret",
         },
     }.get(action, {})
+    if action in {"model", "ai_budget"}:
+        with pytest.raises(ValidationError):
+            OpenCall(action=action, actor="dashboard/admin", payload=payload)
+        blocked.assert_not_called()
+        return
     with pytest.raises(OpenError, match=error):
         await rpc.dispatch(
             OpenCall(action=action, actor="dashboard/admin", payload=payload)

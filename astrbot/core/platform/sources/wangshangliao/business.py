@@ -117,13 +117,24 @@ class Deployment(BaseModel):
             raise wire.ProtocolError("deployment_invalid") from None
 
 
+UNAVAILABLE_GROUP_REASONS = frozenset({"group_missing", "group_dissolved"})
+
+
 class BusinessError(wire.ProtocolError):
     """A sanitized provider rejection with an optional numeric code."""
 
-    def __init__(self, code: str, number: int = 0, retry_after: float = 0):
+    def __init__(
+        self,
+        code: str,
+        number: int = 0,
+        retry_after: float = 0,
+        *,
+        directory_reason: str = "unspecified",
+    ):
         super().__init__(code)
         self.number = number
         self.retry_after = retry_after
+        self.directory_reason = directory_reason
 
 
 class BusinessClient:
@@ -138,6 +149,8 @@ class BusinessClient:
         self.mac = b""
         self.last_request = 0
         self.lock = asyncio.Lock()
+        # Keep a backlog of routine directory reads off the signed request lane.
+        self.directory_gate = asyncio.Lock()
         self.protocol_version = getattr(deployment, "protocol_version", "3.7.1")
         self.security_required = False
         self.auth_error = ""

@@ -138,7 +138,7 @@ async def test_fixed_fixture_accepts_small_packet_draw_without_payments(
     assert len(allocations) == 1
     assert allocations[0]["amount"] == packets[0]
     assert row["unclaimed_amount"] == packets[1]
-    assert "退回（未支出）" in result["text"]
+    assert f"剩余1份，共{packets[1] / 100:.2f}元" in result["text"]
     assert control.rows("invite_credits") == []
 
 

@@ -23,6 +23,7 @@ from astrbot.core.platform.sources.wangshangliao.business import (
     BusinessError,
     Deployment,
 )
+from astrbot.core.platform.sources.wangshangliao.business_http import _exchange_business
 from astrbot.core.platform.sources.wangshangliao.registration import RegistrationManager
 
 DESKTOP_CLIENT = {
@@ -134,6 +135,20 @@ async def desktop_http(desktop_deployment):
             yield BusinessClient(deployment, http), seen, replies
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_only_test_call_acknowledgements_can_omit_payload(desktop_http):
+    client, seen, replies = desktop_http
+    client.jwt = "desktop-fixture"
+    replies.extend([({"code": 0}, {})] * 3)
+    for path in ("/v1/rtc/bind_live_user", "/v1/rtc/close_live_room"):
+        with pytest.raises(BusinessError, match="unsupported_route"):
+            await client.request(path, {})
+        assert await _exchange_business(client, path, {}) is None
+    with pytest.raises(BusinessError, match="response_invalid"):
+        await client.request("/v1/group/get-group-list", {"v": "0"})
+    assert len(seen) == 3
 
 
 @pytest.mark.asyncio
@@ -321,12 +336,23 @@ async def test_desktop_release_metadata_is_pinned_and_inputs_are_not_mutated(
 
 
 @pytest.mark.asyncio
-async def test_desktop_release_rejection_is_explicit_without_fallback(desktop_http):
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("client check", "client_check_failed"),
+        ("当前版本过低，请升级客户端", "client_upgrade_required"),
+        ({"msg": "请升级"}, "client_check_failed"),
+    ],
+)
+async def test_desktop_release_rejection_is_explicit_without_fallback(
+    desktop_http, message, reason
+):
     client, seen, replies = desktop_http
     client.jwt = "desktop-credential"
-    replies.append(({"code": 1200, "msg": "client check", "data": None}, {}))
-    with pytest.raises(BusinessError, match="client_check_failed") as caught:
+    replies.append(({"code": 1200, "msg": message, "data": None}, {}))
+    with pytest.raises(BusinessError, match=reason) as caught:
         await client.refresh_nim_token()
+    assert str(caught.value) == reason
     assert caught.value.number == 1200
     assert caught.value.provider_rejected is True
     assert len(seen) == 1

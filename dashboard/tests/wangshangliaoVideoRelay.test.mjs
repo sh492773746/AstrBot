@@ -24,7 +24,7 @@ const renderer = createRenderer({
   parentNode: () => null, nextSibling: () => null,
 });
 const defaults = () => ({
-  cms_url: "", category_id: 0, enabled: false, interval_minutes: 20,
+  cms_url: "", category_id: 0, trigger_enabled: false, trigger_keywords: [], skip_intro_seconds: 0,
   max_video_mb: 32, min_free_gb: 2,
 });
 const reply = group => ({
@@ -48,7 +48,7 @@ function mount(t, bridge) {
   return { state: () => instance.$.setupState, group, events };
 }
 
-test("lazy panel read keeps automatic sending stopped until confirmed", async t => {
+test("lazy panel read does not start a scheduled send", async t => {
   const calls = [];
   const { state } = mount(t, {
     async apiGet(endpoint, params) { calls.push([endpoint, params]); return reply(params.group_id); },
@@ -62,7 +62,9 @@ test("lazy panel read keeps automatic sending stopped until confirmed", async t 
 
 test("an older backend produces an upgrade notice without rendering a broken form", async t => {
   const { state } = mount(t, {
-    async apiGet(_endpoint, params) { return { ...reply(params.group_id), config: { sources: [] } }; },
+    async apiGet(_endpoint, params) {
+      return { ...reply(params.group_id), config: { cms_url: "", enabled: false, interval_minutes: 20 } };
+    },
     async apiPost() { throw new Error("No writes against an older backend"); },
   });
   await flush();
@@ -95,11 +97,11 @@ test("preview and confirmation preserve scope and normalize CMS endpoints", asyn
   assert.equal(state().state.version, 1);
   assert.equal(state().config.cms_url, "https://news.example.com/api");
   assert.equal(state().dirty, false);
-  assert.match(state().notice, /已停用/);
+  assert.match(state().notice, /关键词点播已关闭/);
   assert.equal(calls[1][1].token, "fixture-token");
 });
 
-test("automatic sending requires a reviewed configuration confirmation", async t => {
+test("keyword requests require confirmation and do not start a timer", async t => {
   const calls = [];
   const { state } = mount(t, {
     async apiGet(_endpoint, params) { return reply(params.group_id); },
@@ -107,30 +109,36 @@ test("automatic sending requires a reviewed configuration confirmation", async t
       calls.push(body);
       return body.operation === "preview"
         ? { token: "auto-token", version: 0, config: body.config }
-        : { saved: true, version: 1, started: true };
+        : { saved: true, version: 1, started: false };
     },
   });
   await flush();
   state().config.cms_url = "https://news.example.com/api";
-  state().config.enabled = true;
-  state().config.interval_minutes = 15;
+  state().config.trigger_enabled = true;
+  state().config.trigger_keywords = ["news"];
+  state().config.skip_intro_seconds = 15;
   await state().execute("preview");
   assert.equal(calls.length, 1);
-  assert.equal(state().preview.config.enabled, true);
+  assert.equal(state().preview.config.trigger_enabled, true);
+  assert.deepEqual(state().preview.config.trigger_keywords, ["news"]);
+  assert.equal(state().preview.config.skip_intro_seconds, 15);
   await state().execute("commit");
   assert.equal(calls[1].token, "auto-token");
-  assert.equal(state().state.runtime.state, "scheduled");
-  assert.match(state().notice, /自动发送已启用/);
+  assert.equal(state().state.runtime.state, "stopped");
+  assert.match(state().notice, /关键词点播已开启/);
 });
 
-test("invalid CMS URLs, intervals and resource limits cannot preview", async t => {
+test("invalid CMS URLs, keywords, intro lengths and resource limits cannot preview", async t => {
   const { state } = mount(t, {
     async apiGet(_endpoint, params) { return reply(params.group_id); },
     async apiPost() { throw new Error("Invalid draft must not write"); },
   });
   await flush();
   for (const change of [
-    { enabled: true }, { interval_minutes: 0 }, { max_video_mb: 113 },
+    { trigger_enabled: true, trigger_keywords: ["news"] },
+    { trigger_enabled: true, cms_url: "https://news.example.com/api" },
+    { trigger_keywords: ["x".repeat(33)] }, { trigger_keywords: Array(11).fill("news") },
+    { skip_intro_seconds: -1 }, { skip_intro_seconds: 601 }, { max_video_mb: 113 },
     { category_id: -1 }, { cms_url: "http://news.example.com/api" },
     { cms_url: "https://user:secret@news.example.com/api" },
   ]) {
@@ -146,8 +154,8 @@ test("a following destination preserves its binding and cannot independently sel
     async apiGet(endpoint, params) {
       calls.push(params);
       return { ...reply(params.group_id),
-        config: { ...defaults(), cms_url: "https://news.example.com/api", enabled: true, follow_group_id: "6" },
-        runtime: { state: "scheduled", can_preview_video: false, video_sender: "single_video_ready", tasks: [] } };
+        config: { ...defaults(), cms_url: "https://news.example.com/api", follow_group_id: "6" },
+        runtime: { state: "stopped", can_preview_video: false, video_sender: "single_video_ready", tasks: [] } };
     },
     async apiPost() { throw new Error("Read must not send"); },
   });
@@ -172,7 +180,7 @@ test("late read and preview cannot replace a newly selected group", async t => {
   finishRead(reply("5"));
   await flush();
   assert.equal(state().state.destination.group_id, "6");
-  state().config.interval_minutes = 12;
+  state().config.skip_intro_seconds = 12;
   const pending = state().execute("preview");
   group.value = "7";
   await flush();
@@ -193,7 +201,7 @@ test("lost commit response invalidates the token and requires readback without a
     },
   });
   await flush();
-  state().config.interval_minutes = 12;
+  state().config.skip_intro_seconds = 12;
   await state().execute("preview");
   await state().execute("commit");
   assert.equal(state().preview, null);

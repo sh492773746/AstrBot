@@ -25,7 +25,7 @@ FIXTURE = """
     if (action === "status") return {
       mode: "integrated", settings: {paused: 0, global_limit: 100},
       groups, accounts: [{account: "1", nickname: "测试机器人"}],
-      ai_profiles: [], providers: [], queue_health: [], audit: [], admins: [],
+      queue_health: [], audit: [], admins: [],
     };
     if (action === "tenant_members") return {members: [{id: "2", name: "测试管理", role: "GROUP_ROLE_OWNER"}]};
     if (action === "business_rules") return {config: {keywords: [], ads: []}, version: 0, schedules: []};

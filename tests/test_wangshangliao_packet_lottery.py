@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from collections import Counter
 from contextlib import closing
 
 import httpx
@@ -10,7 +11,7 @@ import pytest
 from astrbot.builtin_stars.wangshangliao_moderation import activity_store
 from astrbot.builtin_stars.wangshangliao_moderation.syntax import recognize_command
 from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
-from tests.test_wangshangliao_activities import configure, event, latest
+from tests.test_wangshangliao_activities import configure, event, latest, member
 from tests.test_wangshangliao_activities import setup as setup
 from tests.test_wangshangliao_dashboard import PREFIX
 from tests.test_wangshangliao_dashboard import headers as headers
@@ -31,12 +32,87 @@ async def test_migration_keeps_existing_invite_gate_and_prize_draws(setup):
     await configure(setup)
     with activity_store.database(adapter) as db:
         db.execute("UPDATE lottery_settings SET invite_gate=5")
-        for column in ("by_invites", "packet_mode", "total_amount"):
+        for column in ("by_invites", "packet_mode", "total_amount", "open_enrollment"):
             db.execute(f"ALTER TABLE lottery_settings DROP COLUMN {column}")
     with closing(activity_store.database(adapter)) as db:
         row = db.execute("SELECT * FROM lottery_settings").fetchone()
         assert row["by_invites"] == 1 and row["invite_gate"] == 5
         assert row["packet_mode"] == "prize" and row["total_amount"] == 0
+        assert row["open_enrollment"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("open_enrollment", [False, True])
+async def test_fixed_tier_draw_can_admit_more_people_than_prizes(
+    setup, open_enrollment
+):
+    service, adapter, roster, _, clock, _ = setup
+    caller = await configure(setup, capacity=30)
+    tiers = {20000: 1, 8800: 5, 3800: 8, 2800: 8, 1800: 8}
+    entrants = [str(uid) for uid in range(10001, 11004)]
+    roster.update((uid, member(uid)) for uid in [*entrants, "12001"])
+    reserved = [
+        {"member": uid, "peer": roster[uid]["nimId"], "name": label, "amount": amount}
+        for uid, label, amount in (
+            (entrants[0], "已报名成员", 20000),
+            ("12001", "未报名成员", 8800),
+        )
+    ]
+    with closing(activity_store.database(adapter)) as db, db:
+        db.execute(
+            "UPDATE lottery_settings SET packet_mode='tiered',total_amount=131200,"
+            "winners=30,entry_phrase='参与抽奖',open_enrollment=?,"
+            "prize_tiers=?,reserved_members=?",
+            (
+                open_enrollment,
+                json.dumps([{"amount": a, "count": c} for a, c in tiers.items()]),
+                json.dumps(reserved if open_enrollment else []),
+            ),
+        )
+    await service.command(caller, "5", "开启抽奖", "")
+    row = latest(adapter)
+    assert row["status"] == "open" and row["open_enrollment"] == open_enrollment
+    notice = adapter.send_reply_text.await_args.args[2]
+    assert ("人数不限" in notice) is open_enrollment
+    assert "指定档位" not in notice
+    assert "已报名成员" not in notice and "未报名成员" not in notice
+
+    # Seed the bulk of the signups in the isolated DB; exercise the boundary through the command.
+    existing = entrants[:-1] if open_enrollment else entrants[:30]
+    with closing(activity_store.database(adapter)) as db, db:
+        db.executemany(
+            "INSERT INTO lottery_entries VALUES (?,?,?,?,?)",
+            [
+                (row["id"], uid, roster[uid]["nimId"], f"群友{uid[-3:]}", clock[0])
+                for uid in existing
+            ],
+        )
+    entrant = event(adapter, entrants[-1], private=False)
+    entrant.message_str = "参与抽奖"
+    reply = await service.command(entrant, "5", "参加抽奖", "")
+    if not open_enrollment:
+        assert "名额已满" in reply
+        return
+    assert "已参与人数：1003" in reply
+    assert "请勿重复报名" in await service.command(entrant, "5", "参加抽奖", "")
+    await service.tick(adapter)
+    assert latest(adapter)["status"] == "open"
+    clock[0] += 61
+    await service.tick(adapter)
+    result = latest(adapter)
+    winners = json.loads(result["results"])
+    assert result["status"] == "finished" and result["total"] == 1003
+    assert len({winner["uid"] for winner in winners}) == len(winners) == 30
+    assert Counter(winner["amount"] for winner in winners) == tiers
+    assert [
+        (winner["uid"], winner["amount"])
+        for winner in winners
+        if winner.get("reserved")
+    ] == [(entrants[0], 20000)]
+    assert "12001" not in {winner["uid"] for winner in winners}
+    text = adapter.send_reply_text.await_args.args[2]
+    assert "综合中奖率2.99%" in text and "总体中奖比例" not in text and "指定档位" not in text
+    assert "UID" not in text and "12001" not in text
 
 
 @pytest.mark.asyncio
@@ -118,7 +194,7 @@ async def test_unclaimed_packets_are_not_redistributed(setup, mode, entrants, to
     packets = json.loads(opened["packet_amounts"])
     assert len(packets) == 3 and sum(packets) == total and min(packets) >= 1
     assert note in adapter.send_reply_text.await_args.args[2]
-    assert "不重新分摊" in adapter.send_reply_text.await_args.args[2]
+    assert "没抽完的红包不再分给其他人" in adapter.send_reply_text.await_args.args[2]
     for uid in ("2", "3", "4")[:entrants]:
         assert "参加抽奖成功" in await service.command(
             event(adapter, uid, private=False), "5", "参加抽奖", ""
@@ -139,9 +215,10 @@ async def test_unclaimed_packets_are_not_redistributed(setup, mode, entrants, to
     assert result["packet_amounts"] == opened["packet_amounts"]
     assert result["remarks"] == note
     text = await service.command(caller, "5", "中奖名单", "")
-    assert note in text and "退回（未支出）" in text
+    assert note in text
+    assert f"剩余{3 - entrants}份，共{sum(packets[entrants:]) / 100:.2f}元" in text
     status = await service.command(caller, "5", "抽奖状态", "")
-    assert note in status and "未领取退回" in status
+    assert note in status and "剩余红包" in status
     await service.tick(adapter)
     assert latest(adapter) == result
     assert adapter.send_reply_text.await_count == 2
@@ -165,8 +242,7 @@ async def test_cancel_returns_entire_unallocated_pool_and_keeps_packet_plan(
     row = latest(adapter)
     assert row["results"] == "[]" and row["unclaimed_amount"] == 10000
     assert row["packet_amounts"] == before["packet_amounts"]
-    assert "100.00" in adapter.send_reply_text.await_args.args[2]
-    assert "退回（未支出）" in adapter.send_reply_text.await_args.args[2]
+    assert "100.00元红包未发放" in adapter.send_reply_text.await_args.args[2]
 
 
 @pytest.mark.asyncio
@@ -312,6 +388,43 @@ async def test_split_pages_save_only_their_own_settings(page_app, headers):
         again = await save_packet(client, headers, fields={"packet_mode": "lucky"})
         assert again.status_code == 200, again.text
         assert again.json()["data"]["invite_rate"] == "6.20"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes,code",
+    [
+        ({}, 200),
+        ({"by_invites": True}, 400),
+        ({"draw_on_full": True}, 400),
+        ({"packet_mode": "ordinary", "prize_tiers": []}, 400),
+        ({"open_enrollment": 1}, 400),
+    ],
+)
+async def test_open_enrollment_settings_allow_only_timed_tiered_draws(
+    page_app, headers, changes, code
+):
+    app, _, _, _, _ = page_app
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture"
+    ) as client:
+        result = await save_packet(
+            client,
+            headers,
+            fields={
+                "packet_mode": "tiered",
+                "prize_tiers": [{"amount": "3.00", "count": 1}],
+                "open_enrollment": True,
+                **changes,
+            },
+        )
+        assert result.status_code == code, result.text
+        if code == 200:
+            saved = result.json()["data"]["lottery"]
+            assert (
+                saved["open_enrollment"] is True
+                and saved["capacity"] == saved["winners"] == 3
+            )
 
 
 @pytest.mark.asyncio

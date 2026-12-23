@@ -14,7 +14,17 @@ from astrbot.core.platform.sources.wangshangliao.policy import authorize_action
 from astrbot.core.platform.sources.wangshangliao.storage import instance_dir
 from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
 
+from .custom_rules import normalize
 from .review_store import review_store
+
+FIXED_MUTE_CATEGORIES = frozenset(
+    {"consecutive_digits", "billiards_emoji", "instant_settlement_phrase"}
+)
+_INSTANT_SETTLEMENT_PHRASE = "秒结账"
+_AD_REPORT_OR_QUOTE = re.compile(
+    r"举报|有人发|有人私聊|骗子发|不要加|别加|勿加|不要点|别点|是不是诈骗|是骗子吗|"
+    r"谨防|警惕|防骗|反诈|骗局|骗人的|不要相信|别信|勿信|引用|转发[：:]|[“”「」]"
+)
 
 CONTEXTUAL_KEYWORDS = frozenset(
     {
@@ -57,6 +67,49 @@ def classify(text: str, *, name: str = "") -> str:
     ):
         return ""
     compact = re.sub(r"\s+", "", text)
+    contact_name = unicodedata.normalize("NFKC", name).casefold()
+    if re.search(r"群|旺旺|旺商聊|导航|直播", contact_name) and re.search(
+        r"(?<!\d)[1-9][0-9]{5,11}(?!\d)", contact_name
+    ):
+        # Fold only known ad cues; never infer an account from a display name.
+        cue = compact.translate(str.maketrans({"㸔": "看", "琎": "进", "來": "来"}))
+        for original, replacement in (
+            ("头象", "头像"),
+            ("近裙", "进群"),
+            ("值拨", "直播"),
+            ("鎹辐利", "送福利"),
+        ):
+            cue = cue.replace(original, replacement)
+        if not re.search(r"不要|别|勿|不是|没有|不在|没在|不送|没送", cue) and (
+            re.fullmatch(
+                r"看(?:我(?:的)?)?(?:头像|名字|昵称){1,3}(?:进群|加群)"
+                r"(?:兄弟们)?(?:真的)?[!！。]*",
+                cue,
+            )
+            or re.fullmatch(
+                r"(?:旺旺|曰王曰王).{0,12}正在直播(?:兄弟们)?"
+                r"(?:速度|快来|赶紧)?进来(?:观看|看)[!！。]*",
+                cue,
+            )
+            or re.fullmatch(
+                r"(?:旺旺|曰王曰王).{0,12}(?:号|呺)数字[↑⬆]?"
+                r"正在直播打[狗🐶]送福利[!！。]*",
+                cue,
+            )
+        ):
+            return "external_promotion"
+    if re.fullmatch(
+        r"进来观看[,，:：、]*每人送18(?:元)?(?:红包|\U0001f9e7\ufe0f?)[!！。,.，]*",
+        compact,
+    ) or re.search(
+        r"(?:开会了|正在开会)[,，:：!！。;；、]*"
+        r"(?:进来|进群|入群)(?:观看|看直播|围观|看)"
+        r"(?:的(?:人)?|者)?[,，:：!！。;；、]*"
+        r"(?:每人|人人|都|即可|就)?(?:送|赠送|领|可领|可以领|领取)"
+        r"[1-9][0-9]{0,4}(?:元|块|红包|🧧)(?![0-9])",
+        compact,
+    ):
+        return "external_promotion"
     if re.fullmatch(
         r"(?:(?:名字|名紫)(?:就是|是)导航(?:网)?|看(?:名字|名紫)(?:里的?)?导航(?:网)?)[!！。]*",
         compact,
@@ -275,8 +328,52 @@ def content_category(payload: dict, policy: dict) -> str:
 
     if blacklist_match(payload.get("text", "")):
         return "blacklist_keyword"
-    if re.search(r"[0-9]{6,}", unicodedata.normalize("NFKC", payload.get("text", ""))):
-        return "consecutive_digits"
+    fixed_text = unicodedata.normalize("NFKC", payload.get("text", ""))
+    if (
+        re.search(r"[0-9]{6,}", fixed_text)
+        or "\U0001f3b1" in fixed_text
+        or _INSTANT_SETTLEMENT_PHRASE in fixed_text
+    ):
+        spans, mentions = payload.get("mention_spans"), payload.get("mentions")
+        if isinstance(spans, list) and spans and isinstance(mentions, list):
+            # Exempt only ordered native UTF-16 labels, never typed @ text.
+            encoded = payload["text"].encode("utf-16-le", errors="replace")
+            previous, parts = 0, []
+            for span in spans:
+                if not isinstance(span, dict):
+                    break
+                start, end = span.get("start"), span.get("end")
+                if (
+                    not isinstance(span.get("uid"), str)
+                    or not span["uid"]
+                    or span["uid"] not in mentions
+                    or not isinstance(span.get("nick"), str)
+                    or not span["nick"]
+                    or type(start) is not int
+                    or type(end) is not int
+                    or not previous <= start < end <= len(encoded) // 2
+                ):
+                    break
+                try:
+                    label = encoded[start * 2 : end * 2].decode("utf-16-le")
+                    preceding = encoded[previous * 2 : start * 2].decode("utf-16-le")
+                except UnicodeError:
+                    break
+                if label.rstrip() != "@" + span["nick"]:
+                    break
+                parts.extend((preceding, " "))
+                previous = end
+            else:
+                parts.append(encoded[previous * 2 :].decode("utf-16-le"))
+                fixed_text = unicodedata.normalize("NFKC", "".join(parts))
+        if re.search(r"[0-9]{6,}", fixed_text):
+            return "consecutive_digits"
+        if "\U0001f3b1" in fixed_text:
+            return "billiards_emoji"
+        if _INSTANT_SETTLEMENT_PHRASE in fixed_text and not _AD_REPORT_OR_QUOTE.search(
+            normalize(fixed_text)
+        ):
+            return "instant_settlement_phrase"
     if (
         len(re.split(r"\r\n|[\r\n\u2028\u2029]", payload.get("text", ""), maxsplit=7))
         > 7
@@ -466,17 +563,8 @@ def keyword_category(text: str, policy: dict) -> str:
     Returns:
         Keyword category, or an empty string without sufficient ad evidence.
     """
-    text = unicodedata.normalize("NFKC", text).casefold()
-    text = "".join(
-        c
-        for c in text
-        if unicodedata.category(c) != "Cf" and not c.isspace() and c != "\ufe0f"
-    )
-    if re.search(
-        r"举报|有人发|有人私聊|骗子发|不要加|别加|勿加|不要点|别点|是不是诈骗|是骗子吗|"
-        r"谨防|警惕|防骗|反诈|骗局|骗人的|不要相信|别信|勿信|引用|转发[：:]|[“”「」]",
-        text,
-    ):
+    text = normalize(text)
+    if _AD_REPORT_OR_QUOTE.search(text):
         return ""
     for field, category in (
         ("mute_keywords", "mute_keyword"),
@@ -520,8 +608,6 @@ def keyword_category(text: str, policy: dict) -> str:
             ):
                 continue
             return category
-    from .custom_rules import normalize
-
     for rule in policy.get("custom_rules", []):
         if rule["enabled"] and all(normalize(term) in text for term in rule["terms"]):
             return "external_promotion"
@@ -581,7 +667,7 @@ async def enforce(
         not in {"prohibited_image", "prohibited_video", "prohibited_forward"}
         and (
             assessment.get("category")
-            not in {"restricted_video", "restricted_forward", "consecutive_digits"}
+            not in {"restricted_video", "restricted_forward", *FIXED_MUTE_CATEGORIES}
             or assessment.get("category") == content_category(payload, policy)
         )
         else (
@@ -600,7 +686,7 @@ async def enforce(
     # its stronger, matching durable ingress evidence.
     if assessment and (fixed_category := content_category(payload, policy)) in {
         "blacklist_keyword",
-        "consecutive_digits",
+        *FIXED_MUTE_CATEGORIES,
     }:
         category = fixed_category
     # A confirmed flood takes precedence over the payload's recall-only restriction.
@@ -711,12 +797,16 @@ async def enforce(
         )
         guard()
         member = {}
+        if category in FIXED_MUTE_CATEGORIES and recall_queue is not None:
+            from .numeric_moderation import buffered_member
+
+            member = buffered_member(adapter, group, sender, payload) or {}
         if continued_flood:
             gauges = getattr(adapter.diagnostics, "gauges", {})
             gauges["flood_preflight_reused"] = (
                 gauges.get("flood_preflight_reused", 0) + 1
             )
-        else:
+        elif not member:
             # New batches retain the preliminary check; every actual action
             # additionally requires the native port's fresh role/identity check.
             roster = (
@@ -746,30 +836,8 @@ async def enforce(
                 status = "identity_unverified"
                 return True
         authorize_action(adapter.config, group, "recall")
-        if recall_only:
-            guard()
-            status = "unknown"
-            result = await adapter.execute_action(
-                ActionRequest.bind(
-                    adapter,
-                    f"recall/{account}/{group}/{mid}",
-                    "recall",
-                    int(group),
-                    member=int(sender),
-                    expected_nim=str(member["nimId"]),
-                    message=str(mid),
-                ),
-                authorize=guard,
-            )
-            status = (
-                "recalled"
-                if result.get("status") in {"accepted", "verified"}
-                else "execution_rejected"
-                if result.get("status") == "rejected"
-                else "unknown"
-            )
-            return True
-        authorize_action(adapter.config, group, "mute")
+        if not recall_only:
+            authorize_action(adapter.config, group, "mute")
 
         async def recall_complete(recall_status, completed):
             """Save independent recall evidence without erasing a mute receipt.
@@ -793,17 +861,20 @@ async def enforce(
                 provider_code=provider_code,
             )
 
-        if category in {"blacklist_keyword", "consecutive_digits"}:
-            if category == "blacklist_keyword":
-                from .keyword_blacklist import enforce as enforce_fixed
+        if recall_only or category in {"blacklist_keyword", *FIXED_MUTE_CATEGORIES}:
+            if recall_only:
+                result = {"action": "recall", "status": "pending", "submitted": False}
             else:
-                from .numeric_moderation import enforce as enforce_fixed
+                if category == "blacklist_keyword":
+                    from .keyword_blacklist import enforce as enforce_fixed
+                else:
+                    from .numeric_moderation import enforce as enforce_fixed
 
-            result = await enforce_fixed(
-                adapter, group, str(mid), payload, member, guard
-            )
+                result = await enforce_fixed(
+                    adapter, group, str(mid), payload, member, guard
+                )
 
-            async def recall_fixed():
+            async def recall_original():
                 """Recall this original message through current native authority.
 
                 Returns:
@@ -835,7 +906,7 @@ async def enforce(
                 try:
                     await ready.wait()
                     recall_status = "unknown"
-                    recall_status = await recall_fixed()
+                    recall_status = await recall_original()
                 finally:
                     await ready.wait()
                     await recall_complete(
@@ -861,7 +932,7 @@ async def enforce(
                 result["recall_status"] = "pending"
                 result["_recall_ready"] = ready
             else:
-                result["recall_status"] = await recall_fixed()
+                result["recall_status"] = await recall_original()
                 if result.get("action") == "recall":
                     result["status"] = result["recall_status"]
         elif category == "message_flood":
@@ -1115,8 +1186,9 @@ def flood_category(adapter, group, mid, payload):
     policy = adapter.config.get("moderation", {})
     sender = str(payload.get("sender", ""))
     now = time.time()
-    if policy.get("raid_defense_enabled") and payload.get("_ingress_raid", {}).get(
-        "observing"
+    if (
+        policy.get("raid_defense_enabled")
+        and payload.get("_ingress_raid", {}).get("category") == "raid_flood"
     ):
         return ""
     if (
@@ -1154,6 +1226,20 @@ def flood_category(adapter, group, mid, payload):
         type(evidence.get(key)) is int and evidence[key] >= minimum
         for key, minimum in (("rapid", 5), ("count", 15), ("repeated", 5))
     )
+    if evidence.get("image_window"):
+        from .flood import IMAGE_KINDS, IMAGE_LIMITS
+
+        if (
+            payload.get("kind") not in IMAGE_KINDS
+            or not isinstance(evidence.get("messages"), list)
+            or not any(
+                evidence["image_window"] == seconds
+                and len(evidence["messages"]) >= minimum
+                for seconds, minimum in IMAGE_LIMITS
+            )
+        ):
+            return ""
+        threshold = True
     return (
         "message_flood"
         if evidence.get("category") == "message_flood" and threshold

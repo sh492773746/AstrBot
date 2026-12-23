@@ -5,11 +5,15 @@ import hashlib
 import io
 import json
 import math
+import os
 import secrets
 import shutil
 import struct
+import sys
+import threading
 import time
 import uuid
+from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -20,6 +24,7 @@ import nacl.bindings
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from PIL import Image
 
+from astrbot.core import logger
 from astrbot.core.platform.sources.wangshangliao import wire
 from astrbot.core.platform.sources.wangshangliao.database import account_guard
 
@@ -28,8 +33,15 @@ from .native_guide_upload import (
     _read_bounded,
     is_native_asset_id,
 )
+from .observability import record
 
 VIDEO_LIMIT = 112 * 1024 * 1024
+VIDEO_SOURCE_LIMIT = 256 * 1024 * 1024
+VIDEO_DURATION_LIMIT = 3600
+VIDEO_SOURCE_DURATION_LIMIT = 24 * 3600
+VIDEO_MAX_PARTS = 24
+COMPRESSION_TIMEOUT = 300
+_compression_lock = threading.Lock()
 
 # Android 3.7.3 CMessage.Message.video=103; MessageHelper leaves screenshot empty
 # and clients resolve the multipart thumbnail at the video's asset ID + ".jpg".
@@ -94,15 +106,16 @@ class VideoAsset:
     duration: int
 
 
-async def _media_process(*arguments, timeout=30):
+async def _media_process(*arguments, timeout=30, output_limit=65536):
     """Run a local media tool with bounded output and cancellation cleanup.
 
     Args:
         arguments: Server-owned executable and argument vector, never a shell.
         timeout: Maximum process lifetime in seconds.
+        output_limit: Maximum number of stdout bytes retained.
 
     Returns:
-        At most 64 KiB of standard output.
+        Bounded standard output.
 
     Raises:
         wire.ProtocolError: If the tool is missing, fails or exceeds a limit.
@@ -119,7 +132,7 @@ async def _media_process(*arguments, timeout=30):
             output = bytearray()
             while chunk := await process.stdout.read(8192):
                 output.extend(chunk)
-                if len(output) > 65536:
+                if len(output) > output_limit:
                     raise wire.ProtocolError("video_probe_limit")
             if await process.wait() != 0:
                 raise wire.ProtocolError("video_media_invalid")
@@ -135,37 +148,19 @@ async def _media_process(*arguments, timeout=30):
             await process.wait()
 
 
-async def prepare_video(data, directory: Path, *, max_bytes=VIDEO_LIMIT):
-    """Validate, remux and extract a cover without executing remote media URLs.
+async def _probe_video(ffprobe, source, *, max_duration=VIDEO_DURATION_LIMIT):
+    """Validate local stream metadata before processing or publishing.
 
     Args:
-        data: Downloaded bounded MP4/fMP4 bytes.
-        directory: Private operation-owned temporary directory.
-        max_bytes: Effective single-video bound, capped at 112 MiB.
+        ffprobe: Server-owned executable path.
+        source: Private local MP4 path, never a remote media URL.
 
     Returns:
-        Validated H.264 MP4 with at most one AAC audio stream.
+        Width, height, precise duration and whether an AAC stream exists.
 
     Raises:
-        wire.ProtocolError: If tools, metadata, media or limits are invalid.
+        wire.ProtocolError: If the media violates supported stream limits.
     """
-    if (
-        type(data) is not bytes
-        or type(max_bytes) is not int
-        or not 1 <= max_bytes <= VIDEO_LIMIT
-        or not 12 <= len(data) <= max_bytes
-        or data[4:8] != b"ftyp"
-    ):
-        raise wire.ProtocolError("video_media_invalid")
-    ffprobe, ffmpeg = shutil.which("ffprobe"), shutil.which("ffmpeg")
-    if not ffprobe or not ffmpeg:
-        raise wire.ProtocolError("video_tools_missing")
-    source, output, cover = (
-        directory / "source.mp4",
-        directory / "video.mp4",
-        directory / "cover.jpg",
-    )
-    await asyncio.to_thread(source.write_bytes, data)
     raw = await _media_process(
         ffprobe,
         "-v",
@@ -193,7 +188,7 @@ async def prepare_video(data, directory: Path, *, max_bytes=VIDEO_LIMIT):
         duration = float(metadata["format"]["duration"])
         video = videos[0]
         width, height = video["width"], video["height"]
-        if math.isfinite(duration) and duration > 1200:
+        if math.isfinite(duration) and duration > max_duration:
             raise wire.ProtocolError("video_duration_limit")
         if (
             len(videos) != 1
@@ -207,7 +202,7 @@ async def prepare_video(data, directory: Path, *, max_bytes=VIDEO_LIMIT):
             or not 2 <= width <= 2048
             or not 2 <= height <= 2048
             or not math.isfinite(duration)
-            or not 1 <= duration <= 1200
+            or not 1 <= duration <= max_duration
             or any(
                 row.get("rotation", 0) != 0 for row in video.get("side_data_list", [])
             )
@@ -217,9 +212,11 @@ async def prepare_video(data, directory: Path, *, max_bytes=VIDEO_LIMIT):
         raise
     except (KeyError, TypeError, ValueError, IndexError):
         raise wire.ProtocolError("video_format_unsupported") from None
-    # Remux, do not transcode or silently truncate. The input demuxer cannot
-    # resolve HTTP, playlists or external data references.
-    await _media_process(
+    return width, height, duration, bool(audios)
+
+
+def _video_input(ffmpeg, source, *, skip_intro=0):
+    command = [
         ffmpeg,
         "-nostdin",
         "-v",
@@ -235,24 +232,248 @@ async def prepare_video(data, directory: Path, *, max_bytes=VIDEO_LIMIT):
         "0",
         "-use_absolute_path",
         "0",
-        "-i",
-        str(source),
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0?",
-        "-c",
-        "copy",
-        "-map_metadata",
-        "-1",
-        "-map_chapters",
-        "-1",
-        "-movflags",
-        "+faststart",
-        str(output),
+    ]
+    if skip_intro:
+        command.extend(("-ss", f"{skip_intro:.3f}"))
+    command.extend(
+        (
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+        )
     )
-    if not 0 < (await asyncio.to_thread(output.stat)).st_size <= max_bytes:
-        raise wire.ProtocolError("video_size_limit")
+    return tuple(command)
+
+
+async def _transcode_video(inputs, bitrate, *output):
+    if not _compression_lock.acquire(blocking=False):
+        raise wire.ProtocolError("video_compression_busy")
+    try:
+        nice = shutil.which("nice")
+        command = (nice, "-n", "10", *inputs) if nice else inputs
+        if sys.platform == "linux" and (taskset := shutil.which("taskset")):
+            try:
+                cpus = os.sched_getaffinity(0)
+            except (AttributeError, OSError, NotImplementedError, ValueError):
+                cpus = None
+            if (
+                isinstance(cpus, (set, frozenset))
+                and cpus
+                and all(type(cpu) is int and cpu >= 0 for cpu in cpus)
+            ):
+                command = (taskset, "--cpu-list", str(min(cpus)), *command)
+        await _media_process(
+            *command,
+            "-vf",
+            "fps=fps='min(source_fps,30)',"
+            "scale=w='min(640,iw)':h='min(640,ih)':"
+            "force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-filter_threads",
+            "1",
+            "-fpsmax",
+            "30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-threads:v",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+            "-b:v",
+            str(bitrate),
+            "-maxrate",
+            str(bitrate),
+            "-bufsize",
+            str(bitrate),
+            "-x264-params",
+            "vbv-init=0.5",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64000",
+            "-threads:a",
+            "1",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            *output,
+            timeout=COMPRESSION_TIMEOUT,
+        )
+    except wire.ProtocolError as cause:
+        if str(cause) == "video_tool_unavailable_or_timeout":
+            raise wire.ProtocolError("video_compression_timeout") from None
+        raise
+    finally:
+        _compression_lock.release()
+
+
+def transport_payload(chunk: bytes) -> memoryview:
+    """Strip bounded segment wrappers only when the entire TS packet grid matches."""
+    offset = len(chunk) % 188
+    view = memoryview(chunk)
+    while offset <= min(4096, len(chunk) - 188 * 3):
+        if (
+            chunk[offset] == 0x47
+            and chunk[offset + 188] == 0x47
+            and chunk[offset + 376] == 0x47
+        ):
+            packets = view[offset:]
+            if bytes(packets[::188]).count(b"G") == len(packets) // 188:
+                return packets
+        offset += 188
+    raise wire.ProtocolError("video_media_invalid")
+
+
+async def prepare_video(
+    data,
+    directory: Path,
+    *,
+    max_bytes=VIDEO_LIMIT,
+    allow_compression=False,
+    split_oversize=False,
+    skip_intro=0,
+):
+    """Validate, optionally compress, remux and cover a bounded local MP4."""
+    if (
+        type(data) is not bytes
+        or type(max_bytes) is not int
+        or not 1 <= max_bytes <= VIDEO_LIMIT
+        or type(allow_compression) is not bool
+        or type(split_oversize) is not bool
+        or type(skip_intro) is not int
+        or not 0 <= skip_intro <= 600
+        or not 12
+        <= len(data)
+        <= (VIDEO_SOURCE_LIMIT if allow_compression else max_bytes)
+    ):
+        raise wire.ProtocolError("video_media_invalid")
+    transport = data[4:8] != b"ftyp"
+    if transport and (
+        not data.startswith(b"G")
+        or len(await asyncio.to_thread(transport_payload, data)) != len(data)
+    ):
+        raise wire.ProtocolError("video_media_invalid")
+    ffprobe, ffmpeg = shutil.which("ffprobe"), shutil.which("ffmpeg")
+    if not ffprobe or not ffmpeg:
+        raise wire.ProtocolError("video_tools_missing")
+    source, output, cover = (
+        directory / "source.mp4",
+        directory / "video.mp4",
+        directory / "cover.jpg",
+    )
+    if transport:
+        raw = directory / "transport.ts"
+        try:
+            await asyncio.to_thread(raw.write_bytes, data)
+            await _media_process(
+                ffmpeg,
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "mpegts",
+                "-i",
+                str(raw),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-c",
+                "copy",
+                "-fs",
+                str(VIDEO_SOURCE_LIMIT + 1),
+                str(source),
+            )
+            size = (await asyncio.to_thread(source.stat)).st_size
+            if size > VIDEO_SOURCE_LIMIT:
+                raise wire.ProtocolError("video_source_size_limit")
+        finally:
+            await asyncio.to_thread(raw.unlink, missing_ok=True)
+    else:
+        await asyncio.to_thread(source.write_bytes, data)
+    width, height, duration, has_audio = await _probe_video(
+        ffprobe, source, max_duration=VIDEO_SOURCE_DURATION_LIMIT
+    )
+    if skip_intro >= duration:
+        raise wire.ProtocolError("video_format_unsupported")
+    effective_duration = duration - skip_intro
+    if effective_duration > VIDEO_DURATION_LIMIT:
+        raise wire.ProtocolError("video_duration_limit")
+    inputs = _video_input(ffmpeg, source, skip_intro=skip_intro)
+    mux = ("-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart")
+    if len(data) <= max_bytes and not skip_intro:
+        await _media_process(*inputs, "-c", "copy", *mux, str(output))
+    output_exists = await asyncio.to_thread(output.exists)
+    output_size = (await asyncio.to_thread(output.stat)).st_size if output_exists else 0
+    if len(data) > max_bytes or skip_intro or output_size > max_bytes:
+        if (split_oversize and len(data) > max_bytes) or not allow_compression:
+            raise wire.ProtocolError("video_size_limit")
+        try:
+            # Reserve mux/encoder overhead; never use -fs/-t to truncate a video.
+            audio_rate = 64000 if has_audio else 0
+            bitrate = min(
+                1200000,
+                int(max_bytes * 8 * 0.90 / effective_duration) - audio_rate,
+            )
+            if bitrate < 64000:
+                raise wire.ProtocolError("video_compression_size_limit")
+            await _transcode_video(
+                inputs, bitrate, "-movflags", "+faststart", str(output)
+            )
+            (
+                output_width,
+                output_height,
+                output_duration,
+                output_audio,
+            ) = await _probe_video(ffprobe, output)
+            if (
+                max(output_width, output_height) > 640
+                or output_width > width
+                or output_height > height
+                or output_audio != has_audio
+                or abs(output_duration - effective_duration)
+                > max(1, effective_duration * 0.005)
+            ):
+                raise wire.ProtocolError("video_compression_invalid")
+            width, height, duration = output_width, output_height, output_duration
+        except BaseException:
+            await asyncio.to_thread(output.unlink, missing_ok=True)
+            raise
+        if not 0 < (await asyncio.to_thread(output.stat)).st_size <= max_bytes:
+            raise wire.ProtocolError("video_compression_size_limit")
+    elif not output_size:
+        raise wire.ProtocolError("video_media_invalid")
+    await _video_cover(ffmpeg, output, cover)
+    normalized = await asyncio.to_thread(output.read_bytes)
+    thumbnail = await asyncio.to_thread(cover.read_bytes)
+    digest = await asyncio.to_thread(lambda: hashlib.sha256(normalized).hexdigest())
+    await asyncio.to_thread(source.unlink)
+    return PreparedVideo(normalized, thumbnail, width, height, int(duration), digest)
+
+
+async def _video_cover(ffmpeg, output, cover):
+    """Generate the bounded native JPEG from a validated MP4.
+
+    Args:
+        ffmpeg: Local FFmpeg executable.
+        output: Validated MP4 path.
+        cover: Local path for the generated JPEG.
+
+    Raises:
+        wire.ProtocolError: If the thumbnail cannot be generated safely.
+    """
     await _media_process(
         ffmpeg,
         "-nostdin",
@@ -283,11 +504,274 @@ async def prepare_video(data, directory: Path, *, max_bytes=VIDEO_LIMIT):
     )
     if not 0 < (await asyncio.to_thread(cover.stat)).st_size <= 1024 * 1024:
         raise wire.ProtocolError("video_thumbnail_invalid")
-    normalized = await asyncio.to_thread(output.read_bytes)
-    thumbnail = await asyncio.to_thread(cover.read_bytes)
-    digest = await asyncio.to_thread(lambda: hashlib.sha256(normalized).hexdigest())
-    await asyncio.to_thread(source.unlink)
-    return PreparedVideo(normalized, thumbnail, width, height, int(duration), digest)
+
+
+def prepared_video_metadata(video: PreparedVideo):
+    return {
+        "digest": video.digest,
+        "size": len(video.data),
+        "width": video.width,
+        "height": video.height,
+        "duration": video.duration,
+        "thumbnail_digest": hashlib.sha256(video.thumbnail).hexdigest(),
+    }
+
+
+async def _keyframe_cuts(ffprobe, source, size, duration, max_bytes):
+    """Estimate the largest contiguous stream-copy parts from keyframe offsets."""
+    try:
+        raw = await _media_process(
+            ffprobe,
+            "-v",
+            "error",
+            "-threads",
+            "1",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            "mov",
+            "-enable_drefs",
+            "0",
+            "-use_absolute_path",
+            "0",
+            "-skip_frame",
+            "nokey",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=best_effort_timestamp_time,pkt_pos:format=start_time",
+            "-of",
+            "json",
+            str(source),
+            output_limit=512 * 1024,
+        )
+        probe = json.loads(raw)
+        start = float(probe["format"]["start_time"])
+        frames = [
+            (int(frame["pkt_pos"]), float(frame["best_effort_timestamp_time"]) - start)
+            for frame in probe["frames"]
+        ]
+    except (KeyError, TypeError, ValueError, wire.ProtocolError):
+        return []
+
+    if (
+        len(frames) < 2
+        or not all(0 <= pos < size and math.isfinite(ts) for pos, ts in frames)
+        or any(a >= b or ta >= tb for (a, ta), (b, tb) in zip(frames, frames[1:]))
+    ):
+        return []
+
+    offsets = [pos for pos, _ in frames]
+    budget = max_bytes - min(512 * 1024, max_bytes // 32)
+    pos, ts, cuts = 0, 0.0, []
+    while size - pos > budget:
+        index = bisect_right(offsets, pos + budget) - 1
+        # Avoid creating a tail too short for a standalone native video.
+        while index >= 0 and frames[index][1] > duration - 1.25:
+            index -= 1
+        if (
+            index < 0
+            or frames[index][1] - ts < 1.25
+            or len(cuts) >= VIDEO_MAX_PARTS - 1
+        ):
+            return []
+        pos, ts = frames[index]
+        cuts.append(ts)
+    return cuts
+
+
+def _segment_output(staging, cuts):
+    return (
+        "-f",
+        "segment",
+        "-segment_times",
+        ",".join(f"{cut:.6f}" for cut in cuts),
+        "-segment_time_delta",
+        "0.000001",
+        "-reset_timestamps",
+        "1",
+        "-segment_format",
+        "mp4",
+        "-segment_format_options",
+        "movflags=+faststart",
+        str(staging / "%d.mp4"),
+    )
+
+
+async def _pack_segments(ffprobe, ffmpeg, directory, staging, count, max_bytes, stream):
+    width, height, duration, has_audio = stream
+    clips = await asyncio.to_thread(lambda: sorted(staging.glob("*.mp4")))
+    if clips != [staging / f"{index}.mp4" for index in range(count)]:
+        raise wire.ProtocolError("video_compression_invalid")
+
+    def file_digest(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    total_duration = 0.0
+    parts, part_dirs = [], []
+    try:
+        for index, clip in enumerate(clips):
+            size = (await asyncio.to_thread(clip.stat)).st_size
+            if not 12 <= size <= max_bytes:
+                raise wire.ProtocolError("video_compression_size_limit")
+            w, h, seconds, audio = await _probe_video(ffprobe, clip)
+            if w > width or h > height or audio != has_audio:
+                raise wire.ProtocolError("video_compression_invalid")
+            total_duration += seconds
+            target = directory / f"part-{index}"
+            await asyncio.to_thread(target.mkdir, mode=0o700)
+            part_dirs.append(target)
+            # The segment muxer already produced a self-contained faststart MP4.
+            mp4, cover = target / "video.mp4", target / "cover.jpg"
+            await asyncio.to_thread(clip.replace, mp4)
+            await _video_cover(ffmpeg, mp4, cover)
+            parts.append(
+                {
+                    "digest": await asyncio.to_thread(file_digest, mp4),
+                    "size": size,
+                    "width": w,
+                    "height": h,
+                    "duration": int(seconds),
+                    "thumbnail_digest": await asyncio.to_thread(file_digest, cover),
+                }
+            )
+        if abs(total_duration - duration) > min(1, count * 0.25):
+            raise wire.ProtocolError("video_compression_invalid")
+    except BaseException:
+        for target in part_dirs:
+            await asyncio.to_thread(shutil.rmtree, target)
+        raise
+    return parts
+
+
+async def prepare_video_segments(
+    directory: Path, *, max_bytes: int, min_free: int, skip_intro=0
+):
+    """Prefer the largest fitting original-quality slices, then bounded encoding."""
+    ffprobe, ffmpeg = shutil.which("ffprobe"), shutil.which("ffmpeg")
+    if not ffprobe or not ffmpeg:
+        raise wire.ProtocolError("video_tools_missing")
+    source = directory / "source.mp4"
+    size = (await asyncio.to_thread(source.stat)).st_size
+    if not 12 <= size <= VIDEO_SOURCE_LIMIT or not 1 <= max_bytes <= VIDEO_LIMIT:
+        raise wire.ProtocolError("video_compression_size_limit")
+    if type(skip_intro) is not int or not 0 <= skip_intro <= 600:
+        raise wire.ProtocolError("video_compression_size_limit")
+    stream = await _probe_video(
+        ffprobe, source, max_duration=VIDEO_SOURCE_DURATION_LIMIT
+    )
+    width, height, duration, has_audio = stream
+    if skip_intro >= duration:
+        raise wire.ProtocolError("video_format_unsupported")
+    effective_duration = duration - skip_intro
+    if effective_duration > VIDEO_SOURCE_DURATION_LIMIT:
+        raise wire.ProtocolError("video_duration_limit")
+    max_parts = min(VIDEO_MAX_PARTS, int(effective_duration // 1.25))
+    if max_parts < 2:
+        raise wire.ProtocolError("video_compression_size_limit")
+    await asyncio.to_thread((directory / "video.mp4").unlink, missing_ok=True)
+    free = (await asyncio.to_thread(shutil.disk_usage, directory)).free
+    if (
+        free
+        < min_free
+        + max(size, max_parts * max_bytes)
+        + 2 * max_bytes
+        + max_parts * 1024**2
+    ):
+        raise wire.ProtocolError("video_disk_space")
+    staging = directory / "split"
+    await asyncio.to_thread(staging.mkdir, mode=0o700)
+    try:
+        started = time.monotonic()
+        fallback = "no_fitting_keyframes"
+        cuts = (
+            await _keyframe_cuts(ffprobe, source, size, duration, max_bytes)
+            if not skip_intro
+            else []
+        )
+        if cuts:
+            try:
+                await _media_process(
+                    *_video_input(ffmpeg, source),
+                    "-c",
+                    "copy",
+                    "-map_metadata",
+                    "-1",
+                    "-map_chapters",
+                    "-1",
+                    *_segment_output(staging, cuts),
+                    timeout=60,
+                )
+                parts = await _pack_segments(
+                    ffprobe,
+                    ffmpeg,
+                    directory,
+                    staging,
+                    len(cuts) + 1,
+                    max_bytes,
+                    stream,
+                )
+            except wire.ProtocolError as cause:
+                fallback = str(cause)
+                # Byte offsets are estimates; the packed files are authoritative.
+                await asyncio.to_thread(shutil.rmtree, staging)
+                await asyncio.to_thread(staging.mkdir, mode=0o700)
+            else:
+                await asyncio.to_thread(source.unlink)
+                logger.info(
+                    "WSL video relay segments: job=%s mode=copy seconds=%.3f",
+                    directory.name,
+                    time.monotonic() - started,
+                )
+                return parts
+
+        audio_rate = 64000 if has_audio else 0
+        count = min(
+            max_parts,
+            max(
+                2,
+                math.ceil(size / max_bytes),
+                math.ceil(effective_duration / VIDEO_DURATION_LIMIT),
+            ),
+        )
+        while (
+            count <= max_parts
+            and max_bytes * 8 * 0.80 * count / effective_duration < 64000 + audio_rate
+        ):
+            count += 1
+        if count > max_parts:
+            raise wire.ProtocolError("video_compression_size_limit")
+        cuts = [effective_duration * i / count for i in range(1, count)]
+        await _transcode_video(
+            _video_input(ffmpeg, source, skip_intro=skip_intro),
+            min(
+                1200000,
+                int(max_bytes * 8 * 0.80 * count / effective_duration) - audio_rate,
+            ),
+            "-force_key_frames",
+            f"expr:gte(t,(n_forced+1)*{effective_duration / count:.9f})",
+            *_segment_output(staging, cuts),
+        )
+        parts = await _pack_segments(
+            ffprobe,
+            ffmpeg,
+            directory,
+            staging,
+            count,
+            max_bytes,
+            (min(640, width), min(640, height), effective_duration, has_audio),
+        )
+        await asyncio.to_thread(source.unlink)
+        logger.info(
+            "WSL video relay segments: job=%s mode=encode fallback=%s seconds=%.3f",
+            directory.name,
+            fallback,
+            time.monotonic() - started,
+        )
+        return parts
+    finally:
+        await asyncio.to_thread(shutil.rmtree, staging)
 
 
 async def upload_video(client, video: PreparedVideo, *, authorize):
@@ -317,7 +801,7 @@ async def upload_video(client, video: PreparedVideo, *, authorize):
             or not 2 <= video.width <= 2048
             or not 2 <= video.height <= 2048
             or type(video.duration) is not int
-            or not 1 <= video.duration <= 1200
+            or not 1 <= video.duration <= VIDEO_DURATION_LIMIT
             or await asyncio.to_thread(lambda: hashlib.sha256(video.data).hexdigest())
             != video.digest
         ):
@@ -469,21 +953,72 @@ async def upload_video(client, video: PreparedVideo, *, authorize):
                     len(video.thumbnail),
                 ),
             ):
-                check()
-                async with http.get(
-                    prefix + asset + suffix, headers={}, allow_redirects=False, ssl=True
-                ) as response:
-                    if response.status != 200:
-                        raise wire.ProtocolError("video_readback_failed")
-                    digest, size = hashlib.sha256(), 0
-                    async for chunk in response.content.iter_chunked(65536):
+                for attempt in range(3):
+                    check()
+                    try:
+                        async with http.get(
+                            prefix + asset + suffix,
+                            headers={},
+                            allow_redirects=False,
+                            ssl=True,
+                        ) as response:
+                            if response.status == 200:
+                                digest, size = hashlib.sha256(), 0
+                                async for chunk in response.content.iter_chunked(65536):
+                                    check()
+                                    size += len(chunk)
+                                    if size > limit:
+                                        raise wire.ProtocolError(
+                                            "video_readback_mismatch"
+                                        )
+                                    digest.update(chunk)
+                                if size != limit or digest.hexdigest() != expected:
+                                    raise wire.ProtocolError("video_readback_mismatch")
+                                break
+                            if attempt == 2 or response.status not in {
+                                404,
+                                408,
+                                425,
+                                429,
+                                500,
+                                502,
+                                503,
+                                504,
+                            }:
+                                error = wire.ProtocolError("video_readback_failed")
+                                error.readback_status = response.status
+                                error.readback_part = "thumbnail" if suffix else "video"
+                                raise error
+                    except (
+                        asyncio.TimeoutError,
+                        TimeoutError,
+                        aiohttp.ClientConnectionError,
+                        aiohttp.ClientPayloadError,
+                    ) as cause:
+                        failure = (
+                            "tls"
+                            if isinstance(
+                                cause,
+                                (
+                                    aiohttp.ClientSSLError,
+                                    aiohttp.ServerFingerprintMismatch,
+                                ),
+                            )
+                            else "timeout"
+                            if isinstance(cause, (asyncio.TimeoutError, TimeoutError))
+                            else "payload"
+                            if isinstance(cause, aiohttp.ClientPayloadError)
+                            else "connection"
+                        )
                         check()
-                        size += len(chunk)
-                        if size > limit:
-                            raise wire.ProtocolError("video_readback_mismatch")
-                        digest.update(chunk)
-                    if size != limit or digest.hexdigest() != expected:
-                        raise wire.ProtocolError("video_readback_mismatch")
+                        if attempt == 2 or failure == "tls":
+                            error = wire.ProtocolError("video_readback_failed")
+                            error.readback_failure = failure
+                            error.readback_part = "thumbnail" if suffix else "video"
+                            raise error from None
+                    # Retry only the read of the same uploaded asset, never its POST.
+                    await asyncio.sleep(attempt + 1)
+                    check()
             check()
         return VideoAsset(
             str(account),
@@ -554,7 +1089,7 @@ async def send_video(
             or not 0 < asset.size <= VIDEO_LIMIT
             or not 2 <= asset.width <= 2048
             or not 2 <= asset.height <= 2048
-            or not 1 <= asset.duration <= 1200
+            or not 1 <= asset.duration <= VIDEO_DURATION_LIMIT
             or not team
             or adapter.groups.get(group) != team
             or adapter.nim is not nim
@@ -569,6 +1104,59 @@ async def send_video(
             or not adapter.config.get("proactive_send", {}).get("enabled", False)
             or group not in adapter.config.get("proactive_send", {}).get("targets", [])
         ):
+            # Diagnostics must not alter the predicate, rejection or submission fence.
+            try:
+                if not isinstance(asset, VideoAsset):
+                    action = "asset_type"
+                elif asset.account != account:
+                    action = "asset_account"
+                elif not is_native_asset_id(asset.asset_id):
+                    action = "asset_id"
+                elif not all(
+                    type(value) is str
+                    and value.isascii()
+                    and value.isdecimal()
+                    and not value.startswith("0")
+                    and len(value) <= 10
+                    and 0 < int(value) < 1 << 30
+                    for value in (account, group)
+                ):
+                    action = "identity_shape"
+                elif (
+                    not 0 < asset.size <= VIDEO_LIMIT
+                    or not 2 <= asset.width <= 2048
+                    or not 2 <= asset.height <= 2048
+                    or not 1 <= asset.duration <= VIDEO_DURATION_LIMIT
+                ):
+                    action = "media_limits"
+                elif not team:
+                    action = "team_missing"
+                elif adapter.groups.get(group) != team:
+                    action = "team_changed"
+                elif (
+                    adapter.nim is not nim
+                    or adapter.business is not business
+                    or adapter.ledger is not ledger
+                    or adapter.nim_account != nim_account
+                ):
+                    action = "transport_changed"
+                elif adapter.stopping.is_set():
+                    action = "stopped"
+                elif adapter.connection_state != "online":
+                    action = "offline"
+                elif not adapter.config.get("_business_active"):
+                    action = "policy_inactive"
+                elif not adapter.config.get("enable", True):
+                    action = "account_disabled"
+                elif group not in adapter.enabled_groups:
+                    action = "group_disabled"
+                elif not adapter.config.get("proactive_send", {}).get("enabled", False):
+                    action = "proactive_disabled"
+                else:
+                    action = "proactive_scope"
+                record(adapter, "video_scope", "rejected", action=action)
+            except Exception:
+                pass
             raise wire.ProtocolError("video_send_scope_changed")
 
     while True:

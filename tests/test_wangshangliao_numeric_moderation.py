@@ -1,4 +1,4 @@
-"""Consecutive numeric text gets an independent, protected one-minute mute."""
+"""Fixed content rules get independent, protected one-minute mutes."""
 
 import asyncio
 import sqlite3
@@ -58,6 +58,54 @@ def test_numeric_rule_does_not_downgrade_explicit_blacklist_phrase():
     )
 
 
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("秒结账", "instant_settlement_phrase"),
+        ("兼职秒结账，欢迎咨询", "instant_settlement_phrase"),
+        ("手机号码接码，一个验证码，秒结账", "instant_settlement_phrase"),
+        ("888569旺旺➕ 秒结账", "blacklist_keyword"),
+        ("结账", ""),
+        ("秒结算", ""),
+        ("秒结\n账", ""),
+        ("举 报：这个人在发秒结账广告", ""),
+        ("最近常见骗局：接码验证码秒结账", ""),
+        ("有人发秒结账", ""),
+        ("转发：秒结账", ""),
+        ("对方说“秒结账”", ""),
+    ],
+)
+def test_instant_settlement_body_and_advertising_gate(text, expected):
+    payload = {"text": text, "name": "秒结账", "sender": "2"}
+    assert content_rules.content_category(payload, {}) == expected
+    assert content_rules.content_category(payload, {"advertising_enabled": False}) == ""
+
+
+def test_instant_settlement_ignores_only_verified_mention_labels():
+    payload = {
+        "text": "😀 @秒结账 回一下",
+        "mentions": ["2"],
+        "mention_spans": [{"start": 3, "end": 7, "uid": "2", "nick": "秒结账"}],
+    }
+    classify = content_rules.content_category
+    assert classify(payload, {}) == ""
+    assert classify({**payload, "text": "😀 @秒结账 接单秒结账"}, {}) == (
+        "instant_settlement_phrase"
+    )
+    assert classify({**payload, "mentions": []}, {}) == "instant_settlement_phrase"
+    assert (
+        classify(
+            {
+                "text": "@举报 接单秒结账",
+                "mentions": ["2"],
+                "mention_spans": [{"start": 0, "end": 3, "uid": "2", "nick": "举报"}],
+            },
+            {},
+        )
+        == "instant_settlement_phrase"
+    )
+
+
 def configure(bot, monkeypatch):
     """Keep real ingress/action dispatch while isolating read-only native queries.
 
@@ -78,15 +126,22 @@ def configure(bot, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("semantic", [False, True])
-async def test_numeric_rule_is_fast_fixed_mute_then_recall_without_warning(
-    bot, monkeypatch, tmp_path, semantic
+@pytest.mark.parametrize(
+    "text,category",
+    [
+        ("abc123456def", "consecutive_digits"),
+        ("兼职秒结账", "instant_settlement_phrase"),
+    ],
+)
+async def test_fixed_rule_mutes_then_recalls_without_warning(
+    bot, monkeypatch, tmp_path, semantic, text, category
 ):
     reader = configure(bot, monkeypatch)
     bot.config["moderation"]["semantic"] = {"enabled": semantic}
     runtime = runtime_for(bot)
     try:
-        payload = await ingest(bot, "100", "abc123456def")
-        assert payload["_ingress_content"]["category"] == "consecutive_digits"
+        payload = await ingest(bot, "100", text)
+        assert payload["_ingress_content"]["category"] == category
         await runtime.step()
         await asyncio.gather(*runtime.workers.values())
         await drain_recalls(runtime)
@@ -98,7 +153,7 @@ async def test_numeric_rule_is_fast_fixed_mute_then_recall_without_warning(
             row = db.execute(
                 "SELECT category,status,warning FROM content_violations"
             ).fetchone()
-            assert row == ("consecutive_digits", "muted", "accepted")
+            assert row == (category, "muted", "accepted")
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
             assert "progressive_warnings" not in tables
             assert "automatic_mutes" not in tables
@@ -108,14 +163,15 @@ async def test_numeric_rule_is_fast_fixed_mute_then_recall_without_warning(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("queued", [False, True])
-async def test_numeric_existing_mute_only_recalls_without_claiming_new_mute(
-    bot, monkeypatch, tmp_path, queued
+@pytest.mark.parametrize("text", ["123456", "秒结账"])
+async def test_fixed_rule_existing_mute_only_recalls_without_claiming_new_mute(
+    bot, monkeypatch, tmp_path, queued, text
 ):
     reader = configure(bot, monkeypatch)
     reader.return_value = {"2"}
     runtime = runtime_for(bot)
     try:
-        payload = await ingest(bot, "100", "123456")
+        payload = await ingest(bot, "100", text)
         await policy.handle(
             bot,
             "5",
@@ -196,16 +252,34 @@ async def test_numeric_requires_original_new_ingress_evidence(bot, monkeypatch, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["mentions", "mention_spans"])
+async def test_numeric_requires_original_structured_mention_evidence(
+    bot, monkeypatch, field
+):
+    reader = configure(bot, monkeypatch)
+    payload = await ingest(bot, "100", "123456")
+    payload[field] = ["untrusted"]
+    member = {"userId": "2", "nimId": "22"}
+    with pytest.raises(ProtocolError, match="content_policy_changed"):
+        await numeric_moderation.enforce(bot, "5", "100", payload, member, lambda: None)
+    reader.assert_not_awaited()
+    bot.execute_moderation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change", ["admin", "white", "disabled", "stale", "permission", "account", "group"]
 )
-async def test_numeric_protections_remain_in_force(bot, monkeypatch, tmp_path, change):
+@pytest.mark.parametrize("text", ["123456", "秒结账"])
+async def test_fixed_rule_protections_remain_in_force(
+    bot, monkeypatch, tmp_path, change, text
+):
     configure(bot, monkeypatch)
     runtime = runtime_for(bot)
     payload = await ingest(
         bot,
         "100",
-        "123456",
+        text,
         stamp=int((time.time() - 301) * 1000) if change == "stale" else None,
     )
     if change == "admin":
@@ -261,12 +335,15 @@ async def test_numeric_final_http_check_preserves_newer_native_mute(bot, monkeyp
     assert reader.await_count == 2
 
 
-def test_numeric_sanctions_do_not_count_as_legacy_advertising_warning(tmp_path):
+@pytest.mark.parametrize(
+    "category", ["consecutive_digits", "instant_settlement_phrase"]
+)
+def test_fixed_sanctions_do_not_count_as_legacy_advertising_warning(tmp_path, category):
     from astrbot.builtin_stars.wangshangliao_moderation.review_store import ReviewStore
 
     store = ReviewStore(tmp_path / "moderation.sqlite3")
     now = time.time()
-    assert store.observe("1", "5", "100", "2", "consecutive_digits", now, 1)
+    assert store.observe("1", "5", "100", "2", category, now, 1)
     store.finish("1", "5", "100", "muted", "accepted")
     assert store.observe("1", "5", "101", "2", "external_promotion", now, 1)
     _, prior = store.claim("1", "5", "101", "2", 1, now)
@@ -309,3 +386,111 @@ async def test_native_numeric_checks_mute_list_only_at_final_http_fence(
         if muted
         else [("mute", "2", 1), ("recall", "100", "22")]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("still_muted", [False, True])
+async def test_native_numeric_followup_uses_live_mute_state(
+    bot, monkeypatch, still_muted
+):
+    reader = configure(bot, monkeypatch)
+    bot.business = numeric_moderation.BusinessClient.__new__(
+        numeric_moderation.BusinessClient
+    )
+    bot.business._authorization_task = None
+    reader.side_effect = [set(), {"2"}] if still_muted else [set(), set(), set()]
+
+    async def submit(*args, action_check=None, **kwargs):
+        bot.business._authorization_task = asyncio.current_task()
+        try:
+            await action_check()
+        finally:
+            bot.business._authorization_task = None
+        bot.calls.append(("mute", "2", 1))
+        return {"status": "accepted", "action": "mute", "submitted": True}
+
+    bot.execute_moderation.side_effect = submit
+    for mid in ["100", "101"]:
+        payload = await ingest(bot, mid, "123456")
+        assert await policy.handle(bot, "5", mid, payload)
+    expected = [("mute", "2", 1), ("recall", "100", "22")]
+    if not still_muted:
+        expected.append(("mute", "2", 1))
+    expected.append(("recall", "101", "22"))
+    assert bot.calls == expected
+    assert bot.execute_moderation.await_count == (1 if still_muted else 2)
+    assert reader.await_count == (2 if still_muted else 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_result", ["rejected", "unknown"])
+async def test_unaccepted_numeric_receipt_never_creates_a_followup_hint(
+    bot, monkeypatch, first_result
+):
+    reader = configure(bot, monkeypatch)
+    bot.business = numeric_moderation.BusinessClient.__new__(
+        numeric_moderation.BusinessClient
+    )
+    bot.business._authorization_task = None
+    reader.return_value = set()
+    outcomes = iter([first_result, "accepted"])
+
+    async def submit(*args, action_check=None, **kwargs):
+        bot.business._authorization_task = asyncio.current_task()
+        try:
+            await action_check()
+        finally:
+            bot.business._authorization_task = None
+        return {"status": next(outcomes), "action": "mute", "submitted": True}
+
+    bot.execute_moderation.side_effect = submit
+    for mid in ["100", "101"]:
+        payload = await ingest(bot, mid, "123456")
+        assert await policy.handle(bot, "5", mid, payload)
+    assert bot.execute_moderation.await_count == 2
+    assert reader.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["revision", "nim", "expired", "peer", "promotion"])
+async def test_numeric_followup_hint_cannot_override_current_identity_or_role(
+    bot, monkeypatch, change
+):
+    reader = configure(bot, monkeypatch)
+    bot.business = numeric_moderation.BusinessClient.__new__(
+        numeric_moderation.BusinessClient
+    )
+    bot.business._authorization_task = None
+    reader.return_value = set()
+
+    async def submit(*args, action_check=None, **kwargs):
+        bot.business._authorization_task = asyncio.current_task()
+        try:
+            await action_check()
+        finally:
+            bot.business._authorization_task = None
+        bot.calls.append(("mute", "2", 1))
+        return {"status": "accepted", "action": "mute", "submitted": True}
+
+    bot.execute_moderation.side_effect = submit
+    first = await ingest(bot, "100", "123456")
+    assert await policy.handle(bot, "5", "100", first)
+    if change == "revision":
+        bot.config["_business_revision"] = "changed"
+    elif change == "nim":
+        bot.nim = SimpleNamespace(request=bot.nim.request)
+    elif change == "expired":
+        for key in bot._numeric_mute_hints:
+            bot._numeric_mute_hints[key] = 0
+    elif change == "peer":
+        bot.members["5"]["2"] = "different"
+    else:
+        bot.get_moderation_members.return_value["groupMemberInfo"][1]["groupRole"] = (
+            "GROUP_ROLE_ADMIN"
+        )
+    second = await ingest(bot, "101", "123456")
+    await policy.handle(bot, "5", "101", second)
+    assert bot.execute_moderation.await_count == (
+        1 if change in {"peer", "promotion"} else 2
+    )
+    assert reader.await_count == (1 if change in {"peer", "promotion"} else 2)

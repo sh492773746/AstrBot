@@ -505,12 +505,14 @@ def test_private_test_scopes_are_not_constructible(bot, scope):
 
 def test_group_test_window_retains_shared_budgets_but_no_private_admission(bot):
     sender = SimpleNamespace(account="2", nim_account="9002", stopping=asyncio.Event())
-    window = Window(bot, sender, ["5"], ["group_ai"], [], 60, 2)
+    with pytest.raises(wire.ProtocolError, match="test_window_arguments"):
+        Window(bot, sender, ["5"], ["group_ai"], [], 60, 2)
+    window = Window(bot, sender, ["5"], ["group_commands"], [], 60, 2)
     bot.test_window = window
-    payload = {"sender": "2", "text": "hello", "mentions": ["9001"]}
+    payload = {"sender": "2", "text": "排名", "mentions": ["9001"]}
     assert window.admit(PRIVATE, "private", payload) == ""
     assert not window.reply(PRIVATE, "private", "operation")
-    assert window.admit("5", "group", payload) == "group_ai"
+    assert window.admit("5", "group", payload) == "group_commands"
     assert window.reply("5", "group", "operation")
     assert window.reply("5", "group", "operation")
     assert not window.reply("5", "group", "other-operation")

@@ -11,6 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from astrbot.api import logger
 from astrbot.core.platform.sources.wangshangliao.actions import ActionRequest
+from astrbot.core.platform.sources.wangshangliao.database import account_guard
+from astrbot.core.platform.sources.wangshangliao.directory import member_account_ids
 from astrbot.core.platform.sources.wangshangliao.event import is_managed_account
 from astrbot.core.platform.sources.wangshangliao.group_scope import group_revision
 from astrbot.core.platform.sources.wangshangliao.policy import authorize_action
@@ -24,6 +26,9 @@ MAX_MESSAGES = 500
 MAX_SELECTION_BYTES = 16 * 1024 * 1024
 PACE_SECONDS = 3.0
 PACE_JITTER_SECONDS = 2.0
+FAST_RECALL_GAPS = 9
+FAST_PACE_SECONDS = 1.0
+FAST_JITTER_SECONDS = 0.5
 
 
 class Scope(BaseModel):
@@ -731,9 +736,15 @@ class MessageRecalls:
             query = request.query.strip().casefold()
             if not query:
                 raise OpenError("recall_member_required")
+            numbers = member_account_ids(roster.values())
+            exact = {uid for uid, number in numbers.items() if number == query}
             historical = await self.historical_members(adapter, group, query)
             guard()
             rows = {**historical, **roster}
+            if query in rows:
+                exact.add(query)
+            if exact:
+                rows = {uid: rows[uid] for uid in sorted(exact)}
             peers = {str(row.get("nimId", "")) for row in roster.values()}
             return {
                 "version": tenant["version"],
@@ -741,6 +752,7 @@ class MessageRecalls:
                     {
                         "id": uid,
                         "name": member_name(row),
+                        **({"account_id": numbers[uid]} if uid in numbers else {}),
                         "departed": row.get("departed", False),
                     }
                     for uid, row in rows.items()
@@ -751,7 +763,7 @@ class MessageRecalls:
                     )
                     and uid != account
                     and not is_managed_account(uid)
-                    and (uid == query or query in member_name(row).casefold())
+                    and (uid in exact or query in member_name(row).casefold())
                 ][:30],
             }
         if request.operation == "preview":
@@ -1068,19 +1080,50 @@ class MessageRecalls:
                 ):
                     raise OpenError("operation_revoked")
 
+            shared_directory = (
+                getattr(adapter, "supports_recall_directory_check", False) is True
+            )
+            native_guard = account_guard(adapter)
+
+            async def check_directory(directory):
+                """Apply the job's membership fence to this message's native read.
+
+                Args:
+                    directory: Newly fetched complete directory for this recall.
+                """
+                guard()
+                native_guard()
+                await self.service.publish_roster(
+                    adapter, group, directory, manifest["tenant"], native_guard
+                )
+                guard()
+
+            sent = 0
+            next_at = self.next_send_at.get(adapter.account, 0)
             for item in manifest["messages"]:
-                delay = self.next_send_at.get(adapter.account, 0) - time.monotonic()
-                if delay > 0:
-                    await asyncio.sleep(delay)
                 if job in self.cancelled:
                     state = "cancelled"
                     break
                 guard()
                 if adapter.ledger is not ledger:
                     raise OpenError("operation_revoked")
-                await self.service.roster(adapter, group)
-                guard()
                 mid = item["id"]
+                receipt = await self.receipt(adapter, group, mid)
+                if receipt in {"accepted", "verified"}:
+                    results[mid] = "skipped"
+                    continue
+                if receipt:
+                    raise OpenError("recall_previous_unconfirmed")
+                delay = next_at - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                if job in self.cancelled:
+                    state = "cancelled"
+                    break
+                guard()
+                if not shared_directory:
+                    await self.service.roster(adapter, group)
+                    guard()
 
                 async def authorize():
                     guard()
@@ -1125,6 +1168,9 @@ class MessageRecalls:
                                 expected_nim=manifest["peer"],
                                 message=mid,
                                 recall_departed=manifest.get("departed", False),
+                                recall_directory_check=(
+                                    check_directory if shared_directory else None
+                                ),
                             ),
                             authorize=authorize,
                         )
@@ -1141,14 +1187,28 @@ class MessageRecalls:
                             timeout=30,
                         )
                     finally:
-                        # Pace from the receipt, including uncertain failures.
-                        self.next_send_at[adapter.account] = (
-                            time.monotonic()
+                        # Always leave a normal gap for the next job, even if
+                        # this one fails, is cancelled or skips its last items.
+                        finished = time.monotonic()
+                        next_at = self.next_send_at[adapter.account] = (
+                            finished
                             + PACE_SECONDS
                             + secrets.randbelow(round(PACE_JITTER_SECONDS * 1000) + 1)
                             / 1000
                         )
                     status = result.get("status", "unknown")
+                    sent += 1
+                    if (
+                        delegated_authorize is not None
+                        and sent <= FAST_RECALL_GAPS
+                        and status in {"accepted", "verified"}
+                    ):
+                        next_at = (
+                            finished
+                            + FAST_PACE_SECONDS
+                            + secrets.randbelow(round(FAST_JITTER_SECONDS * 1000) + 1)
+                            / 1000
+                        )
                     results[mid] = (
                         status
                         if status in {"accepted", "verified", "rejected"}

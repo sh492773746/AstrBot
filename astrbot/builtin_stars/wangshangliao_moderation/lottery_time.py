@@ -10,6 +10,15 @@ MAX_SCHEDULE_DAYS = 30
 START_GRACE_SECONDS = 60
 
 
+def settlement_text(deadline, completed=None):
+    """Describe the ledger marker, not a transfer of funds."""
+    if completed is not None:
+        actual = datetime.fromtimestamp(completed, BEIJING)
+        return f"本期领奖登记已结束（北京时间 {actual:%m月%d日 %H:%M:%S}）。"
+    expected = datetime.fromtimestamp(deadline, BEIJING)
+    return f"领奖登记截止时间：北京时间 {expected:%m月%d日 %H:%M:%S}。"
+
+
 def parse_start_at(value, *, future=False):
     """Parse an optional exact Beijing calendar minute.
 
@@ -38,6 +47,55 @@ def parse_start_at(value, *, future=False):
     if future and not now < result <= now + MAX_SCHEDULE_DAYS * 86400:
         raise ValueError("开始时间须晚于现在，且在未来30天内（北京时间）")
     return result
+
+
+def parse_draw_at(value):
+    """Read a Beijing calendar deadline without interpreting the host timezone.
+
+    Args:
+        value: YYYY-MM-DDTHH:mm[:ss], or empty for a non-calendar draw.
+
+    Returns:
+        Exact Unix seconds or zero for a non-calendar draw.
+
+    Raises:
+        ValueError: For a malformed or nonexistent date or time.
+    """
+    if value == "":
+        return 0
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(:[0-9]{2})?", value
+    ):
+        raise ValueError("请选择开奖日期和时间（北京时间，精确到秒）")
+    try:
+        stamp = datetime.fromisoformat(value).replace(tzinfo=BEIJING)
+        return int(stamp.timestamp())
+    except (ValueError, OverflowError, OSError):
+        raise ValueError("开奖日期或时间无效") from None
+
+
+def validate_draw_time(deadline, starts, draw_on_full):
+    """Check a calendar deadline both when saving and when publishing.
+
+    Args:
+        deadline: Calendar draw timestamp, or zero for a non-calendar draw.
+        starts: Scheduled start timestamp, or zero for immediate publication.
+        draw_on_full: Whether enrollment capacity triggers the draw.
+
+    Raises:
+        ValueError: For conflicting triggers or an invalid registration window.
+    """
+    if not deadline:
+        return
+    if draw_on_full:
+        raise ValueError("报满开奖不能同时设置固定开奖时间")
+    now = time.time()
+    if deadline <= now:
+        raise ValueError("开奖时间已过，请重新选择开奖日期和时间")
+    if deadline <= starts:
+        raise ValueError("开奖时间须晚于开始时间（北京时间）")
+    if deadline > (starts or now) + 7 * 86400:
+        raise ValueError("开奖时间须在报名开始后7天内")
 
 
 def beijing_time(stamp):

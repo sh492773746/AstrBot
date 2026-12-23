@@ -52,7 +52,7 @@ async def scope(setup, tmp_path, monkeypatch):
     value, _, event = setup
     rows = copy.deepcopy(value.roster.return_value)
 
-    async def roster(adapter, group):
+    async def roster(adapter, group, *, background=False):
         current = copy.deepcopy(rows)
         value.member_evidence[(str(adapter.account), group)] = current
         return current
@@ -352,9 +352,10 @@ async def test_unknown_dashboard_read_reports_current_state_without_rewriting_re
     elif state == "identity_changed":
         rows["3"]["nimId"] = "999"
 
-    async def read_mutes(adapter, group, *, authorize, expected_members):
+    async def read_mutes(adapter, group, *, authorize, expected_members, directory):
         assert adapter is event.platform and group == "5"
         assert expected_members == {"3": "903"}
+        assert directory == {"complete": True, "groupMemberInfo": list(rows.values())}
         authorize()
         if state == "timeout":
             raise TimeoutError("secret")
@@ -412,9 +413,9 @@ async def test_unknown_dashboard_read_reports_current_state_without_rewriting_re
 @pytest.mark.parametrize(
     "error,fragment",
     [
-        ("blacklist_member_unavailable", "完整成员目录中已无此人，可能已经退群"),
-        ("business_rejected", "平台响应异常，不能据此认定成员已退群"),
-        ("transport_timeout", "请求超时，不能据此认定成员已退群或禁言失败"),
+        ("blacklist_member_unavailable", ""),
+        ("business_rejected", "平台响应异常，"),
+        ("transport_timeout", "请求超时，"),
     ],
 )
 async def test_direct_unknown_command_preserves_specific_feedback(
@@ -429,8 +430,8 @@ async def test_direct_unknown_command_preserves_specific_feedback(
         "provider_code": -1,
     }
     reply = await value.member_blacklist.command(event, "黑名单")
-    assert "禁言结果待核对" in reply and fragment in reply
-    assert "平台代码：-1" in reply
+    assert reply == f"已拉黑：Target。{fragment}禁言结果待核对，未自动重试。"
+    assert "已退群" not in reply
     assert "已核实禁言" not in reply and "平台已受理禁言" not in reply
     event.platform.execute_action.assert_awaited_once()
 
@@ -565,9 +566,7 @@ async def test_direct_mute_uses_current_duration_and_complete_receipt(scope, min
 
     event.platform.execute_action.side_effect = execute
     reply = await value.member_blacklist.command(event, "黑名单")
-    assert reply.startswith("已将Target拉入黑名单。\n")
-    assert f"平台已受理禁言{minutes}分钟" in reply
-    assert "实际到期时间以平台为准" in reply
+    assert reply == f"已拉黑：Target。平台已受理禁言{minutes}分钟。"
     with store._transaction() as db:
         row = db.execute(
             "SELECT trigger,join_id,action,minutes,status,finished FROM blacklist_intents"
@@ -679,11 +678,11 @@ async def test_bound_bot_admin_blacklist_runs_through_public_event_handler(
     assert adapter.execute_action.call_args.args[0].action == "mute"
     adapter.send_reply_text.assert_awaited_once()
     reply = adapter.send_reply_text.call_args.args[2]
-    assert "已将Target (current)拉入黑名单。\n" in reply
+    assert "已拉黑：Target (current)。" in reply
     assert {
         "accepted": "平台已受理禁言",
         "unknown": "禁言结果待核对",
-        "rejected": "本次禁言被拒绝",
+        "rejected": "未提交禁言",
     }[outcome] in reply
     if outcome != "accepted":
         assert "平台已受理禁言" not in reply
@@ -779,7 +778,7 @@ async def test_remove_alias_uses_verified_target_and_cleans_admin_command(
     assert not muted
     adapter.send_reply_text.assert_awaited_once()
     reply = adapter.send_reply_text.call_args.args[2]
-    assert "已移出本群黑名单：Target。" in reply
+    assert "已移出黑名单：Target。" in reply
     assert "已解除禁言，恢复发言。" in reply
     assert adapter.send_reply_text.call_args.kwargs["auto_recall"] is True
     async with adapter.ledger.db.execute(
@@ -800,20 +799,22 @@ async def test_release_already_unmuted_is_verified_without_submitting(
     mention(event, text=command)
     reply = await value.member_blacklist.command(event, recognize_command(command))
     assert not store.read("1", "5")[1]
-    assert "已核实当前未被禁言，无需重复解禁" in reply
+    assert "当前未禁言，无需解禁" in reply
     event.platform.execute_action.assert_not_awaited()
+    event.platform.business.request.assert_not_awaited()
+    event.platform.nim.get_team_muted_members.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outcome,expected",
     [
-        ("rejected", "本次解禁未成功"),
+        ("rejected", "解禁未完成"),
         ("unknown", "解禁结果待核对，未自动重试"),
-        ("accepted", "平台已受理解禁，但尚未核实恢复发言"),
-        ("verified", "平台返回解禁完成，但尚未核实恢复发言"),
+        ("accepted", "平台已受理解禁，待核实"),
+        ("verified", "平台已受理解禁，待核实"),
         ("timeout", "解禁结果待核对，未自动重试"),
-        ("verify_failed", "平台已受理解禁，但尚未核实恢复发言"),
+        ("verify_failed", "平台已受理解禁，待核实"),
     ],
 )
 async def test_release_reports_partial_failure_without_claiming_restored_speech(
@@ -833,7 +834,7 @@ async def test_release_reports_partial_failure_without_claiming_restored_speech(
     adapter.execute_action.side_effect = execute
     reply = await value.member_blacklist.command(event, "移除黑名单 @Target")
     assert not store.read("1", "5")[1]
-    assert "已移出本群黑名单：Target。" in reply
+    assert "已移出黑名单：Target。" in reply
     assert expected in reply
     assert "已解除禁言，恢复发言" not in reply
     adapter.execute_action.assert_awaited_once()
@@ -845,8 +846,8 @@ async def test_release_unavailable_directory_does_not_guess_or_submit(release_sc
     event.platform.nim.get_team_muted_members.side_effect = ProtocolError("offline")
     reply = await value.member_blacklist.command(event, "移除黑名单 @Target")
     assert not store.read("1", "5")[1]
-    assert "已移出本群黑名单：Target。" in reply
-    assert "本次解禁未成功" in reply
+    assert "已移出黑名单：Target。" in reply
+    assert "解禁未完成" in reply
     event.platform.execute_action.assert_not_awaited()
 
 
@@ -965,8 +966,8 @@ async def test_direct_command_unknown_never_retries_or_claims_success(scope, out
 
     event.platform.execute_action.side_effect = execute
     reply = await value.member_blacklist.command(event, "黑名单")
-    assert reply.startswith("已将Target拉入黑名单。\n") and "平台已受理" not in reply
-    assert ("被拒绝" if outcome == "rejected" else "待核对") in reply
+    assert reply.startswith("已拉黑：Target。") and "平台已受理" not in reply
+    assert ("未提交" if outcome == "rejected" else "待核对") in reply
     await direct(value, event)
     if outcome != "rejected":
         event.message_obj.message_id = "another-command"
@@ -998,6 +999,10 @@ async def test_direct_mute_rechecks_authority_after_reservation(scope, fault):
             rows["3"]["groupRole"] = "GROUP_ROLE_ADMIN"
         else:
             value.settings["paused"] = True
+        if fault in {"manager", "target"}:
+            await request.blacklist_command_check(
+                {"groupMemberInfo": list(rows.values())}
+            )
         await authorize()
         blacklist.authorize_intent(
             request.instance,
@@ -1015,7 +1020,8 @@ async def test_direct_mute_rechecks_authority_after_reservation(scope, fault):
     event.platform.execute_action.side_effect = execute
     result = await direct(value, event)
     assert not submitted
-    assert result["enforcement"]["status"] == "unknown"
+    assert result["enforcement"]["status"] == "rejected"
+    assert result["enforcement"]["submitted"] is False
 
 
 @pytest.mark.asyncio
@@ -1048,6 +1054,27 @@ async def test_reply_reference_must_be_same_group_and_agree_with_mentions(
     with pytest.raises(OpenError):
         await direct(value, event)
     assert not store.read("1", "5")[1]
+
+
+@pytest.mark.asyncio
+async def test_blacklist_number_search_and_confirmation_stay_bound_to_uid(scope):
+    value, event, rows, _ = scope
+    rows["3"].update(userId="3", accountId="7654321")
+    args = {
+        "actor": "dashboard/fixture",
+        "session": ("dashboard", "fixture", "5"),
+        "event": None,
+        "tenant_version": value.tenants[("1", "5")]["version"],
+    }
+    searched = await value.member_blacklist.run(
+        event.platform, "5", "search", mode="add", query="7654321", **args
+    )
+    assert searched["members"] == [{"id": "3", "name": "Target", "account_id": "7654321"}]
+    preview = await value.member_blacklist.run(
+        event.platform, "5", "preview", selection=searched["selection"], index=1, **args
+    )
+    assert preview["member"] == searched["members"][0]
+    event.platform.execute_action.assert_not_awaited()
 
 
 @pytest.mark.asyncio

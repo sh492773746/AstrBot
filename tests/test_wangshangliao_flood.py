@@ -48,6 +48,11 @@ async def drain_recalls(runtime):
 
 @pytest_asyncio.fixture
 async def fresh_bot(tmp_path, monkeypatch):
+    from astrbot.builtin_stars.wangshangliao_moderation import numeric_moderation
+
+    monkeypatch.setattr(
+        numeric_moderation, "muted_member_ids", AsyncMock(return_value=set())
+    )
     for module in (automatic, content_rules):
         monkeypatch.setattr(module, "instance_dir", lambda _: tmp_path)
     ledger = Ledger(tmp_path / "messages.sqlite3")
@@ -74,6 +79,8 @@ async def fresh_bot(tmp_path, monkeypatch):
         groups={"5": "55"},
         stopping=asyncio.Event(),
         connection_state="online",
+        business=SimpleNamespace(),
+        nim_account="11",
         send_lock=asyncio.Lock(),
         diagnostics=SimpleNamespace(emit=Mock()),
         nim=SimpleNamespace(request=AsyncMock()),
@@ -342,7 +349,7 @@ async def test_concurrent_ledger_close_detaches_once_before_awaiting_io(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["image", "video", "forward"])
+@pytest.mark.parametrize("kind", ["image", "video", "forward", "voice"])
 @pytest.mark.parametrize("flood_enabled", [False, True])
 @pytest.mark.parametrize("integrated", [False, True])
 async def test_single_media_never_becomes_a_violation(
@@ -421,7 +428,7 @@ async def test_flood_worker_does_not_punish_single_media(bot, kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["image", "video", "forward"])
+@pytest.mark.parametrize("kind", ["image", "video", "forward", "voice"])
 async def test_flood_worker_still_punishes_a_real_media_burst(bot, kind):
     for n in range(5):
         await ingest(bot, str(800 + n), "", kind=kind)
@@ -545,6 +552,9 @@ async def test_restricted_media_worker_counts_flood_after_individual_recalls(
             ("mute", "2", 1),
             ("recall", "804", "22"),
         ]
+        assert bot.calls.index(("mute", "2", 1)) < bot.calls.index(
+            ("recall", "804", "22")
+        )
     finally:
         await runtime.close()
 
@@ -611,6 +621,91 @@ async def test_images_and_mixed_messages_mute_first_then_recall_all(bot, mixed):
     assert bot.calls == [("mute", "2", 1)] + [
         ("recall", str(900 + n), "22") for n in range(5)
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offsets", [(0, 2, 5, 8, 10), (0, 4, 8, 12, 16, 20, 24, 30)])
+async def test_image_window_mutes_before_recall_and_skips_interleaved_text(
+    fresh_bot, monkeypatch, offsets
+):
+    bot = fresh_bot
+    start = int(time.time()) - 32
+    ids = []
+    for index, offset in enumerate(offsets):
+        monkeypatch.setattr(time, "time", lambda t=start + offset: t)
+        if index == 1:
+            await ingest(bot, "900", "ordinary text")
+        mid = str(100 + index)
+        ids.append(mid)
+        envelope = await ingest(bot, mid, "", kind="sticker" if index % 2 else "image")
+        if index < len(offsets) - 1:
+            assert not await handle(bot, mid, envelope)
+    assert await handle(bot, mid, envelope)
+    assert bot.calls == [("mute", "2", 1)] + [("recall", m, "22") for m in ids]
+    await handle(bot, mid, envelope)
+    assert len(bot.calls) == len(ids) + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [True, False])
+async def test_image_windows_overlap_after_mixed_warning(
+    fresh_bot, existing, monkeypatch
+):
+    from astrbot.builtin_stars.wangshangliao_moderation import numeric_moderation
+
+    bot = fresh_bot
+    reader = AsyncMock(return_value={"2"} if existing else set())
+    monkeypatch.setattr(numeric_moderation, "muted_member_ids", reader)
+    for n in range(10):
+        mid = str(300 + n)
+        payload = await ingest(
+            bot, mid, "hello" if n == 0 else "", kind=None if n == 0 else "image"
+        )
+        await handle(bot, mid, payload)
+    assert [call for call in bot.calls if call[0] == "mute"] == (
+        [] if existing else [("mute", "2", 1)]
+    )
+    assert reader.await_count == 1
+    assert sorted(call[1] for call in bot.calls if call[0] == "recall") == [
+        str(300 + n) for n in range(10)
+    ]
+    with sqlite3.connect(bot.ledger.path.with_name("moderation.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM progressive_warnings").fetchone() == (
+            1,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["admin", "whitelist", "tampered", "disabled", "raid"]
+)
+async def test_image_burst_requires_live_nonexempt_evidence(
+    fresh_bot, monkeypatch, change
+):
+    from astrbot.builtin_stars.wangshangliao_moderation import member_exemptions
+
+    bot = fresh_bot
+    if change == "disabled":
+        bot.config["moderation"]["flood_enabled"] = False
+    if change == "raid":
+        bot.config["moderation"]["raid_defense_enabled"] = True
+    for n in range(5):
+        envelope = await ingest(bot, str(100 + n), "", kind="image")
+    if change == "admin":
+        bot.get_moderation_members.return_value["groupMemberInfo"][1]["groupRole"] = (
+            "GROUP_ROLE_ADMIN"
+        )
+    elif change == "whitelist":
+        monkeypatch.setattr(member_exemptions, "is_exempt", lambda *args: True)
+    elif change == "tampered":
+        await bot.ledger.db.execute(
+            "UPDATE inbox SET payload=json_set(payload,'$.kind','video') WHERE message='101'"
+        )
+        await bot.ledger.db.commit()
+    elif change == "raid":
+        envelope["_ingress_raid"] = {"category": "raid_flood"}
+    await handle(bot, "104", envelope)
+    assert not bot.calls
 
 
 @pytest.mark.asyncio
@@ -892,9 +987,7 @@ async def test_fast_flood_logs_actual_directory_failure_without_completed(bot):
 
 
 @pytest.mark.asyncio
-async def test_recalled_queued_message_does_not_enter_ai_or_customer_processing(
-    bot, monkeypatch
-):
+async def test_recalled_queued_message_does_not_reenter_rules(bot, monkeypatch):
     from astrbot.builtin_stars.wangshangliao_moderation import main
 
     for n in range(5):
@@ -908,8 +1001,7 @@ async def test_recalled_queued_message_does_not_enter_ai_or_customer_processing(
     try:
         await runtime.step()
         await asyncio.gather(*runtime.workers.values())
-        assessment = AsyncMock()
-        monkeypatch.setattr(main, "assess", assessment)
+        monkeypatch.setattr(main, "handle", AsyncMock())
         async with bot.ledger.db.execute(
             "SELECT payload FROM inbox WHERE message='100'"
         ) as cursor:
@@ -927,22 +1019,20 @@ async def test_recalled_queued_message_does_not_enter_ai_or_customer_processing(
         )
         await main.Main._moderate(SimpleNamespace(), event)
         event.stop_event.assert_called_once()
-        assessment.assert_not_awaited()
+        main.handle.assert_not_awaited()
     finally:
         await runtime.close()
 
 
 @pytest.mark.asyncio
-async def test_late_model_result_for_a_recalled_message_is_not_sent(bot):
-    from astrbot.api.message_components import Plain
+@pytest.mark.parametrize("status", ["accepted", "verified", "unknown", "sending"])
+async def test_recall_receipt_prevents_late_dispatch(bot, status):
     from astrbot.builtin_stars.wangshangliao_moderation.main import Main
 
     key = "recall/1/5/100"
     await bot.ledger.reserve(key, "{}")
-    await bot.ledger.finish(key, "accepted", "100")
-    result = SimpleNamespace(
-        chain=[Plain("late model reply")], is_llm_result=lambda: True, use_t2i=Mock()
-    )
+    if status != "sending":
+        await bot.ledger.finish(key, status, "100")
     event = SimpleNamespace(
         platform=bot,
         message_obj=SimpleNamespace(message_id="100"),
@@ -950,32 +1040,28 @@ async def test_late_model_result_for_a_recalled_message_is_not_sent(bot):
         is_private_chat=lambda: False,
         get_group_id=lambda: "5",
         get_sender_id=lambda: "2",
-        get_result=lambda: result,
         stop_event=Mock(),
     )
-    await Main.plain_text_result(None, event)
-    assert not result.chain
+    assert await Main._recall_gate(None, event)
     event.stop_event.assert_called_once()
-    result.use_t2i.assert_not_called()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("decision", ["allow", "review", "skip", "violation"])
-async def test_recalled_message_is_gated_after_inflight_model_review(
-    bot, monkeypatch, decision
+@pytest.mark.parametrize("command", ["", "参与抽奖", "排名", "规则"])
+async def test_recalled_message_is_gated_after_inflight_command_lookup(
+    bot, monkeypatch, command
 ):
     from astrbot.builtin_stars.wangshangliao_moderation import main
 
-    bot.config["moderation"]["semantic"] = {"enabled": True}
     payload = await ingest(bot, "100", "repeat")
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def assess(*_):
+    async def lookup(_):
         entered.set()
         await release.wait()
-        return {"decision": decision}
+        return command
 
-    monkeypatch.setattr(main, "assess", assess)
+    monkeypatch.setattr(main, "handle", AsyncMock())
     event = SimpleNamespace(
         platform=bot,
         message_str="repeat",
@@ -994,9 +1080,12 @@ async def test_recalled_message_is_gated_after_inflight_model_review(
             get_config=lambda _: {"admins_id": []},
         )
     )
-    task = asyncio.create_task(
-        main.Main._moderate(SimpleNamespace(context=None), event)
+    handler = SimpleNamespace(
+        context=None,
+        activities=SimpleNamespace(entry_command=lookup),
+        moderation_command=AsyncMock(),
     )
+    task = asyncio.create_task(main.Main._moderate(handler, event))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         for mid in ("101", "102", "103", "104"):
@@ -1008,6 +1097,8 @@ async def test_recalled_message_is_gated_after_inflight_model_review(
         release.set()
         await task
         event.stop_event.assert_called_once()
+        main.handle.assert_not_awaited()
+        handler.moderation_command.assert_not_awaited()
         assert len([c for c in bot.calls if c[0] == "mute"]) == 1
         assert len([c for c in bot.calls if c[0] == "recall"]) == 5
     finally:
@@ -1017,18 +1108,17 @@ async def test_recalled_message_is_gated_after_inflight_model_review(
 
 
 @pytest.mark.asyncio
-async def test_recalled_message_is_gated_after_customer_slot_wait(bot, monkeypatch):
+async def test_recalled_message_is_gated_after_waiting_for_dispatch(bot, monkeypatch):
     from astrbot.builtin_stars.wangshangliao_moderation import main
 
-    bot.config["moderation"]["semantic"] = {"enabled": True}
     payload = await ingest(bot, "100", "repeat")
     entered, release = asyncio.Event(), asyncio.Event()
-    monkeypatch.setattr(main, "assess", AsyncMock(return_value={"decision": "allow"}))
+    monkeypatch.setattr(main, "handle", AsyncMock())
 
-    async def customer(_):
+    async def wait_for_dispatch():
         entered.set()
         await release.wait()
-        return True
+        await main.Main.moderate(SimpleNamespace(context=None), event)
 
     event = SimpleNamespace(
         platform=bot,
@@ -1041,20 +1131,17 @@ async def test_recalled_message_is_gated_after_customer_slot_wait(bot, monkeypat
         get_group_id=lambda: "5",
         get_sender_id=lambda: "2",
         stop_event=Mock(),
-        is_stopped=lambda: False,
         eligible=True,
         processing_completion=asyncio.get_running_loop().create_future(),
     )
+    event.is_stopped = lambda: event.stop_event.called
     runtime = FloodRuntime(
         SimpleNamespace(
             platform_manager=SimpleNamespace(platform_insts=[bot]),
             get_config=lambda _: {"admins_id": []},
         )
     )
-    handler = SimpleNamespace(
-        context=None, ai_runtime=SimpleNamespace(customer=customer)
-    )
-    task = asyncio.create_task(main.Main.moderate(handler, event))
+    task = asyncio.create_task(wait_for_dispatch())
     try:
         await asyncio.wait_for(entered.wait(), 1)
         for mid in ("101", "102", "103", "104"):
@@ -1064,6 +1151,7 @@ async def test_recalled_message_is_gated_after_customer_slot_wait(bot, monkeypat
         release.set()
         await task
         event.stop_event.assert_called_once()
+        main.handle.assert_not_awaited()
     finally:
         task.cancel()
         event.processing_completion.cancel()

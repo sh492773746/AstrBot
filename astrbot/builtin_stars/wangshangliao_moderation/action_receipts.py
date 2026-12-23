@@ -3,7 +3,9 @@
 import asyncio
 import json
 import sqlite3
+import time
 
+from astrbot.core.platform.sources.wangshangliao.business import BusinessClient
 from astrbot.core.platform.sources.wangshangliao.database import AsyncDatabase
 from astrbot.core.platform.sources.wangshangliao.diagnostics import ERROR_LABELS
 from astrbot.core.platform.sources.wangshangliao.group_scope import (
@@ -64,8 +66,24 @@ class ModerationActions(GroupAdapter):
         store = review_store(self, path)
         result, failure = {}, None
         error = ""
+        coverage = None
+        if request.action == "mute" and request.operation.startswith(
+            ("progressive/", "flood/")
+        ):
+            from .numeric_moderation import hint_key_for, remember_mute
+
+            sender = str(request.member)
+            peer = self.members.get(group, {}).get(sender)
+            if peer and isinstance(getattr(self, "business", None), BusinessClient):
+                coverage = hint_key_for(self, group, sender, peer)
         try:
             result = await self.adapter.execute_action(request, authorize=authorize)
+            if (
+                coverage
+                and result.get("submitted") is True
+                and result.get("status") in {"accepted", "verified"}
+            ):
+                remember_mute(self, coverage, time.time())
             return result
         except BaseException as exc:
             failure = exc

@@ -26,7 +26,6 @@ class TestWindow:
             or not set(scopes)
             <= {
                 "group_commands",
-                "group_ai",
                 "group_rules",
             }
             or not isinstance(keywords, list)
@@ -120,18 +119,9 @@ class TestWindow:
         command = bool(runtime.recognize(text)) or self.lottery_command(group, text)
         scope = "group_commands"
         if not command:
-            if (
-                "group_ai" in self.scopes
-                and str(getattr(self.receiver, "nim_account", ""))
-                in payload.get("mentions", [])
-                and text
-                and not text.startswith("/")
-            ):
-                scope = "group_ai"
-            else:
-                scope = "group_rules"
-                if not any(w in text for w in self.keywords):
-                    return ""
+            scope = "group_rules"
+            if not any(w in text for w in self.keywords):
+                return ""
         if scope not in self.scopes:
             return ""
         self.remaining -= 1
@@ -189,7 +179,7 @@ class TestWindow:
                 key in self.replies
                 and (operation is None or self.replies[key] != operation)
             )
-            or self.accepted.get(key) not in {"group_commands", "group_ai"}
+            or self.accepted.get(key) != "group_commands"
         ):
             return False
         self.replies[key] = operation

@@ -170,8 +170,8 @@ onBeforeUnmount(() => { sequence++; taskSequence++; });
       <label>{{ t("有效秒数", "Seconds") }}<input v-model.number="form.developer_test.seconds" type="number" min="1" max="300" /></label>
       <label>{{ t("入站次数", "Inbound budget") }}<input v-model.number="form.developer_test.budget" type="number" min="1" max="10" /></label>
     </div>
-    <label v-for="scope in ['group_commands', 'group_ai', 'group_rules']" :key="scope" class="switch-row">
-      <span>{{ ({ group_commands: t("群内命令", "Group commands"), group_ai: t("群内 AI", "Group AI"), group_rules: t("违规规则", "Violation rules") } as Record<string, string>)[scope] }}</span><input v-model="form.developer_test.scopes" type="checkbox" :value="scope" />
+    <label v-for="scope in ['group_commands', 'group_rules']" :key="scope" class="switch-row">
+      <span>{{ ({ group_commands: t("群内命令", "Group commands"), group_rules: t("违规规则", "Violation rules") } as Record<string, string>)[scope] }}</span><input v-model="form.developer_test.scopes" type="checkbox" :value="scope" />
     </label>
     <label>{{ t("测试群", "Test groups") }}<select v-model="form.developer_test.groups" multiple><option v-for="id in form.enabled_groups" :key="id" :value="id">{{ bot.group_names?.[id] || id }}</option></select></label>
     <label>{{ t("测试关键词（WSL_TEST_ 开头，每行一个）", "Test keywords (WSL_TEST_ prefix, one per line)") }}<textarea :value="form.developer_test.keywords.join('\n')" rows="3" @input="form.developer_test.keywords = ($event.target as HTMLTextAreaElement).value.split('\n').map(v => v.trim()).filter(Boolean)" /></label>

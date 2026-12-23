@@ -59,8 +59,10 @@ async def execute(
     blacklist_fixture=None,
     rule_fixture=None,
     submission_guard: Callable[[], None] | None = None,
+    blacklist_command_check: Callable[[dict], Awaitable[None]] | None = None,
     raid_intent=None,
     delegated_mute: bool = False,
+    delegated_members: Callable[..., Awaitable[dict]] | None = None,
 ) -> dict:
     """Execute a human-confirmed action once and retain ambiguous outcomes.
 
@@ -79,8 +81,10 @@ async def execute(
         authorize: Revalidate current local authorization after remote lookups.
         blacklist_intent: Stored canonical-join capability, not a callback grant.
         submission_guard: Synchronous adapter generation fence after the last DB wait.
+        blacklist_command_check: Verify the direct command using the final native roster.
         raid_intent: Exact stored short-mute capability with independent native checks.
         delegated_mute: Trusted callback-backed mute-only delegation, never a prefix grant.
+        delegated_members: Adapter reader for preliminary checks only.
 
     Returns:
         Persisted operation result, without authentication material.
@@ -119,8 +123,29 @@ async def execute(
     blacklist_action = (
         operation.startswith("blacklist/") or blacklist_intent is not None
     )
+    blacklist_command = (
+        type(blacklist_intent) is BlacklistIntent
+        and blacklist_intent.trigger == "command"
+    )
+    if (
+        blacklist_command
+        and (
+            not callable(blacklist_command_check)
+            or not callable(submission_guard)
+            or not callable(authorize)
+        )
+        or not blacklist_command
+        and blacklist_command_check is not None
+    ):
+        raise ProtocolError("blacklist_command_authority_required")
     progressive_mute = action == "mute" and operation.startswith(
         ("progressive/", "flood/")
+    )
+    numeric_mute = (
+        action == "mute"
+        and operation.startswith("numeric/")
+        and callable(authorize)
+        and minutes == 1
     )
 
     async def managed_protected():
@@ -235,20 +260,36 @@ async def execute(
             if row[0] != digest:
                 raise ProtocolError("moderation_operation_conflict")
             return json.loads(row[1])
-    groups = await client.request("/v1/group/get-group-list", {"v": "0"})
-    target = next(
-        (
-            g
-            for g in groups.get("owner", []) + groups.get("member", [])
-            if str(g.get("groupId")) == str(group)
-        ),
-        None,
-    )
-    role = (target or {}).get("me", {}).get("role")
-    if role not in {"GROUP_ROLE_OWNER", "GROUP_ROLE_ADMIN"}:
-        raise ProtocolError("moderation_permission")
-    if action in {"mute", "unmute", "kick", "rename", "cleanup"}:
-        page = await member_directory(client, str(group))
+    if not blacklist_command:
+        groups = await client.request("/v1/group/get-group-list", {"v": "0"})
+        target = next(
+            (
+                g
+                for g in groups.get("owner", []) + groups.get("member", [])
+                if str(g.get("groupId")) == str(group)
+            ),
+            None,
+        )
+        role = (target or {}).get("me", {}).get("role")
+        if role not in {"GROUP_ROLE_OWNER", "GROUP_ROLE_ADMIN"}:
+            raise ProtocolError("moderation_permission")
+    if not blacklist_command and action in {
+        "mute",
+        "unmute",
+        "kick",
+        "rename",
+        "cleanup",
+    }:
+        # A delegate just resolved the mention. Only the intermediate check
+        # may reuse that snapshot; HTTP authorization still reads live state.
+        if (
+            delegated_mute
+            and delegated_members is not None
+            and isinstance(client, BusinessClient)
+        ):
+            page = await delegated_members(str(group), max_age=1)
+        else:
+            page = await member_directory(client, str(group))
         matches = [
             m
             for m in page.get("groupMemberInfo", [])
@@ -273,6 +314,7 @@ async def execute(
                 or raid_action
                 or delegated_mute
                 or progressive_mute
+                or numeric_mute
             )
             and not page.get("complete")
             or len(matches) != 1
@@ -285,6 +327,7 @@ async def execute(
                 or raid_action
                 or delegated_mute
                 or progressive_mute
+                or numeric_mute
             )
             and str(matches[0].get("nimId")) != expected_nim
             or matches[0].get("groupRole") != "GROUP_ROLE_MEMBER"
@@ -340,7 +383,23 @@ async def execute(
                 for g in groups.get("owner", []) + groups.get("member", [])
                 if str(g.get("groupId")) == str(group)
             ]
-            roster = await member_directory(client, str(group))
+            if blacklist_command and (
+                len(group_matches) != 1
+                or group_matches[0].get("me", {}).get("role")
+                not in {"GROUP_ROLE_OWNER", "GROUP_ROLE_ADMIN"}
+            ):
+                raise ProtocolError("moderation_permission")
+            try:
+                roster = await member_directory(client, str(group))
+            except BusinessError as exc:
+                if blacklist_command and str(exc) in {
+                    "business_rejected",
+                    "http_rejected",
+                }:
+                    raise BusinessError(
+                        "member_directory_rejected", exc.number
+                    ) from None
+                raise
             current = [
                 row
                 for row in roster.get("groupMemberInfo", [])
@@ -367,6 +426,9 @@ async def execute(
                 raise ProtocolError(
                     "raid_protected" if raid_action else "blacklist_target_changed"
                 )
+            if blacklist_command:
+                # Reuse the same complete native evidence for the caller and target.
+                await blacklist_command_check(roster)
             if authorize is not None:
                 validation = authorize()
                 if inspect.isawaitable(validation):

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -122,6 +123,8 @@ async def recall_scope(scope, tmp_path, monkeypatch):
     service.governance = SimpleNamespace(run=governed)
     monkeypatch.setattr(message_recalls, "PACE_SECONDS", 0)
     monkeypatch.setattr(message_recalls, "PACE_JITTER_SECONDS", 0)
+    monkeypatch.setattr(message_recalls, "FAST_PACE_SECONDS", 0)
+    monkeypatch.setattr(message_recalls, "FAST_JITTER_SECONDS", 0)
     service.message_recalls.next_send_at.clear()
     end = event.get_extra("wangshangliao_payload")["created_at"] / 1000
     for mid, received, group, sender in [
@@ -279,6 +282,95 @@ async def test_delegated_job_uses_real_action_dispatch_and_native_recall(recall_
     assert (await adapter.ledger.receipt("recall/1/5/11"))["status"] == "accepted"
     assert (await adapter.ledger.receipt("recall/1/5/10"))["status"] == "accepted"
     assert service.message_recalls.snapshot("1", "5")["state"] == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leave", [False, True])
+async def test_shared_directory_is_fresh_per_recall_and_fences_delegate_departure(
+    recall_scope, leave
+):
+    service, event, rows, _ = recall_scope
+    adapter = event.platform
+    adapter.supports_recall_directory_check = True
+    adapter.nim = SimpleNamespace(request=AsyncMock(return_value=(200, b"")))
+    adapter.send_lock = asyncio.Lock()
+    adapter.diagnostics = SimpleNamespace(emit=Mock())
+    adapter.recall_violation = MethodType(
+        WangshangliaoAdapter.recall_violation, adapter
+    )
+    adapter.get_moderation_members.side_effect = [
+        {"complete": True, "groupMemberInfo": list(rows.values())},
+        {
+            "complete": True,
+            "groupMemberInfo": [
+                row for uid, row in rows.items() if not leave or uid != "4"
+            ],
+        },
+    ]
+
+    async def execute(request, *, authorize):
+        if request.action == "mute":
+            await authorize()
+            service.roster.reset_mock()
+            return {"status": "accepted"}
+        return await dispatch(adapter, request, authorize=authorize)
+
+    adapter.execute_action.side_effect = execute
+    await service.manager_command(event, recognize_command(event.message_str))
+    await finish_jobs(service)
+    service.roster.assert_not_awaited()
+    assert adapter.get_moderation_members.await_count == 2
+    assert adapter.nim.request.await_count == (1 if leave else 2)
+    state = service.message_recalls.snapshot("1", "5")["state"]
+    assert state == ("stopped" if leave else "completed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("size", "gaps"), [(7, [1.25] * 6), (11, [1.25] * 9 + [4])])
+async def test_delegated_fast_pacing_is_bounded_and_newest_first(
+    recall_scope, monkeypatch, size, gaps
+):
+    service, event, _, _ = recall_scope
+    ledger = event.platform.ledger
+    end = event.get_extra("wangshangliao_payload")["created_at"] / 1000
+    for i in range(size - 2):
+        mid, raw, received = message(str(20 + i), end - 20 + i)
+        await ledger.ingest("1", "5", mid, json.loads(raw))
+        await ledger.db.execute(
+            "UPDATE inbox SET received_at=? WHERE account='1' AND team='5' AND message=?",
+            (received, mid),
+        )
+    await ledger.db.commit()
+    delays = []
+
+    async def advance(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr(message_recalls, "PACE_SECONDS", 3)
+    monkeypatch.setattr(message_recalls, "PACE_JITTER_SECONDS", 2)
+    monkeypatch.setattr(message_recalls, "FAST_PACE_SECONDS", 1)
+    monkeypatch.setattr(message_recalls, "FAST_JITTER_SECONDS", 0.5)
+    monkeypatch.setattr(
+        message_recalls,
+        "time",
+        SimpleNamespace(time=time.time, monotonic=lambda: sum(delays)),
+    )
+    monkeypatch.setattr(
+        message_recalls,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "sleep": advance}),
+    )
+    monkeypatch.setattr(message_recalls.secrets, "randbelow", lambda bound: bound // 2)
+    await service.manager_command(event, recognize_command(event.message_str))
+    await finish_jobs(service)
+    requests = [call.args[0] for call in event.platform.execute_action.await_args_list]
+    assert [r.message for r in requests if r.action == "recall"] == [
+        *[str(20 + i) for i in reversed(range(size - 2))],
+        "11",
+        "10",
+    ]
+    assert delays == gaps
+    assert service.message_recalls.next_send_at["1"] == sum(gaps) + 4
 
 
 @pytest.mark.asyncio

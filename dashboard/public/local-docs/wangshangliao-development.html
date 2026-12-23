@@ -93,16 +93,8 @@ table{border-collapse:collapse;width:100%;font-size:14px;table-layout:fixed}td,t
 </table>
 <p>业务决策属于内置 <code>wangshangliao_moderation</code> 插件。不要在传输层解析自然语言，
 不要让模型调用任意协议路径，不能复用其他平台入口绕过本平台检查。
-群内和私聊共享固定命令；公共AI不调用工具。私聊须显式进入<code>/chat</code>；
-逐群启用并满足预算、扣费人及权限门禁后，结构化群@、自主接话及冷场
-均使用<code>profiles.resolve(&quot;group&quot;, account, group)</code>解析的群聊配置及账号／单群覆盖，不走私聊咨询人格。
-群@新键为<code>platform:GroupMessage:account/group/wsl-ai/account/group/mention/verifiedUid/peer</code>，
-仅从该键读取配置允许的本人有界历史，不跨成员、群、账号或私聊，不迁移或复用旧群客服历史。
-自主／冷场仍用原<code>/wsl-ai/account/group</code>来源，自主候选缓存不变，<code>mentions</code>独立于<code>autonomous</code>。
-群输出只发送纯文本，不加<code>【群聊AI】</code>或<code>【客服咨询】</code>前缀，私聊只读AI行为不变。
-普通文字仅在本群另行启用自主接话时进入有界上下文；冷场发话是独立开关。
-没有逐群启用时，普通文字和@均不启动AI，不能把默认关闭写成永不支持。
-旧AI配置器仅保留拒绝兼容壳，不是传输能力或可恢复的管理入口。
+只接收群内业务消息，群聊和结构化群@均由原生规则处理，不启动默认模型或工具。
+开奖结果使用原生 <code>announce</code> 权限，不需要独立 SDK 或置顶授权。
 测试邀请、移除和角色修改仅由<code>scripts/</code>的显式受控工具使用，不向聊天开放。</p>
 <p>公共机器人当前集成于共享AstrBot；旧<code>astrbot-open.service</code>和公共控制socket不恢复。
 <code>OpenRPC</code>在进程内分发，名称不代表仍在监听旧socket。独立结账服务仍保留，
@@ -187,6 +179,6 @@ table{border-collapse:collapse;width:100%;font-size:14px;table-layout:fixed}td,t
 离线回归使用模拟上游和隔离账本；真实脚本必须另行核对副作用。
 接口、权限或持久化变更同时跑插件、后台与前端对应测试。</p>
 <p>接入器/框架代码更新需要重启 AstrBot，单独插件热重载不更新核心模块。
-重启关闭测试窗口并丢弃内存 AI 配置草案，不清除账本。
+重启关闭测试窗口，不清除账本。
 发布迁移保留新增审计，详见<a href="wangshangliao-maintenance.html">维护说明</a>。</p>
 </body></html>

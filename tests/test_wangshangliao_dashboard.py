@@ -527,15 +527,40 @@ async def test_page_settings_require_auth_and_never_return_secrets(page_app, hea
         assert response.status_code == 200
         data = response.json()["data"]
         assert data["bots"][0]["state"] == "online"
-        assert data["providers"] == [
-            {"id": "fixture-model", "model": "fixture-model-name"}
-        ]
+        assert "providers" not in data
         assert "must-not-appear" not in response.text
         assert data["bots"][0]["proactive_send"]["enabled"] is True
         assert data["bots"][0]["proactive_send"]["targets"] == []
         assert "reply_private" not in data["bots"][0]
-        assert data["bots"][0]["ai_routes"] == {"groups": {}}
+        assert "ai_routes" not in data["bots"][0]
         assert data["bots"][0]["developer_test"] == {"budget": 7}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "reason", "expected"),
+    [
+        ("error", "client_check_failed", "client_check_failed"),
+        ("error", "client_upgrade_required", "client_upgrade_required"),
+        ("error", "nim_kicked", "nim_kicked"),
+        ("error", "private-response-text", ""),
+        ("online", "client_check_failed", ""),
+    ],
+)
+async def test_settings_only_show_current_known_connection_errors(
+    page_app, headers, state, reason, expected
+):
+    app, page, *_ = page_app
+    page.context.platform_manager.platform_insts[0].get_stats = lambda: {
+        "connection_state": state,
+        "current_error": reason,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture"
+    ) as client:
+        response = await client.get(f"{PREFIX}/settings", headers=headers)
+        assert response.json()["data"]["bots"][0]["current_error"] == expected
+        assert "private-response-text" not in response.text
 
 
 @pytest.mark.asyncio
@@ -580,10 +605,16 @@ async def test_group_test_window_never_creates_private_sender_pointer(
         response = await client.post(
             f"{PREFIX}/test-window", headers=headers, json=body
         )
-        if scope.startswith("private_"):
-            assert response.status_code == 410
+        if scope.startswith("private_") or scope == "group_ai":
+            assert response.status_code == (400 if scope == "group_ai" else 410)
             assert receiver.test_window is None
-            page.business_settings.log.assert_not_called()
+            if scope == "group_ai":
+                page.business_settings.log.assert_called_once_with(
+                    "fixture", "dashboard:fixture-admin", "test_open", "failed",
+                    "test_window_arguments",
+                )
+            else:
+                page.business_settings.log.assert_not_called()
         else:
             assert response.status_code == 200
             assert response.json()["data"]["window"]["active"] is True
@@ -1072,17 +1103,22 @@ async def test_activity_controls_read_and_save_scoped_values(page_app, headers):
     result = saved.json()["data"]
     assert result["lottery"] == {
         **payload["lottery"],
+        "reminder_minutes": 0,
+        "settlement_hours": 8,
         "total_amount": "0.00",
         "packet_mode": "prize",
         "by_invites": True,
         "remarks": "",
         "entry_phrase": "参与抽奖",
+        "entry_reply": "",
         "prize_tiers": [],
         "reserved_members": [],
         "start_at": "",
+        "draw_at": "",
         "luckiest_bonus": "0.00",
         "integer_packets": False,
         "draw_on_full": False,
+        "open_enrollment": False,
     }
     assert result["invite_rate"] == "5.50"
     assert result["invitation"]["credited_total"] == "1.25"
@@ -1428,18 +1464,16 @@ async def test_save_preserves_other_group_identity_and_ledger(page_app, headers)
                 "bot_id": "fixture",
                 "revision": dashboard.revision(original),
                 "group_id": "5",
-                "policy": {"semantic": {"enabled": False}},
                 "group": {
                     "permissions": ["mute", "unmute"],
                     "auto_kick": False,
                     "reply": False,
-                    "customer_provider_id": "fixture-model",
                 },
             },
         )
     assert response.status_code == 200
     current = configs["fixture"]
-    assert current["moderation"]["semantic"]["enabled"] is False
+    assert "semantic" not in current["moderation"]
     assert current["moderation"]["auto_kick"] == {"5": False, "6": False}
     assert current["moderation"]["permissions"]["6"] == ["unmute"]
     assert current["moderation"]["content_rules_since"] == 1700000000
@@ -1449,7 +1483,7 @@ async def test_save_preserves_other_group_identity_and_ledger(page_app, headers)
     assert current["account_id"] == original["account_id"]
     assert current["enabled_groups"] == original["enabled_groups"]
     assert current["reply_groups"] == {"5": False, "6": False}
-    assert current["ai_routes"]["groups"] == {"5": "fixture-model"}
+    assert "ai_routes" not in current
     assert ledger.read_bytes() == b"untouched-ledger-fixture"
     service.update_bot.assert_not_awaited()
 
@@ -1493,7 +1527,7 @@ async def test_invalid_and_stale_saves_never_mutate(page_app, headers, patch, st
 
 
 @pytest.mark.asyncio
-async def test_semantic_first_enable_uses_server_version(page_app, headers):
+async def test_retired_semantic_settings_cannot_be_reenabled(page_app, headers):
     app, _, _, configs, _ = page_app
     configs["fixture"]["moderation"].pop("content_rules_since")
     async with httpx.AsyncClient(
@@ -1508,8 +1542,8 @@ async def test_semantic_first_enable_uses_server_version(page_app, headers):
                 "policy": {"semantic": {"enabled": True}},
             },
         )
-    assert response.status_code == 200
-    assert configs["fixture"]["moderation"]["content_rules_since"] > 1700000000
+    assert response.status_code == 400
+    assert "content_rules_since" not in configs["fixture"]["moderation"]
 
 
 @pytest.mark.asyncio
@@ -1524,7 +1558,6 @@ async def test_empty_audit_does_not_create_database(page_app, headers):
             headers=headers,
         )
     assert response.json()["data"] == {
-        "reviews": [],
         "sanctions": [],
         "counts": [],
         "rules": [],
@@ -1708,9 +1741,7 @@ async def test_audit_is_bounded_account_and_group_scoped_read_only(page_app, hea
             headers=headers,
         )
     data = response.json()["data"]
-    assert len(data["reviews"]) == 50
-    assert data["reviews"][0]["message"] == "59"
-    assert "evidence" not in data["reviews"][0]
+    assert "reviews" not in data
     assert data["counts"] == [
         {"member": "2", "accepted": 1, "unknown": 1, "created": 3}
     ]
@@ -1721,8 +1752,11 @@ async def test_audit_is_bounded_account_and_group_scoped_read_only(page_app, hea
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "direct_category", ["message_flood", "instant_settlement_phrase"]
+)
 async def test_warning_audit_uses_native_send_not_legacy_recall_field(
-    page_app, headers
+    page_app, headers, direct_category
 ):
     app, _, _, _, root = page_app
     with sqlite3.connect(root / "moderation.sqlite3") as db:
@@ -1731,9 +1765,12 @@ async def test_warning_audit_uses_native_send_not_legacy_recall_field(
             CREATE TABLE progressive_actions(account,group_id,message,recall_status,result,created);
             INSERT INTO content_violations VALUES('1','5','a','2','external_promotion','recalled',3,'accepted');
             INSERT INTO content_violations VALUES('1','5','b','3','external_promotion','review_only',2,'accepted');
-            INSERT INTO content_violations VALUES('1','5','c','4','message_flood','muted',1,'accepted');
             INSERT INTO progressive_actions VALUES('1','5','a','accepted','{"warning_number":1}',3);
         """)
+        db.execute(
+            "INSERT INTO content_violations VALUES('1','5','c','4',?,'muted',1,'accepted')",
+            (direct_category,),
+        )
     native = root / "messages.sqlite3"
     with sqlite3.connect(native) as db:
         db.executescript("""

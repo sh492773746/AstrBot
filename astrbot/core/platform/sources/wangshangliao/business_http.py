@@ -5,7 +5,8 @@ import inspect
 import json
 import struct
 import time
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
@@ -15,6 +16,113 @@ from nacl.signing import SigningKey
 
 from . import wire
 from .business import SECURITY_ERRORS, BusinessError
+
+DIRECTORY_ROUTES = frozenset(
+    {
+        "/v1/group/get-group-list",
+        "/v1/group/get-group-members",
+        "/v1/group/get-group-apply-list",
+        "/v1/group/get-apply-logs",
+    }
+)
+DIRECTORY_HTTP_SECONDS = 4.0
+DIRECTORY_WAIT_SECONDS = 4.0
+MUTE_LOOKUP_SECONDS = 8.0
+_mute_deadline = ContextVar("wsl_mute_deadline", default=None)
+
+
+@contextmanager
+def mute_lookup_window():
+    """Share one lookup budget across a command and its native mute action.
+
+    Yields:
+        Control without cancelling local transactions or submitted mutations.
+    """
+    task = asyncio.current_task()
+    previous = _mute_deadline.get()
+    if previous is not None and previous[0] is task:
+        yield
+        return
+    deadline = asyncio.get_running_loop().time() + MUTE_LOOKUP_SECONDS
+    token = _mute_deadline.set((task, deadline))
+    try:
+        yield
+    finally:
+        _mute_deadline.reset(token)
+
+
+def lookup_seconds(limit: float) -> float:
+    """Bound a blocking read; background jobs must not inherit a command deadline.
+
+    Args:
+        limit: Local maximum wait in seconds.
+
+    Returns:
+        Remaining time allowed for this read or queue admission.
+
+    Raises:
+        BusinessError: If the caller already exhausted its lookup window.
+    """
+    window = _mute_deadline.get()
+    if window is None or window[0] is not asyncio.current_task():
+        return limit
+    remaining = window[1] - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise BusinessError("moderation_lookup_timeout")
+    return min(limit, remaining)
+
+
+def _directory_reason(message: object) -> str:
+    """Classify roster refusals without retaining free-form provider text."""
+    if not isinstance(message, str):
+        return "unspecified"
+    for reason, markers in (
+        ("group_missing", ("群不存在", "群聊不存在", "群组不存在")),
+        ("group_dissolved", ("群已解散", "群聊已解散", "群组已解散")),
+        (
+            "group_restricted",
+            (
+                "群已被封",
+                "群聊被封",
+                "群组被封",
+                "已封禁",
+                "被封禁",
+                "已被禁用",
+                "已被限制",
+                "群状态异常",
+            ),
+        ),
+        (
+            "membership_required",
+            (
+                "不在群",
+                "不在该群",
+                "不是群成员",
+                "不是该群成员",
+                "已退群",
+                "已退出该群",
+                "未加入该群",
+                "非群成员",
+            ),
+        ),
+        (
+            "permission_denied",
+            (
+                "无权限",
+                "没有权限",
+                "权限不足",
+                "无权查看",
+                "禁止查看",
+                "仅群主",
+                "仅管理员",
+            ),
+        ),
+        ("rate_limited", ("频繁", "请求过多", "访问次数过多")),
+        ("temporary", ("系统繁忙", "服务繁忙", "稍后重试", "稍后再试", "服务超时")),
+    ):
+        if any(marker in message[:256] for marker in markers):
+            return reason
+    return "unspecified"
 
 
 async def request_business(client, route, params, exchange=None, *, authorize=None):
@@ -109,25 +217,46 @@ async def _exchange_business(
     task = asyncio.current_task()
     # An async authorization callback may refresh the roster through this client.
     # Only that same task may reuse the lock; unrelated requests still serialize.
-    lock = (
-        nullcontext()
-        if getattr(client, "_authorization_task", None) is task
-        else client.lock
-    )
+    reentrant = getattr(client, "_authorization_task", None) is task
+    directory = route in DIRECTORY_ROUTES
+    mute = route == "/v1/group/set-member-mute"
+    window = _mute_deadline.get()
+    urgent = mute or (window is not None and window[0] is task)
     diagnostics = getattr(client, "diagnostics", None)
     waiting = time.monotonic()
-    async with lock:
-        if diagnostics is not None:
-            diagnostics.observe("business_lock_wait", time.monotonic() - waiting)
+    async with AsyncExitStack() as locks:
+        if not reentrant:
+            try:
+                # Admit at most one routine reader ahead of a waiting mute.
+                # Never reacquire either lock during final authorization.
+                if directory or mute:
+                    async with asyncio.timeout(lookup_seconds(DIRECTORY_WAIT_SECONDS)):
+                        if directory and not urgent:
+                            await locks.enter_async_context(client.directory_gate)
+                        await locks.enter_async_context(client.lock)
+                else:
+                    await locks.enter_async_context(client.lock)
+            except TimeoutError:
+                raise BusinessError("business_queue_timeout") from None
+            finally:
+                if diagnostics is not None:
+                    diagnostics.observe(
+                        "business_lock_wait", time.monotonic() - waiting
+                    )
         if authorize is not None:
             previous = getattr(client, "_authorization_task", None)
             client._authorization_task = task
+            checking = time.monotonic()
             try:
                 checked = authorize()
                 if inspect.isawaitable(checked):
                     await checked
             finally:
                 client._authorization_task = previous
+                if mute and diagnostics is not None:
+                    diagnostics.observe(
+                        "mute_authorization", time.monotonic() - checking
+                    )
         if not client.jwt and route not in anonymous:
             raise BusinessError("reauth_required", 401)
         if route == "/v1/user/verify_safe_code" and not client.security_required:
@@ -212,6 +341,12 @@ async def _exchange_business(
             )
         if exchange:
             headers["x-context"] = wire.b64(exchange)
+        # Do not let a lookup deadline abort a mutation already on the wire.
+        timeout = (
+            aiohttp.ClientTimeout(total=lookup_seconds(DIRECTORY_HTTP_SECONDS))
+            if directory
+            else aiohttp.ClientTimeout(total=20, connect=3 if mute else None)
+        )
         started = time.monotonic()
         try:
             if submission is not None:
@@ -221,7 +356,7 @@ async def _exchange_business(
                 headers=headers,
                 data=body,
                 allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=20),
+                timeout=timeout,
             ) as response:
                 # Submission and reviewed rejection are independent evidence.
                 if submission is not None and response.status in {401, 403, 429}:
@@ -288,12 +423,36 @@ async def _exchange_business(
                 if value["code"] == 1200:
                     if submission is not None:
                         submission["rejected"] = True
+                    # Only classify explicit upgrade instructions. Never echo the response.
+                    message = value.get("msg")
+                    if isinstance(message, str) and any(
+                        marker in message[:256]
+                        for marker in (
+                            "版本过低",
+                            "版本太低",
+                            "版本已过期",
+                            "请升级",
+                            "请更新至",
+                            "请更新客户端",
+                            "更新到最新",
+                            "升级至最新",
+                            "升级到最新",
+                            "客户端需要升级",
+                        )
+                    ):
+                        raise BusinessError("client_upgrade_required", 1200)
                     raise BusinessError("client_check_failed", 1200)
                 if value["code"] in SECURITY_ERRORS:
                     raise BusinessError(SECURITY_ERRORS[value["code"]], value["code"])
                 if route == "/v1/user/login" and value["code"] == 1001:
                     # DEFAULT_CODE does not establish a password error or ban.
                     raise BusinessError("login_rejected_unspecified", 1001)
+                if route == "/v1/group/get-group-members" and value["code"] == 1001:
+                    raise BusinessError(
+                        "business_rejected",
+                        1001,
+                        directory_reason=_directory_reason(value.get("msg")),
+                    )
                 feedback = {
                     "账号或密码错误": "invalid_credentials",
                     "密码错误": "invalid_credentials",
@@ -335,6 +494,9 @@ async def _exchange_business(
                 client.security_required = False
             if current and client.jwt:
                 client.fields[4] = (client.fields[4] + 1) & 0x7FFFFFFF
+            # The desktop call binding and close ACKs may consist of code 0 only.
+            if route in {"/v1/rtc/bind_live_user", "/v1/rtc/close_live_room"}:
+                return value.get("data")
             # Once accepted, a mutation receipt remains evidence after revocation.
             return returned if route == "/v1/user/verify_safe_code" else value["data"]
         except BusinessError:

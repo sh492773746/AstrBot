@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import pytest_asyncio
 
-from astrbot.builtin_stars.wangshangliao_moderation import main, syntax
+from astrbot.builtin_stars.wangshangliao_moderation import main
 from astrbot.builtin_stars.wangshangliao_moderation.command_capabilities import (
     CAPABILITIES,
     COMMAND_SPECS,
@@ -28,8 +28,6 @@ from astrbot.builtin_stars.wangshangliao_moderation.syntax import (
     ALIASES,
     BLACKLIST_COMMANDS,
     BUSINESS_COMMANDS,
-    GROUP_KNOWLEDGE_COMMANDS,
-    KNOWLEDGE_COMMANDS,
     NO_ARGUMENT,
     REMOVED_GROUP_COMMANDS,
     WITH_ARGUMENT,
@@ -209,7 +207,7 @@ def test_private_management_entry_points_do_not_exist():
     assert not hasattr(main.Main, "card_tool")
     assert callable(main.Main._moderate)
     assert callable(main.Main.moderation_command)
-    assert callable(main.Main.plain_text_request)
+    assert not hasattr(main.Main, "plain_text_request")
 
 
 @pytest.mark.parametrize("action", PRIVATE_COMMANDS)
@@ -221,17 +219,6 @@ def test_private_only_tokens_are_removed_from_syntax_and_declarations(action):
     for prefix in ("", "/", "群管 ", "/群管 "):
         assert recognize_command(prefix + action) == ""
         assert recognize_command(prefix + action + " 123456") == ""
-
-
-def test_group_knowledge_commands_remain_without_personal_knowledge():
-    assert not hasattr(syntax, "PERSONAL_KNOWLEDGE_COMMANDS")
-    assert KNOWLEDGE_COMMANDS == GROUP_KNOWLEDGE_COMMANDS
-    for command in ("本群知识", "本群知识容量", "本群知识范围"):
-        assert recognize_command(command) == command
-    for command in ("添加群知识", "修改群知识", "删除群知识", "群知识引用"):
-        assert command in WITH_ARGUMENT
-        assert COMMAND_SPECS[command].role == "server"
-    assert COMMAND_SPECS["禁言"].role == "mute_delegate"
 
 
 @pytest.mark.parametrize(
@@ -264,8 +251,8 @@ async def test_removed_commands_stop_before_service_model_or_moderation(
     plugin.commands = SimpleNamespace(run=AsyncMock())
     plugin.open_service = SimpleNamespace(on_event=AsyncMock()) if integrated else None
     plugin.ai_runtime = SimpleNamespace(customer=AsyncMock())
-    model, handler = AsyncMock(), AsyncMock()
-    monkeypatch.setattr(main, "assess", model)
+    handler = AsyncMock()
+    assert not hasattr(main, "assess")
     monkeypatch.setattr(main, "handle", handler)
     try:
         await plugin.moderate(event)
@@ -276,7 +263,6 @@ async def test_removed_commands_stop_before_service_model_or_moderation(
             plugin.open_service.on_event.assert_not_awaited()
         event.platform.send_reply_text.assert_not_awaited()
         event.platform.execute_moderation.assert_not_awaited()
-        model.assert_not_awaited()
         handler.assert_not_awaited()
     finally:
         event.processing_completion.cancel()
@@ -295,11 +281,8 @@ async def test_cached_dispatch_and_model_requests_also_stop(text):
     plugin.open_service = SimpleNamespace(on_event=AsyncMock())
     await plugin.moderation_command(event, text)
     plugin.open_service.on_event.assert_not_awaited()
-    request = SimpleNamespace(func_tool="old-tools", tool_calls_result="old-result")
-    await plugin.plain_text_request(event, request)
-    assert not request.func_tool
-    assert request.tool_calls_result is None
-    assert event.stop_event.call_count == 2
+    assert not hasattr(plugin, "plain_text_request")
+    event.stop_event.assert_called_once()
     assert await Commands().run(event, text) is None
 
 

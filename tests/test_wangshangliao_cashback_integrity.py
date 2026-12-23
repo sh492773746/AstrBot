@@ -14,11 +14,11 @@ from test_wangshangliao_cashback_qualification import (
 from test_wangshangliao_cashback_qualification import scenario as qualification_scenario
 
 from astrbot.builtin_stars.wangshangliao_moderation import cashback_store
+from astrbot.builtin_stars.wangshangliao_moderation.cashback_models import Payment
 from astrbot.builtin_stars.wangshangliao_moderation.cashback_store import (
     CashbackError,
     CashbackStore,
 )
-from astrbot.builtin_stars.wangshangliao_moderation.cashback_models import Payment
 
 scenario = qualification_scenario
 

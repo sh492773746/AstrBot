@@ -281,7 +281,7 @@ onBeforeUnmount(() => { generation++; });
     </fieldset>
     <ul v-if="loaded && members.length" class="members" aria-label="已加入黑名单的成员">
       <li v-for="member in members" :key="`${member.id}/${member.peer}`">
-        <div class="identity"><strong>{{ member.name || '已离群成员' }}</strong><small>UID {{ member.id }}</small>
+        <div class="identity"><strong>{{ member.name || '已离群成员' }}</strong><small v-if="member.account_id">旺商号 {{ member.account_id }}</small><small>内部 UID {{ member.id }}</small>
           <small v-if="member.conflict" class="warning">同时在白名单</small>
         </div>
         <dl>
@@ -321,14 +321,14 @@ onBeforeUnmount(() => { generation++; });
         <label><input v-model="mode" type="radio" name="blacklist-mode" value="remove" />移除成员</label>
       </div>
       <form class="search" @submit.prevent="execute('search')">
-        <label>成员名称<input v-model="query" type="search" maxlength="64" autocomplete="off"
+        <label>成员名称、旺商号或内部 UID<input v-model="query" type="search" maxlength="64" autocomplete="off"
           aria-label="搜索黑名单成员名称" /></label>
         <button type="submit" :disabled="!query.trim()"><Search :size="16" />搜索</button>
       </form>
       <div v-if="results.length" class="results" role="radiogroup" aria-label="黑名单成员搜索结果">
         <label v-for="(member, index) in results" :key="member.id" class="candidate">
           <input v-model="chosen" type="radio" name="blacklist-member" :value="index + 1" />
-          <span>{{ member.name }}<small>UID {{ member.id }}</small></span>
+          <span>{{ member.name }}<small v-if="member.account_id">旺商号 {{ member.account_id }}</small><small>内部 UID {{ member.id }}</small></span>
         </label>
       </div>
       <p v-else-if="searched" class="muted">{{ mode === 'add' ? '未找到可添加的本群成员' : '未找到符合条件的黑名单成员' }}</p>
@@ -344,7 +344,7 @@ onBeforeUnmount(() => { generation++; });
       </template>
       <template v-else>
         <h4>确认{{ preview.mode === 'add' ? '加入' : '移出' }}黑名单</h4>
-        <p>{{ preview.member.name || '已离群成员' }} · UID {{ preview.member.id }}</p>
+        <p>{{ preview.member.name || '已离群成员' }}<template v-if="preview.member.account_id"> · 旺商号 {{ preview.member.account_id }}</template> · 内部 UID {{ preview.member.id }}</p>
         <p v-if="preview.summary">{{ preview.summary }}</p>
       </template>
       <p class="muted">机器人 {{ account }} · 群 {{ group }}</p>

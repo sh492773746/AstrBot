@@ -210,6 +210,7 @@ async def test_saved_cursor_survives_cancel_and_new_preview(flow):
 
     flow.fetch.side_effect = advance_scan
     preview = await call(flow)
+    assert flow.fetch.call_args.kwargs["refresh_head"] is True
     await call(flow, "cancel_video", token=preview["token"])
     with video_relay.database(flow.path) as db:
         cursor = dict(db.execute("SELECT * FROM relay_scan_cursors").fetchone())
@@ -279,6 +280,7 @@ async def test_one_off_preview_does_not_consume_automatic_cursor(flow, override)
         )
     await call(flow, **override)
     assert flow.fetch.call_args.kwargs["advance_cursor"] is None
+    assert flow.fetch.call_args.kwargs["refresh_head"] is False
     assert flow.fetch.call_args.kwargs["page"] == 1
     with video_relay.database(flow.path) as db:
         assert tuple(
@@ -301,3 +303,189 @@ async def test_configuration_revocation_blocks_late_progress_write(flow):
         assert db.execute("SELECT COUNT(*) FROM relay_scan_cursors").fetchone()[0] == 0
     flow.upload.assert_not_awaited()
     flow.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_new_head_candidate_is_seen_before_saved_tail(monkeypatch, prepared):
+    session = Session(
+        [
+            listing([101, 102], pagecount=42),
+            listing([101]),
+            Response(prepared.data),
+        ]
+    )
+    monkeypatch.setattr(delivery.aiohttp, "ClientSession", Mock(return_value=session))
+    advance = AsyncMock()
+    item, data = await delivery.fetch_cms_video(
+        video_relay.RelayConfig(cms_url="https://cms.example.com/api"),
+        set(),
+        Mock(),
+        page=31,
+        offset=8,
+        advance_cursor=advance,
+        refresh_head=True,
+    )
+    assert item.vod_id == 101 and data == prepared.data
+    advance.assert_awaited_once_with(31, 8)
+    assert len(session.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_head_attempts_cannot_starve_tail_or_override_its_offset(
+    monkeypatch, prepared
+):
+    session = Session(
+        [
+            listing([101, 102, 103], pagecount=42),
+            listing([101]),
+            Response(prepared.data),
+            listing([102]),
+            Response(prepared.data),
+            listing([1, 2, 3], page=31, pagecount=42),
+            listing([3]),
+            Response(prepared.data),
+        ]
+    )
+    monkeypatch.setattr(delivery.aiohttp, "ClientSession", Mock(return_value=session))
+    advance = AsyncMock()
+    validate = AsyncMock(
+        side_effect=[ProtocolError("video_format_unsupported")] * 2 + [None]
+    )
+    rejected = AsyncMock()
+    item, _ = await delivery.fetch_cms_video(
+        video_relay.RelayConfig(cms_url="https://cms.example.com/api"),
+        set(),
+        Mock(),
+        page=31,
+        offset=2,
+        advance_cursor=advance,
+        refresh_head=True,
+        validate_candidate=validate,
+        reject_candidate=rejected,
+    )
+    assert item.vod_id == 3
+    assert advance.await_args_list == [mock_call(31, 2), mock_call(32, 0)]
+    assert rejected.await_args_list == [
+        mock_call(101, "video_format_unsupported"),
+        mock_call(102, "video_format_unsupported"),
+    ]
+    assert len(session.calls) == 8
+
+
+@pytest.mark.asyncio
+async def test_head_refresh_shares_five_page_limit_and_keeps_dedup(monkeypatch):
+    session = Session(
+        [
+            listing([101, 102], pagecount=42),
+            *[listing([page], page=page, pagecount=42) for page in range(31, 35)],
+        ]
+    )
+    monkeypatch.setattr(delivery.aiohttp, "ClientSession", Mock(return_value=session))
+    advance = AsyncMock()
+    with pytest.raises(ProtocolError, match="^video_cms_unavailable$"):
+        await delivery.fetch_cms_video(
+            video_relay.RelayConfig(cms_url="https://cms.example.com/api"),
+            {101, 102, 31, 32, 33, 34},
+            Mock(),
+            page=31,
+            offset=0,
+            advance_cursor=advance,
+            refresh_head=True,
+        )
+    assert len(session.calls) == 5
+    assert advance.await_args_list == [
+        mock_call(31, 0),
+        mock_call(32, 0),
+        mock_call(33, 0),
+        mock_call(34, 0),
+        mock_call(35, 0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_head_refresh_does_not_repeat_a_page_when_tail_wraps(monkeypatch):
+    session = Session([listing([1], pagecount=2), listing([2], page=2, pagecount=2)])
+    monkeypatch.setattr(delivery.aiohttp, "ClientSession", Mock(return_value=session))
+    advance = AsyncMock()
+    with pytest.raises(ProtocolError, match="^video_cms_unavailable$"):
+        await delivery.fetch_cms_video(
+            video_relay.RelayConfig(cms_url="https://cms.example.com/api"),
+            {1, 2},
+            Mock(),
+            page=2,
+            advance_cursor=advance,
+            refresh_head=True,
+        )
+    assert len(session.calls) == 2
+    assert advance.await_args_list == [mock_call(2, 0), mock_call(1, 0)]
+
+
+@pytest.mark.asyncio
+async def test_head_pagination_error_cannot_change_tail_cursor(monkeypatch):
+    session = Session([listing([1], page=2, pagecount=42)])
+    monkeypatch.setattr(delivery.aiohttp, "ClientSession", Mock(return_value=session))
+    advance = AsyncMock()
+    with pytest.raises(ProtocolError, match="^video_pagination_invalid$"):
+        await delivery.fetch_cms_video(
+            video_relay.RelayConfig(cms_url="https://cms.example.com/api"),
+            set(),
+            Mock(),
+            page=31,
+            offset=8,
+            advance_cursor=advance,
+            refresh_head=True,
+        )
+    advance.assert_not_awaited()
+    assert len(session.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_head_and_tail_share_the_original_costly_attempt_budget(
+    monkeypatch, prepared
+):
+    responses = [listing([101, 102, 103], pagecount=42)]
+    for value in (101, 102):
+        responses.extend([listing([value]), Response(prepared.data)])
+    responses.append(listing(range(1, 41), page=31, pagecount=42))
+    for value in range(1, 19):
+        responses.extend([listing([value]), Response(prepared.data)])
+    session = Session(responses)
+    monkeypatch.setattr(delivery.aiohttp, "ClientSession", Mock(return_value=session))
+    advance, rejected = AsyncMock(), AsyncMock()
+    validate = AsyncMock(side_effect=ProtocolError("video_format_unsupported"))
+    with pytest.raises(ProtocolError, match="^video_format_unsupported$"):
+        await delivery.fetch_cms_video(
+            video_relay.RelayConfig(cms_url="https://cms.example.com/api"),
+            set(),
+            Mock(),
+            page=31,
+            advance_cursor=advance,
+            refresh_head=True,
+            validate_candidate=validate,
+            reject_candidate=rejected,
+        )
+    assert validate.await_count == rejected.await_count == 20
+    assert advance.await_args == mock_call(31, 18)
+    assert len(session.calls) == 42
+
+
+@pytest.mark.asyncio
+async def test_head_refresh_cannot_bypass_a_revoked_guard(monkeypatch):
+    session = Session([listing([101], pagecount=42)])
+    monkeypatch.setattr(delivery.aiohttp, "ClientSession", Mock(return_value=session))
+    advance = AsyncMock()
+    def guard():
+        if session.calls:
+            raise ProtocolError("video_scope_changed")
+    with pytest.raises(ProtocolError, match="^video_scope_changed$"):
+        await delivery.fetch_cms_video(
+            video_relay.RelayConfig(cms_url="https://cms.example.com/api"),
+            set(),
+            guard,
+            page=31,
+            offset=8,
+            advance_cursor=advance,
+            refresh_head=True,
+        )
+    advance.assert_not_awaited()
+    assert len(session.calls) == 1

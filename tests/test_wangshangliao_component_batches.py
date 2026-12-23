@@ -114,9 +114,8 @@ def test_governance_registers_group_capabilities_and_business_rules_only(
         "wsl.control",
         "wsl.scheduled",
         "wsl.activities",
-        "wsl.group_ai",
-        "wsl.pc28",
     } <= registry.specs.keys()
+    assert not {"wsl.group_ai", "wsl.pc28"} & registry.specs.keys()
     assert service.governance.page("business_rules")["capability"] == "wsl.rules"
 
 
@@ -184,8 +183,8 @@ async def test_group_event_requires_group_scope_and_exact_window_sender(
 ):
     service, adapter, _ = fixture(tmp_path)
     source = event(adapter, "group", private=False, scope=scope)
-    assert service.governance.eligible(adapter, GROUP, source) is scope.startswith(
-        "group_"
+    assert service.governance.eligible(adapter, GROUP, source) is (
+        scope in {"group_commands", "group_rules"}
     )
     source.get_sender_id = lambda: "different-sender"
     assert not service.governance.eligible(adapter, GROUP, source)
@@ -193,7 +192,7 @@ async def test_group_event_requires_group_scope_and_exact_window_sender(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "name", ["commands", "rules", "scheduled", "activities", "group_ai", "pc28"]
+    "name", ["commands", "rules", "scheduled", "activities"]
 )
 async def test_group_governance_executes_registered_capability(
     tmp_path, governance_runtime, name

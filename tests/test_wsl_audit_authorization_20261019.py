@@ -9,15 +9,13 @@ import threading
 import time
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
-import pytest_asyncio
 
 import astrbot.core as astrbot_core
 from astrbot.api.message_components import At
 from astrbot.builtin_stars.wangshangliao_moderation import group_management
-from astrbot.builtin_stars.wangshangliao_moderation.ai_config import AdminConfigDrafts
 from astrbot.builtin_stars.wangshangliao_moderation.cashback_finance import FinanceActor
 from astrbot.builtin_stars.wangshangliao_moderation.cashback_store import CashbackError
 from astrbot.builtin_stars.wangshangliao_moderation.group_management import (
@@ -35,7 +33,6 @@ from astrbot.builtin_stars.wangshangliao_moderation.migration import (
 from astrbot.builtin_stars.wangshangliao_moderation.open_rpc import (
     OpenCall,
     OpenRPC,
-    call_open,
 )
 from astrbot.builtin_stars.wangshangliao_moderation.open_service import (
     ActivationContext,
@@ -44,7 +41,6 @@ from astrbot.builtin_stars.wangshangliao_moderation.open_store import (
     OpenError,
     OpenStore,
 )
-from astrbot.core.platform.sources.wangshangliao.event import WangshangliaoEvent
 from astrbot.core.platform.sources.wangshangliao.identity import ActorIdentity
 from tests.test_wangshangliao_cashback import (
     CASHIER,
@@ -59,7 +55,6 @@ from tests.test_wangshangliao_cashback import (
 from tests.test_wangshangliao_cashback import (
     store as store,
 )
-from tests.test_wangshangliao_group_ai import fake_http, model_scope
 from tests.test_wangshangliao_integrated_service import service
 from tests.test_wangshangliao_lifecycle import lifecycle as lifecycle
 from tests.test_wangshangliao_lifecycle import notice
@@ -413,23 +408,6 @@ def test_backup_contains_integrated_tenant_authorization_store(tmp_path):
         ).fetchall() == [("99", "5", "[]")]
 
 
-@pytest.mark.asyncio
-async def test_legacy_compatibility_entrypoints_are_inert():
-    class Unreadable:
-        def __getattribute__(self, name):
-            raise AssertionError("retired_entrypoint_read_payload")
-
-    drafts = AdminConfigDrafts(Unreadable(), Unreadable(), Unreadable())
-    for method in (drafts.preview, drafts.confirm):
-        assert json.loads(await method(Unreadable(), Unreadable())) == {
-            "status": "rejected",
-            "reason": "ai_management_retired",
-        }
-    with pytest.raises(OpenError, match="isolated_mode_retired"):
-        await call_open(Unreadable(), Unreadable(), Unreadable())
-    assert (await OpenRPC(Unreadable()).invoke(Unreadable())).status == 410
-
-
 @pytest.mark.parametrize(
     "identity",
     [
@@ -512,194 +490,6 @@ def test_maintenance_recovery_rejects_other_group_actor(
             store, unrelated_finance_actor, "5", "bot-a", "99", 2, roster, [item]
         )
     assert select(store, "4") == item
-
-
-@pytest_asyncio.fixture
-async def group_chat_scope(rpc_scope):
-    """Provide an admitted group AI scope backed by isolated stores.
-
-    Args:
-        rpc_scope: Temporary tenants, inbox and synthetic native roster API.
-
-    Yields:
-        Service, offline adapter and a configured, payer-authorized group AI row.
-    """
-    value, adapter, _ = rpc_scope
-    row = await model_scope(value, adapter)
-    try:
-        yield value, adapter, row
-    finally:
-        await value.group_ai.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("publish", [False, True])
-async def test_budget_revocation_suppresses_late_group_reply_and_history(
-    group_chat_scope, monkeypatch, publish
-):
-    value, adapter, row = group_chat_scope
-    entered, release = asyncio.Event(), asyncio.Event()
-    requests = fake_http(
-        monkeypatch, content="offline late answer", barrier=(entered, release)
-    )
-    task = asyncio.create_task(
-        value.group_ai.run(
-            adapter, row, "mention/audit-budget/2/1002", "offline question"
-        )
-    )
-    try:
-        await asyncio.wait_for(entered.wait(), 5)
-        value.store.confirm_budget(
-            value.budget["version"],
-            False,
-            "existing/model",
-            "offline revoke",
-            "audit",
-            binding=value.budget["binding"],
-        )
-        if publish:
-            value.budget = value.store.budget()
-    finally:
-        release.set()
-        await asyncio.wait_for(task, 5)
-    assert len(requests) == 1
-    adapter.send_text.assert_not_awaited()
-    assert all(
-        not row.content for row in value.context.conversation_manager.db.rows.values()
-    )
-    assert value.store.usage()["used"] == 1
-    with value.store.connect() as db:
-        assert db.execute("SELECT state FROM ai_charges").fetchone()[0] == "settled"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cancel", [False, True])
-async def test_group_revocation_fences_a_pending_native_history_append(
-    group_chat_scope, monkeypatch, cancel
-):
-    value, adapter, row = group_chat_scope
-    fake_http(monkeypatch, content="offline old answer")
-    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    original_save = value.conversations.save
-
-    async def delayed_save(*args, **kwargs):
-        entered.set()
-        try:
-            try:
-                await release.wait()
-            except asyncio.CancelledError:
-                await release.wait()
-            return await original_save(*args, **kwargs)
-        finally:
-            finished.set()
-
-    monkeypatch.setattr(value.conversations, "save", delayed_save)
-    task = asyncio.create_task(
-        value.group_ai.run(
-            adapter, row, "mention/audit-history/2/1002", "offline question"
-        )
-    )
-    try:
-        await asyncio.wait_for(entered.wait(), 5)
-        adapter.send_text.assert_awaited_once()
-        tenant = value.store.tenant("99", "5")
-        value.store.depart("99", "5", tenant["epoch"], "offline-audit")
-        await value.refresh()
-        if cancel:
-            task.cancel()
-            await asyncio.sleep(0)
-        assert not value.tenants[("99", "5")]["active"]
-        assert value.tenants[("99", "6")]["active"]
-        assert all(
-            not row.content
-            for row in value.context.conversation_manager.db.rows.values()
-        )
-        release.set()
-        result = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
-        assert result == [None]
-        assert finished.is_set()
-        assert all(
-            not row.content
-            for row in value.context.conversation_manager.db.rows.values()
-        )
-    finally:
-        release.set()
-        await asyncio.gather(task, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_budget_revocation_at_group_delivery_boundary(
-    group_chat_scope, monkeypatch
-):
-    value, adapter, row = group_chat_scope
-    fake_http(monkeypatch, content="offline queued answer")
-    entered, release = asyncio.Event(), asyncio.Event()
-    delivered = []
-
-    async def delayed_delivery(group, key, text, *, authorize, **kwargs):
-        assert group == "5"
-        assert key.startswith("group-ai/")
-        assert callable(authorize)
-        entered.set()
-        await release.wait()
-        await authorize()
-        delivered.append(text)
-
-    adapter.send_text = AsyncMock(side_effect=delayed_delivery)
-    task = asyncio.create_task(
-        value.group_ai.run(
-            adapter, row, "mention/audit-delivery/2/1002", "offline question"
-        )
-    )
-    try:
-        await asyncio.wait_for(entered.wait(), 5)
-        value.store.confirm_budget(
-            value.budget["version"],
-            False,
-            "existing/model",
-            "offline revoke",
-            "audit",
-            binding=value.budget["binding"],
-        )
-    finally:
-        release.set()
-        await asyncio.wait_for(task, 5)
-    assert delivered == []
-    adapter.send_text.assert_awaited_once()
-    assert all(
-        not row.content for row in value.context.conversation_manager.db.rows.values()
-    )
-
-
-@pytest.mark.asyncio
-async def test_native_private_event_never_delivers_or_consumes_budget(
-    group_chat_scope, monkeypatch
-):
-    value, adapter, _ = group_chat_scope
-    requests = fake_http(monkeypatch, content="offline answer must not be requested")
-    message = native_event("offline question", private=True).message_obj
-    message.self_id = "99"
-    message.session_id = "99/private/1/MTAwMQ=="
-    message.sender.user_id = "1"
-    message.raw_message = {"_transport_peer": "1001"}
-    event = WangshangliaoEvent(message, adapter, True)
-    previous_delivery = Mock()
-    event.set_extra("_wsl_management_delivery_guard", previous_delivery)
-    adapter.send_reply_text = AsyncMock()
-    with value.store.connect() as db:
-        before = tuple(db.iterdump())
-    await value.on_event(event)
-    assert event.is_stopped()
-    assert event.get_extra("_component_claimed") is True
-    assert not event.eligible
-    assert requests == []
-    adapter.send_text.assert_not_awaited()
-    adapter.send_reply_text.assert_not_awaited()
-    previous_delivery.assert_not_called()
-    assert not value.context.conversation_manager.db.rows
-    with value.store.connect() as db:
-        assert tuple(db.iterdump()) == before
-    assert event.get_extra("_wsl_management_delivery_guard") is previous_delivery
 
 
 @pytest.mark.asyncio

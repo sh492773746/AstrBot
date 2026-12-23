@@ -133,10 +133,11 @@ class NimClient:
         ):
             raise wire.ProtocolError("nim_endpoint")
         self.closed.clear()
+        self.error = "disconnected"
         self.pushes = asyncio.Queue(maxsize=32)
         self.socket = await self.http.ws_connect(
             endpoint,
-            max_msg_size=wire.LIMIT,
+            max_msg_size=wire.NIM_BATCH_LIMIT + 1,
             timeout=aiohttp.ClientWSTimeout(ws_close=5),
         )
         self.reader = asyncio.create_task(self.receive())
@@ -165,6 +166,13 @@ class NimClient:
                 if message.type != aiohttp.WSMsgType.BINARY:
                     if message.type in (aiohttp.WSMsgType.PING, aiohttp.WSMsgType.PONG):
                         continue
+                    if message.type == aiohttp.WSMsgType.ERROR:
+                        if (
+                            getattr(message.data, "code", None)
+                            == aiohttp.WSCloseCode.MESSAGE_TOO_BIG
+                        ):
+                            raise wire.ProtocolError("nim_frame_too_large")
+                        raise wire.ProtocolError("nim_socket_error")
                     raise wire.ProtocolError("nim_disconnected")
                 service, command, serial, code, body = wire.read_packet(message.data)
                 if (service, command) == (2, 5):
@@ -396,7 +404,7 @@ def recall_notifications(packet) -> list[dict]:
             raise wire.ProtocolError("recall_notification")
         notices = []
         for _ in range(count):
-            fields, offset = wire.read_properties(body, offset)
+            fields, offset = wire.read_properties(body, offset, batch=command == 15)
             if fields.get(1) != b"8":
                 continue
             notice = {}
@@ -465,7 +473,9 @@ def messages(packet) -> tuple[list[dict], int | None]:
         raise wire.ProtocolError("message_count")
     result = []
     for _ in range(count):
-        fields, offset = wire.read_properties(body, offset)
+        fields, offset = wire.read_properties(
+            body, offset, batch=(service, command) in wire.NIM_BATCH_ROUTES
+        )
         keys = (
             (0, 1, 2, 7, 8, 12)
             if fields.get(0) == b"0"

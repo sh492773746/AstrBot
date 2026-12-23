@@ -480,20 +480,17 @@ async def test_cashier_anonymous_requires_both_401_and_error(
 @pytest.mark.parametrize(
     "change",
     [
-        "ai_enabled",
         "not_integrated",
         "missing_account",
         "extra_account",
         "offline_account",
     ],
 )
-async def test_public_ai_gate_mode_and_two_account_health_remain_protected(
+async def test_integrated_mode_and_two_account_health_remain_protected(
     observation, change
 ):
     def drift():
-        if change == "ai_enabled":
-            observation.state["ai_budget"]["confirmed"] = True
-        elif change == "not_integrated":
+        if change == "not_integrated":
             observation.state["mode"] = "isolated"
         elif change == "missing_account":
             observation.state["accounts"].pop()

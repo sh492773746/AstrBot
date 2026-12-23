@@ -1,16 +1,47 @@
 """Validate frozen lottery entry phrases and exact, cent-based packet plans."""
 
+import json
+import re
 import secrets
 import unicodedata
 
 from .syntax import recognize_command
 
 DEFAULT_ENTRY_PHRASE = "参与玩家福利抽奖"
+# Fold punctuation only: NFKC would also change letters, numerals and symbols.
+_ENTRY_TRANSLATION = str.maketrans(
+    "，。！？；：（）【】“”‘’",
+    ",.!?;:()[]\"\"''",
+    " \t\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000",
+)
 PACKET_LABELS = {
     "ordinary": "普通红包",
     "lucky": "拼手气",
     "tiered": "分档拼手气",
 }
+
+
+def credit_tier_amount(row):
+    """Read an explicitly declared non-cash tier from frozen legacy terms.
+
+    Args:
+        row: Round snapshot, including its original prize tiers and remarks.
+
+    Returns:
+        Amount in cents, or None for ordinary cash awards.
+    """
+    if row["packet_mode"] != "tiered" or "remarks" not in row.keys():
+        return None
+    declaration = re.match(
+        r"\s*([1-9][0-9]{0,5})(?:元)?档为(?:南宫)?彩金[，,]其余为现金红包(?:[。.]|\s|$)",
+        row["remarks"] or "",
+    )
+    if not declaration:
+        return None
+    amount = int(declaration[1]) * 100
+    if any(tier["amount"] == amount for tier in json.loads(row["prize_tiers"])):
+        return amount
+    return None
 
 
 def validate_luckiest_bonus(value, mode):
@@ -31,6 +62,38 @@ def validate_luckiest_bonus(value, mode):
     if value and mode != "lucky":
         raise ValueError("人气王额外奖励仅支持拼手气红包；其他类型请将奖励设为0")
     return value
+
+
+def matches_entry_phrase(text: str, phrase: str) -> bool:
+    """Compare a complete entry without changing the published phrase.
+
+    Args:
+        text: Original member message, including any copy/paste spacing.
+        phrase: This group's frozen phrase, or an empty string if closed.
+
+    Returns:
+        Whether the full phrase matches, allowing one final exclamation to be omitted.
+    """
+    if not phrase:
+        return False
+    text = text.strip()
+    if text == phrase:
+        return True
+    if len(text) > 128:
+        return False
+    entered = text.translate(_ENTRY_TRANSLATION)
+    expected = phrase.translate(_ENTRY_TRANSLATION)
+    if entered == expected:
+        return True
+    # An omitted suffix must not turn a query or management command into an entry.
+    return (
+        bool(entered)
+        and not entered.endswith("!")
+        and expected == entered + "!"
+        and not entered.isdecimal()
+        and entered not in {"开通", "取消"}
+        and recognize_command(entered) in {"", "参加抽奖"}
+    )
 
 
 def validate_entry_phrase(value):
@@ -55,7 +118,8 @@ def validate_entry_phrase(value):
         or any(unicodedata.category(char).startswith("C") for char in value)
         or any(char in value for char in ("\n", "\r", "\u2028", "\u2029"))
         or (
-            value not in {DEFAULT_ENTRY_PHRASE, "参与抽奖"} and recognize_command(value)
+            value not in {DEFAULT_ENTRY_PHRASE, "参与抽奖"}
+            and recognize_command(value) not in {"", "抽奖口令"}
         )
         or value.isdecimal()
     ):

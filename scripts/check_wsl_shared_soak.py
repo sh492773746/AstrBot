@@ -70,7 +70,7 @@ async def main():
             )
             response.raise_for_status()
             state = response.json()["data"]
-            assert state["mode"] == "integrated" and not state["ai_budget"]["confirmed"]
+            assert state["mode"] == "integrated"
             assert len(state["accounts"]) == len(expected_accounts)
             assert {
                 account.get("instance_id") for account in state["accounts"]

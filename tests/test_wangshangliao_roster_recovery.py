@@ -50,6 +50,42 @@ async def roster_scope(scope, monkeypatch):
     return value, event, rows, store, fetch, delay
 
 
+def test_roster_refresh_keeps_conflicts_and_rolls_back_revoked_batches(tmp_path):
+    from astrbot.builtin_stars.wangshangliao_moderation.open_store import OpenStore
+
+    store = OpenStore(tmp_path)
+    roster = {str(i): {"nimId": str(10000 + i)} for i in range(1, 805)}
+    store.remember_roster("9", roster)
+    store.remember_roster("8", {"1": {"nimId": "10001"}})
+    with store.connect(write=True) as db:
+        db.execute("UPDATE actor_bindings SET checked=0 WHERE account='9'")
+
+    calls = 0
+
+    def guard():
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise RuntimeError("revoked")
+
+    with pytest.raises(RuntimeError, match="revoked"):
+        store.remember_roster("9", roster, guard=guard)
+    assert not store.verified_actor("9", "1", "10001")
+    assert not store.verified_actor("9", "804", "10804")
+    store.remember_roster("9", roster)
+    assert store.verified_actor("9", "1", "10001")
+    assert store.verified_actor("9", "804", "10804")
+
+    # A changed identity in the final batch collides with the first one.
+    store.remember_roster("9", {**roster, "804": {"nimId": "10001"}})
+    store.remember_roster("9", roster)
+    assert not store.verified_actor("9", "1", "10001")
+    assert not store.verified_actor("9", "804", "10804")
+    assert not store.verified_actor("9", "804", "10001")
+    assert store.verified_actor("9", "2", "10002")
+    assert store.verified_actor("8", "1", "10001")
+
+
 @pytest.mark.asyncio
 async def test_successful_read_does_not_retry(roster_scope):
     value, event, rows, _, fetch, delay = roster_scope
@@ -92,6 +128,55 @@ async def test_normal_roster_uses_shared_complete_reader_without_duplicate_io(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cooldown", [0, 1.75])
+async def test_command_recovers_from_short_shared_directory_backoff(
+    roster_scope, cooldown
+):
+    value, event, rows, _, fetch, delay = roster_scope
+    adapter = event.platform
+    adapter.refresh_member_mapping = AsyncMock(
+        side_effect=[
+            BusinessError("business_rejected", -1, cooldown),
+            fetch.return_value,
+        ]
+    )
+    authority = Mock()
+    assert await value.roster(adapter, "5", recovery_guard=authority) == rows
+    assert adapter.refresh_member_mapping.await_count == 2
+    assert authority.call_count == 3
+    delay.assert_awaited_once_with(max(1, cooldown) + 0.05)
+    fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["revoked", "long_backoff", "rate_limit", "persistent"]
+)
+async def test_command_recovery_is_bounded_and_never_submits(roster_scope, change):
+    value, event, _, _, _, delay = roster_scope
+    adapter = event.platform
+    error = (
+        BusinessError("rate_limited", 429)
+        if change == "rate_limit"
+        else BusinessError(
+            "business_rejected", -1, 30 if change == "long_backoff" else 1
+        )
+    )
+    adapter.refresh_member_mapping = AsyncMock(side_effect=error)
+    authority = Mock()
+    if change == "revoked":
+        authority.side_effect = [None, OpenError("operation_revoked")]
+    with pytest.raises((OpenError, ProtocolError)):
+        await value.roster(adapter, "5", recovery_guard=authority)
+    assert adapter.refresh_member_mapping.await_count == (
+        2 if change == "persistent" else 1
+    )
+    assert delay.await_count == int(change in {"revoked", "persistent"})
+    value.store.remember_roster.assert_not_called()
+    adapter.execute_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_transient_rejection_retries_only_the_current_read(roster_scope):
     value, event, rows, _, fetch, delay = roster_scope
     fetch.side_effect = [
@@ -105,6 +190,26 @@ async def test_transient_rejection_retries_only_the_current_read(roster_scope):
     event.platform.execute_action.assert_not_awaited()
     diagnostic = event.platform.diagnostics.emit.call_args.kwargs
     assert diagnostic["group"] == "5" and diagnostic["provider_code"] == -1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["group_missing", "group_dissolved"])
+async def test_unavailable_group_revokes_old_authority_without_actions(
+    roster_scope, reason
+):
+    service, event, _, store, fetch, delay = roster_scope
+    key = ("1", "5")
+    service.capabilities[key] = {"state": "available"}
+    fetch.side_effect = BusinessError(
+        "business_rejected", 1001, directory_reason=reason
+    )
+    with pytest.raises(OpenError, match=f"^member_directory_{reason}$"):
+        await service.roster(event.platform, "5")
+    assert key not in service.capabilities and key not in service.member_evidence
+    assert fetch.await_count == 1 and store.read("1", "5") == (0, [])
+    delay.assert_not_awaited()
+    service.store.remember_roster.assert_not_called()
+    event.platform.execute_action.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -129,6 +234,7 @@ async def test_persistent_rejection_never_publishes_cached_evidence(roster_scope
         BusinessError("reauth_required", 401),
         BusinessError("secondary_security_code_required", 1400),
         BusinessError("business_rejected", 403),
+        BusinessError("http_rejected", 502),
         BusinessError("transport"),
         ProtocolError("member_identity"),
         ProtocolError("members_shape"),
@@ -140,7 +246,9 @@ async def test_security_rate_limit_transport_and_shape_errors_do_not_retry(
     value, event, _, _, fetch, delay = roster_scope
     fetch.side_effect = error
     with pytest.raises(
-        OpenError if str(error) == "business_rejected" else ProtocolError
+        OpenError
+        if str(error) in {"business_rejected", "http_rejected"}
+        else ProtocolError
     ):
         await value.roster(event.platform, "5")
     fetch.assert_awaited_once()
@@ -256,8 +364,7 @@ async def test_native_failure_reply_does_not_blame_command_or_change_list(roster
         sender="2", created_at=time.time() * 1000
     )
     reply = await step(value, event, "黑名单 @Target", native=True)
-    assert "不是命令格式错误" in reply and "无法核实管理员和目标身份" in reply
-    assert "请检查命令后重新发送" not in reply
+    assert reply == "未执行：旺商聊群成员名单暂不可用，稍后再试。"
     assert store.read("1", "5") == (0, [])
     event.platform.execute_action.assert_not_awaited()
 
@@ -293,7 +400,15 @@ async def test_revoked_rejoin_notice_stops_before_provider_reads(roster_scope, c
 
 
 @pytest.mark.asyncio
-async def test_dashboard_explains_directory_rejection(monkeypatch):
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        ("member_directory_rejected", "未使用旧名单继续操作"),
+        ("member_directory_group_missing", "群不存在（1001）"),
+        ("member_directory_group_dissolved", "群已解散（1001）"),
+    ],
+)
+async def test_dashboard_explains_directory_rejection(monkeypatch, error, message):
     monkeypatch.setattr(
         dashboard,
         "request",
@@ -307,9 +422,9 @@ async def test_dashboard_explains_directory_rejection(monkeypatch):
             integrated=True,
             rpc=SimpleNamespace(
                 lock=asyncio.Lock(),
-                dispatch=AsyncMock(side_effect=OpenError("member_directory_rejected")),
+                dispatch=AsyncMock(side_effect=OpenError(error)),
             ),
         )
     )
-    with pytest.raises(ApiError, match="未使用旧名单继续操作"):
+    with pytest.raises(ApiError, match=message):
         await page.open_service()

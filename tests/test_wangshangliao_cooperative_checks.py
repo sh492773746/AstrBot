@@ -24,7 +24,7 @@ async def test_cooperative_plan_never_opens_a_client(
     result = json.loads(capsys.readouterr().out)
     assert result["dry_run"] is True
     assert result["new_roles_or_send_grants"] is False
-    assert result["model_calls"] == 0
+    assert "model_calls" not in result
     assert len(result["private_commands"]) == count
     client.assert_not_called()
 

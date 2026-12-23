@@ -5,6 +5,7 @@ import copy
 import sqlite3
 import time
 
+from astrbot.core.platform.sources.wangshangliao import wire
 from astrbot.core.platform.sources.wangshangliao.actions import ActionRequest
 from astrbot.core.platform.sources.wangshangliao.database import (
     AsyncDatabase,
@@ -14,7 +15,12 @@ from astrbot.core.platform.sources.wangshangliao.policy import authorize_action
 from astrbot.core.platform.sources.wangshangliao.storage import instance_dir
 from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
 
-GROUP_ADMIN_REQUIRED = "当前机器人不是本群群管理员，本群功能暂不可用。请先把机器人设为群管理员，再使用命令。"
+# A plugin hot reload does not replace the running adapter's wire module.
+GROUP_NON_TEXT_KINDS = getattr(
+    wire, "GROUP_NON_TEXT_KINDS", ("image", "voice", "video", "forward", "game")
+)
+GROUP_ADMIN_REQUIRED = "未执行：请先把机器人设为本群管理员。"
+GROUP_COMMAND_DENIED = "未执行：你没有本群管理授权。"
 
 
 def require_group_admin(config, group):
@@ -121,22 +127,20 @@ async def handle(
     if (
         policy.get("content_rules_since")
         or policy.get("progressive_mute")
-        or payload.get("kind") in ("image", "video", "forward", "game")
+        or payload.get("kind") in GROUP_NON_TEXT_KINDS
         or (assessment and assessment.get("category") == "message_flood")
     ):
         from .content_rules import enforce
 
-        if execution_check:
-            return await enforce(
-                adapter,
-                group,
-                mid,
-                payload,
-                assessment=assessment,
-                execution_check=execution_check,
-                recall_queue=recall_queue,
-            )
-        return await enforce(adapter, group, mid, payload, assessment=assessment)
+        return await enforce(
+            adapter,
+            group,
+            mid,
+            payload,
+            assessment=assessment,
+            execution_check=execution_check,
+            recall_queue=recall_queue,
+        )
     mute = any(
         word in text
         for word in policy.get("mute_keywords", policy.get("keywords", []))

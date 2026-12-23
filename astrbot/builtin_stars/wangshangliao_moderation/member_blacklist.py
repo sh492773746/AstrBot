@@ -24,7 +24,10 @@ from astrbot.core.platform.sources.wangshangliao.diagnostics import (
     ERROR_LABELS,
     failure_evidence,
 )
-from astrbot.core.platform.sources.wangshangliao.directory import muted_member_ids
+from astrbot.core.platform.sources.wangshangliao.directory import (
+    member_account_ids,
+    muted_member_ids,
+)
 from astrbot.core.platform.sources.wangshangliao.event import is_managed_account
 from astrbot.core.platform.sources.wangshangliao.invitations import (
     latest_membership_events,
@@ -90,6 +93,8 @@ class MemberBlacklist:
         self.tasks = {}
         self.last_poll = {}
         self.prefix_scans = {}
+        self.prefix_scanning = set()
+        self.prefix_starts = {}
 
     def notice_scope(self, adapter, tenant):
         """Capture the receiving authority without persisting private identities."""
@@ -264,7 +269,10 @@ class MemberBlacklist:
             or tenant_version is not None
             and tenant_version != tenant["version"]
             or event is not None
-            and not service.management.allowed(event, group)
+            and (
+                group != event.get_group_id()
+                or not service.management.allowed(event, group)
+            )
             or event is None
             and not actor.startswith("dashboard/")
         ):
@@ -277,7 +285,15 @@ class MemberBlacklist:
             event,
             group=group,
             tenant=tenant,
-            members=members,
+            members=(
+                {
+                    uid: members[uid]
+                    for uid in (account, event.actor_identity.verified_uid)
+                    if uid in members
+                }
+                if event is not None and operation == "direct"
+                else members
+            ),
             control=event is None,
         )
         candidate = None
@@ -338,9 +354,21 @@ class MemberBlacklist:
             adapter.config.get("_business_revision"),
             service.management.versions.get(service.management.key(adapter, group), 0),
         )
-        if event is not None:
+        if event is not None and operation in {
+            "search",
+            "preview",
+            "commit",
+            "settings_preview",
+        }:
             current_stamp += (service.navigation.stamp(event),)
         by_uid = {str(row.get("member", row.get("id"))): row for row in entries}
+        numbers = member_account_ids(members.values()) if event is None else {}
+
+        def number_fields(uid, peer):
+            if uid in numbers and str(members.get(uid, {}).get("nimId", "")) == peer:
+                return {"account_id": numbers[uid]}
+            return {}
+
         visible = [
             {
                 **{
@@ -350,6 +378,7 @@ class MemberBlacklist:
                 },
                 "id": uid,
                 "name": member_name(members[uid]) if uid in members else row["name"],
+                **number_fields(uid, row["peer"]),
                 "phase": "mute",
                 "status": row.get("enforcement_status") or "idle",
             }
@@ -396,6 +425,10 @@ class MemberBlacklist:
                                 group,
                                 authorize=guard,
                                 expected_members=identities,
+                                directory={
+                                    "complete": True,
+                                    "groupMemberInfo": list(members.values()),
+                                },
                             ),
                             timeout=8,
                         )
@@ -482,7 +515,18 @@ class MemberBlacklist:
                 raise OpenError("blacklist_query")
             candidates = []
             source = members if mode == "add" else by_uid
-            if mode == "remove" and query in source:
+            exact = {
+                uid
+                for uid, number in numbers.items()
+                if number == query
+                and uid in source
+                and (mode == "add" or number_fields(uid, source[uid]["peer"]))
+            }
+            if event is None and query in source:
+                exact.add(query)
+            if exact:
+                source = {uid: source[uid] for uid in sorted(exact)}
+            elif mode == "remove" and query in source:
                 source = {query: source[query]}
             for uid, row in source.items():
                 if mode == "add" and (
@@ -527,8 +571,10 @@ class MemberBlacklist:
                         ),
                     ]
                 )
-                if any(normalize(query) in normalize(name) for name in names) or (
-                    mode == "remove" and query == uid
+                if (
+                    uid in exact
+                    or any(normalize(query) in normalize(name) for name in names)
+                    or (mode == "remove" and query == uid)
                 ):
                     candidates.append(
                         {
@@ -564,7 +610,12 @@ class MemberBlacklist:
                 "selection": selection if candidates else "",
                 "version": version,
                 "members": [
-                    {"id": row["id"], "name": row["name"]} for row in candidates
+                    {
+                        "id": row["id"],
+                        "name": row["name"],
+                        **number_fields(row["id"], row["peer"]),
+                    }
+                    for row in candidates
                 ],
             }
         else:
@@ -634,7 +685,11 @@ class MemberBlacklist:
                     "version": version,
                     "mode": mode,
                     "mute_minutes": settings["mute_minutes"],
-                    "member": {"id": candidate["id"], "name": candidate["name"]},
+                    "member": {
+                        "id": candidate["id"],
+                        "name": candidate["name"],
+                        **number_fields(candidate["id"], candidate["peer"]),
+                    },
                 }
             self.pending.pop(token, None)
         guard()
@@ -650,7 +705,6 @@ class MemberBlacklist:
             guard=guard,
             expected_version=version,
         )
-        guard()
         result = {
             "saved": True,
             "mode": mode,
@@ -668,6 +722,8 @@ class MemberBlacklist:
             result["release"] = await self.unmute_command(
                 adapter, group, event, store, candidate, saved_version, guard
             )
+        else:
+            guard()
         return result
 
     async def unmute_command(
@@ -719,11 +775,16 @@ class MemberBlacklist:
                 row["member"] == uid for row in entries
             ):
                 raise OpenError("blacklist_changed")
+            return fresh
 
         try:
-            await authorize()
+            fresh = await authorize()
             current = await muted_member_ids(
-                adapter, group, authorize=release_guard, expected_member=(uid, peer)
+                adapter,
+                group,
+                authorize=release_guard,
+                expected_member=(uid, peer),
+                directory={"complete": True, "groupMemberInfo": list(fresh.values())},
             )
             release_guard()
             if uid not in current:
@@ -780,44 +841,60 @@ class MemberBlacklist:
         command_message = str(event.message_obj.message_id)
         identity = event.actor_identity
         intent = None
+        attempted = final_checked = False
 
         def submission_guard():
             guard(intent=intent)
+            if (
+                event.actor_identity != identity
+                or str(event.message_obj.message_id) != command_message
+                or event.get_group_id() != group
+            ):
+                raise OpenError("blacklist_changed")
 
         async def authorize():
             submission_guard()
-            fresh = await service.roster(adapter, group)
-            submission_guard()
-            if (
-                str(event.message_obj.message_id) != command_message
-                or event.actor_identity != identity
-                or await self.target(event, fresh) != (uid, peer)
-                or protected_target(
-                    adapter,
-                    group,
-                    uid,
-                    peer,
-                    fixture=getattr(service, "_blacklist_fixture", None),
-                    intent=intent,
-                )
-            ):
-                raise OpenError("blacklist_changed")
-            submission_guard()
 
-        await authorize()
-        intent = await asyncio.to_thread(
-            store.reserve_command,
-            account,
-            group,
-            uid,
-            peer,
-            command_message,
-            submission_guard,
-        )
-        if intent is None:
-            return {"status": "duplicate_or_unresolved", "submitted": False}
-        result = {"status": "unknown"}
+        async def command_check(directory):
+            nonlocal final_checked
+            submission_guard()
+            fresh = {str(row["userId"]): row for row in directory["groupMemberInfo"]}
+            issuer = fresh.get(identity.verified_uid, {})
+            if str(issuer.get("nimId", "")) != identity.peer or issuer.get(
+                "groupRole"
+            ) not in {"GROUP_ROLE_OWNER", "GROUP_ROLE_ADMIN"}:
+                raise OpenError("blacklist_permission")
+            receiver = fresh.get(account, {})
+            if str(receiver.get("nimId", "")) != str(
+                adapter.nim_account
+            ) or receiver.get("groupRole") not in {
+                "GROUP_ROLE_OWNER",
+                "GROUP_ROLE_ADMIN",
+            }:
+                raise ProtocolError("moderation_permission")
+            if await self.target(event, fresh) != (uid, peer):
+                raise OpenError("blacklist_identity_changed")
+            target = fresh[uid]
+            if target.get("groupRole") != "GROUP_ROLE_MEMBER" or target.get(
+                "accountState"
+            ) in {"ACCOUNT_STATE_BAN", "ACCOUNT_STATUS_CANCELLED"}:
+                raise OpenError("blacklist_protected")
+            submission_guard()
+            final_checked = True
+
+        result = {"status": "unknown", "submitted": None}
         try:
+            intent = await asyncio.to_thread(
+                store.reserve_command,
+                account,
+                group,
+                uid,
+                peer,
+                command_message,
+                submission_guard,
+            )
+            if intent is None:
+                return {"status": "duplicate_or_unresolved", "submitted": False}
             request = ActionRequest.bind(
                 adapter,
                 intent.operation,
@@ -833,20 +910,79 @@ class MemberBlacklist:
                     else None
                 ),
                 blacklist_guard=submission_guard,
+                blacklist_command_check=command_check,
             )
+            attempted = True
             receipt = await adapter.execute_action(request, authorize=authorize)
             result = dict(receipt) if isinstance(receipt, dict) else result
-        except (OpenError, ProtocolError, OSError, TimeoutError) as exc:
+        except (OpenError, ProtocolError, OSError, sqlite3.Error) as exc:
+            submitted = getattr(exc, "submitted", None)
+            if not attempted or (
+                submitted is None
+                and not final_checked
+                and isinstance(exc, (OpenError, ProtocolError))
+            ):
+                # No mutation can pass the native HTTP fence without this check.
+                submitted = False
             result = {
                 **failure_evidence(exc),
-                "status": "rejected"
-                if getattr(exc, "submitted", None) is False
-                else "unknown",
-                "submitted": getattr(exc, "submitted", None),
+                "status": "rejected" if submitted is False else "unknown",
+                "submitted": submitted,
             }
         finally:
-            status = await asyncio.shield(asyncio.to_thread(store.done, intent, result))
-        return {**result, "status": status}
+            if intent is not None:
+                try:
+                    result["status"] = await asyncio.shield(
+                        asyncio.to_thread(store.done, intent, result)
+                    )
+                except (OSError, ProtocolError, sqlite3.Error):
+                    diagnostic = getattr(adapter, "diagnostics", None)
+                    if diagnostic is not None:
+                        diagnostic.emit(
+                            "blacklist_command",
+                            "receipt_unavailable",
+                            group=group,
+                            error="operation_failed",
+                            failed=True,
+                        )
+                    result["status"] = "receipt_unavailable"
+        if (
+            result["status"] == "rejected"
+            and result.get("submitted") is True
+            and result.get("error") == "member_mute_rejected"
+        ):
+            # Reconcile current state only. The original refusal stays a refusal.
+            try:
+                async with asyncio.timeout(2):
+                    submission_guard()
+                    current = await service.roster(adapter, group)
+                    caller = current.get(identity.verified_uid, {})
+                    if (
+                        not service.management.allowed(event, group)
+                        or event.actor_identity != identity
+                        or str(caller.get("nimId", "")) != identity.peer
+                        or caller.get("groupRole")
+                        not in {"GROUP_ROLE_OWNER", "GROUP_ROLE_ADMIN"}
+                    ):
+                        raise OpenError("blacklist_permission")
+                    if uid not in current:
+                        result["current_state"] = "absent"
+                    elif str(
+                        current[uid]["nimId"]
+                    ) == peer and uid in await muted_member_ids(
+                        adapter,
+                        group,
+                        authorize=submission_guard,
+                        expected_member=(uid, peer),
+                        directory={
+                            "complete": True,
+                            "groupMemberInfo": list(current.values()),
+                        },
+                    ):
+                        result["current_state"] = "muted"
+            except (OpenError, ProtocolError, OSError, sqlite3.Error):
+                pass
+        return result
 
     async def command(self, event, command):
         """Provide authenticated group commands without private selections.
@@ -867,7 +1003,7 @@ class MemberBlacklist:
         ):
             return ""
         session = self.service.navigation.key(event)
-        group = event.get_group_id() or self.service.navigation.stamp(event)[3]
+        group = event.get_group_id()
         if not group:
             return "请先发送「群列表」「选择群 序号」，再管理该群黑名单。"
         options, operation = {}, "read"
@@ -888,7 +1024,7 @@ class MemberBlacklist:
             if not argument:
                 return f"请发送「{action} 成员名称」，搜索后选择并确认。"
             if not event.is_private_chat() and action == "添加黑名单":
-                return "群内请回复成员原消息，或从客户端真正@一人，发送「黑名单」。"
+                return "请回复原消息或真正 @ 一名成员，发送「加黑」。"
             operation = "search"
             options = {
                 "mode": "add" if action == "添加黑名单" else "remove",
@@ -928,11 +1064,7 @@ class MemberBlacklist:
                 ("【本群黑名单】\n" if operation == "read" else "【本群成员搜索】\n")
                 + ("\n".join(lines) or "暂无匹配成员。")
                 + (
-                    f"\n仅当前机器人和本群有效；群内真实@或回复成员消息发送「黑名单」，加入后立即禁言{result['mute_minutes']}分钟。每次可信真实重新入群也按本群时长禁言，不踢人。"
-                    "\n时长沿用本群已保存设置；已有相应后台权限的负责人可在WebUI黑名单设置中预览并确认修改。"
-                    "\n修改时长不追罚旧名单或重设已有禁言，仅影响之后的群内拉黑和真实重入；普通禁言24小时上限不变。"
-                    "\n群内真实@或回复发送「解除黑名单」（兼容「移除黑名单」），移出名单并解禁；结果分别反馈。"
-                    "后台移除仍只移出名单；机器人命令或后台解禁核验后同时移出本群黑名单。私信管理已移除。"
+                    "\n真正 @ 或回复成员：加黑／删黑。"
                     if operation == "read"
                     else "\n发送「选择黑名单 序号」，核对后确认。"
                 )
@@ -945,52 +1077,77 @@ class MemberBlacklist:
                 f"请在本对话发新消息：确认黑名单 {result['token']}\n十分钟有效。"
             )
         if result["mode"] == "add" and operation == "direct":
-            status = result["enforcement"]["status"]
-            outcome = {
-                "verified": f"已核实禁言{result['mute_minutes']}分钟。",
-                "accepted": f"平台已受理禁言{result['mute_minutes']}分钟；实际到期时间以平台为准。",
-                "rejected": "本次禁言被拒绝，未成功；请检查机器人管理权限和处罚记录。",
-                "duplicate_or_unresolved": "该命令已处理或已有待核对处罚，本次未重复提交；请查看处罚记录。",
-            }.get(status, "禁言结果待核对，未自动重试；请查看处罚记录。")
-            reason = {
-                "blacklist_member_unavailable": "完整成员目录中已无此人，可能已经退群，本次无法完成禁言。",
-                "blacklist_target_changed": "目标身份、群角色或执行权限已变化。",
-                "blacklist_changed": "目标、名单或授权已变化。",
-                "transport_timeout": "请求超时，不能据此认定成员已退群或禁言失败。",
-                "transport": "连接异常，不能据此认定成员已退群或禁言失败。",
-                "business_rejected": "平台响应异常，不能据此认定成员已退群。",
-                "member_mute_rejected": "平台明确拒绝本次禁言；请核对当前在群及禁言状态，不能仅凭错误码认定已退群。",
-                "rate_limited": "平台限制请求频率。",
-                "reauth_required": "机器人账号认证已失效。",
-            }.get(result["enforcement"].get("error"))
-            if reason:
-                outcome += reason
-            code = result["enforcement"].get("provider_code")
-            if type(code) is int and -(1 << 31) <= code < 1 << 31:
-                outcome += f"平台代码：{code}。"
-            return (
-                f"已将{result['member']}拉入黑名单。\n{outcome}"
-                "以后真实重新入群也按本群时长禁言，不踢人。"
-                "群内真实@或回复发送「解除黑名单」可移出名单并解禁。"
-            )
+            enforcement = result["enforcement"]
+            status = enforcement["status"]
+            if status in {"verified", "accepted"}:
+                evidence = "已核实" if status == "verified" else "平台已受理"
+                outcome = f"{evidence}禁言{enforcement['minutes']}分钟。"
+            elif status == "duplicate_or_unresolved":
+                outcome = "已有处理记录，未重复提交禁言。"
+            elif status == "receipt_unavailable":
+                outcome = "禁言回执未保存，请在后台核对，勿重发。"
+            elif status == "rejected" and enforcement.get("submitted") is False:
+                detail = {
+                    "blacklist_member_unavailable": "成员已不在当前群名单",
+                    "member_directory_rejected": "群成员名单暂不可用",
+                    "member_pagination_incomplete": "群成员名单不完整",
+                    "membership_unproven": "群成员名单无法核实",
+                    "blacklist_permission": "你的本群管理权限已变",
+                    "moderation_permission": "机器人不是本群管理员",
+                    "blacklist_protected": "目标当前受保护",
+                    "blacklist_target_changed": "目标身份或群角色已变",
+                    "blacklist_identity_changed": "目标身份已变",
+                    "moderation_target": "目标身份或群角色已变",
+                    "blacklist_changed": "名单、成员或授权已变",
+                    "blacklist_intent_stale": "黑名单或禁言时长已变化",
+                    "membership_changed": "群成员身份已变",
+                    "operation_revoked": "群状态或权限已变",
+                    "rate_limited": "旺商聊限流",
+                    "reauth_required": "机器人登录已失效",
+                    "transport_timeout": "核验超时",
+                    "business_queue_timeout": "平台请求排队超时",
+                    "moderation_lookup_timeout": "成员核验超时",
+                    "mute_list_timeout": "禁言名单查询超时",
+                    "transport": "连接异常",
+                }.get(enforcement.get("error"), "提交前核验未通过")
+                outcome = f"{detail}，未提交禁言。"
+            elif status == "rejected":
+                code = enforcement.get("provider_code")
+                label = f"（{code}）" if type(code) is int else ""
+                outcome = {
+                    "rate_limited": "旺商聊限流，禁言未受理。",
+                    "reauth_required": "机器人登录已失效，禁言未受理。",
+                }.get(enforcement.get("error"), f"旺商聊拒绝本次禁言{label}。")
+                outcome += {
+                    "absent": "复查：成员已不在群。",
+                    "muted": "复查：成员当前已禁言。",
+                }.get(enforcement.get("current_state"), "")
+            else:
+                detail = {
+                    "transport_timeout": "请求超时，",
+                    "transport": "连接异常，",
+                    "business_rejected": "平台响应异常，",
+                }.get(enforcement.get("error"), "")
+                outcome = f"{detail}禁言结果待核对，未自动重试。"
+            return f"已拉黑：{result['member']}。{outcome}"
         if result["mode"] == "remove" and operation == "direct":
             release = result["release"]
             if release.get("verified"):
                 outcome = (
-                    "已核实当前未被禁言，无需重复解禁。"
+                    "当前未禁言，无需解禁。"
                     if release["status"] == "already_unmuted"
                     else "已解除禁言，恢复发言。"
                 )
             else:
                 outcome = {
-                    "accepted": "平台已受理解禁，但尚未核实恢复发言；请查看正在禁言名单。",
-                    "verified": "平台返回解禁完成，但尚未核实恢复发言；请查看正在禁言名单。",
-                    "rejected": "本次解禁未成功；请检查机器人管理权限、目标身份及正在禁言名单。",
+                    "accepted": "平台已受理解禁，待核实。",
+                    "verified": "平台已受理解禁，待核实。",
+                    "rejected": "解禁未完成，请查看禁言名单。",
                 }.get(
                     release.get("status"),
-                    "解禁结果待核对，未自动重试；请查看正在禁言名单。",
+                    "解禁结果待核对，未自动重试。",
                 )
-            return f"已移出本群黑名单：{result['member']}。\n{outcome}"
+            return f"已移出黑名单：{result['member']}。{outcome}"
         return (
             f"已{'加入' if result['mode'] == 'add' else '移出'}本群黑名单：{result['member']}。"
             + (
@@ -1034,9 +1191,11 @@ class MemberBlacklist:
             scope=self.notice_scope(adapter, tenant),
         )
         self.service.membership_wakeup.set()
-        self.last_poll.pop((str(adapter.account), group), None)
-        self.prefix_scans.pop((str(adapter.account), group), None)
-        self.tick(urgent=(str(adapter.account), group))
+        key = (str(adapter.account), group)
+        self.last_poll.pop(key, None)
+        if checked := self.prefix_scans.get(key):
+            self.prefix_scans[key] = (checked[0], checked[1], True)
+        self.tick(urgent=key)
 
     def tick(self, *, urgent=None):
         """Start bounded workers without blocking discovery or message handling."""
@@ -1460,3 +1619,5 @@ class MemberBlacklist:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.tasks.clear()
         self.prefix_scans.clear()
+        self.prefix_scanning.clear()
+        self.prefix_starts.clear()

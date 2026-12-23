@@ -7,8 +7,10 @@ import re
 
 from astrbot.api import logger
 from astrbot.core.platform.sources.wangshangliao.actions import ActionRequest
-from astrbot.core.platform.sources.wangshangliao.blacklist import BlacklistStore
-from astrbot.core.platform.sources.wangshangliao.business import BusinessClient
+from astrbot.core.platform.sources.wangshangliao.business import (
+    BusinessClient,
+    BusinessError,
+)
 from astrbot.core.platform.sources.wangshangliao.directory import muted_member_ids
 from astrbot.core.platform.sources.wangshangliao.event import is_managed_account
 from astrbot.core.platform.sources.wangshangliao.policy import (
@@ -16,15 +18,16 @@ from astrbot.core.platform.sources.wangshangliao.policy import (
     authorize_action,
 )
 from astrbot.core.platform.sources.wangshangliao.storage import instance_dir
+from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
 
-from .member_exemptions import is_exempt
+from .member_exemptions import is_exempt, read_exemptions, set_exemption
 from .open_store import OpenError
 from .speech_activity import SpeechActivity
 from .syntax import RETIRED_CHAT_REPLY
 
 
 def read_grants(instance, account):
-    """Read explicit mute-only grants intersected with the report definition.
+    """Intersect the shared and group-specific mute grants with the report.
 
     Args:
         instance: Saved native instance ID.
@@ -40,14 +43,21 @@ def read_grants(instance, account):
         if path.is_symlink() or path.stat().st_size > 16384:
             return {}
         config = json.loads(path.read_text(encoding="utf-8"))
+        required = {"account", "groups", "members"}
         if (
             not isinstance(config, dict)
-            or set(config) != {"account", "groups", "members"}
+            or not required <= config.keys() <= required | {"group_members"}
             or config["account"] != account
         ):
             return {}
-        for key, limit in (("groups", 20), ("members", 30)):
-            items = config[key]
+        group_members = config.get("group_members", {})
+        if not isinstance(group_members, dict) or len(group_members) > 20:
+            return {}
+        for items, limit in (
+            (config["groups"], 20),
+            (config["members"], 30),
+            *((members, 30) for members in group_members.values()),
+        ):
             if (
                 not isinstance(items, list)
                 or not 1 <= len(items) <= limit
@@ -62,13 +72,21 @@ def read_grants(instance, account):
                 or len(set(items)) != len(items)
             ):
                 return {}
+        if not group_members.keys() <= set(config["groups"]):
+            return {}
         report = SpeechActivity.report_config(instance, account)
         if report is None:
             return {}
         groups = {row["id"] for row in report["groups"]}
         members = {row["id"] for row in report["members"]}
         return {
-            group: [uid for uid in config["members"] if uid in members]
+            group: [
+                uid
+                for uid in dict.fromkeys(
+                    config["members"] + group_members.get(group, [])
+                )
+                if uid in members
+            ]
             for group in config["groups"]
             if group in groups
         }
@@ -113,21 +131,52 @@ class DelegatedMutes:
         actor = event.actor_identity
         grants = await asyncio.to_thread(read_grants, adapter.config["id"], account)
         if actor.claimed_uid not in grants.get(group, ()):
-            return RETIRED_CHAT_REPLY
+            return (
+                "未执行：你没有本群专属禁言授权。"
+                if command.startswith("禁言 @")
+                else RETIRED_CHAT_REPLY
+            )
+        if not command.startswith("禁言 @"):
+            raise OpenError("delegated_mute_target")
+        payload = event.get_extra("wangshangliao_payload") or {}
+        mentions, spans = payload.get("mentions"), payload.get("mention_spans")
+        if not isinstance(mentions, list) or not isinstance(spans, list):
+            raise OpenError("delegated_mute_target")
+        peers = {str(uid) for uid in mentions if str(uid) != str(adapter.nim_account)}
+        if len(peers) != 1:
+            raise OpenError("delegated_mute_target")
+        peer = next(iter(peers))
+        matches = [
+            span
+            for span in spans
+            if isinstance(span, dict) and str(span.get("uid")) == peer
+        ]
+        if len(matches) != 1 or not isinstance(matches[0].get("nick"), str):
+            raise OpenError("delegated_mute_target")
+        target_mention = "@" + matches[0]["nick"]
+        max_minutes = DELEGATED_MUTE_MAX_MINUTES
+        if command.rstrip() == f"禁言 {target_mention}":
+            return (
+                f"未执行。缺少禁言时长，请填写1至{max_minutes}分钟，"
+                "例如「@成员 禁言128」。"
+            )
         match = re.fullmatch(
             r"禁言 (@[^\r\n]{1,256}?)\s+([0-9]{1,5})(?:分钟|分)?[。.!！]?", command
         )
         if not match:
-            return "未执行：请真正@一名成员并填写禁言时长，例如「@成员 禁言128」或「@成员 禁言30分」；须为1至4320整分钟（最多3天），不填时长不会禁言。"
-        if not 1 <= int(match[2]) <= DELEGATED_MUTE_MAX_MINUTES:
-            return "未执行：禁言时长须为1至4320整分钟（最多3天），本次未提交禁言；请核对分钟数后重新发送。"
+            return (
+                f"未执行。禁言时长须为1至{max_minutes}整分钟，例如「@成员 禁言128」。"
+            )
+        if match[1] != target_mention:
+            raise OpenError("delegated_mute_target")
         minutes = int(match[2])
+        if not 1 <= minutes <= max_minutes:
+            return f"未执行。禁言时长超出范围，请填写1至{max_minutes}分钟（最多3天）。"
         tenant = service.tenants.get((account, group))
         if tenant is None:
             raise OpenError("delegated_mute_revoked")
         version = (tenant["version"], tenant["epoch"])
         frozen = service.write_guard(adapter, event)
-        payload = event.get_extra("wangshangliao_payload") or {}
 
         def guard():
             frozen()
@@ -153,10 +202,15 @@ class DelegatedMutes:
             authorize_action(adapter.config, group, "mute")
 
         guard()
-        roster = await service.roster(adapter, group)
+        try:
+            roster = await service.roster(adapter, group, recovery_guard=guard)
+        except BusinessError as exc:
+            if str(exc) == "transport_timeout":
+                raise OpenError("moderation_lookup_timeout") from None
+            raise
         guard()
         try:
-            member, peer = await service.member_blacklist.target(event, roster)
+            member, verified_peer = await service.member_blacklist.target(event, roster)
         except OpenError as exc:
             raise OpenError(
                 {
@@ -165,24 +219,10 @@ class DelegatedMutes:
                     "blacklist_target_conflict": "delegated_mute_conflict",
                 }.get(str(exc), "delegated_mute_target")
             ) from None
-        spans = [
-            span
-            for span in payload.get("mention_spans", [])
-            if str(span.get("uid")) == peer
-        ]
-        if (
-            {
-                str(uid)
-                for uid in payload.get("mentions", [])
-                if str(uid) != str(adapter.nim_account)
-            }
-            != {peer}
-            or len(spans) != 1
-            or match[1] != "@" + spans[0]["nick"]
-        ):
+        if verified_peer != peer:
             raise OpenError("delegated_mute_target")
         if str(member) == actor.claimed_uid:
-            raise OpenError("delegated_mute_protected")
+            raise OpenError("delegated_mute_self")
         operation = (
             f"delegate-mute/{actor.claimed_uid}/"
             + hashlib.sha256(
@@ -190,9 +230,10 @@ class DelegatedMutes:
             ).hexdigest()
         )
         checked = False
+        whitelist_removed = False
 
-        async def authorize(*, recalling=False):
-            nonlocal checked
+        async def authorize(*, recalling=False, preflight=False):
+            nonlocal checked, whitelist_removed
             # Re-read grants and native evidence even under the final HTTP lock.
             guard()
             current_grants = await asyncio.to_thread(
@@ -211,11 +252,12 @@ class DelegatedMutes:
                 # always reads native evidence again without reversing locks.
                 guard()
                 return
-            current = (
-                service.member_evidence.get((account, group), {})
-                if recalling
-                else await service.roster(adapter, group)
-            )
+            if recalling:
+                current = service.member_evidence.get((account, group), {})
+            elif preflight:
+                current = roster
+            else:
+                current = await service.roster(adapter, group)
             guard()
             caller = current.get(actor.claimed_uid, {})
             target = current.get(member, {})
@@ -225,55 +267,159 @@ class DelegatedMutes:
                 or adapter.members.get(group, {}).get(member) != peer
             ):
                 raise OpenError("delegated_mute_revoked")
-            if (
-                target.get("groupRole") != "GROUP_ROLE_MEMBER"
-                or str(member) == account
-                or is_managed_account(str(member))
-                or current.get(account, {}).get("groupRole")
-                not in {"GROUP_ROLE_ADMIN", "GROUP_ROLE_OWNER"}
-            ):
+            if target.get("groupRole") in {"GROUP_ROLE_ADMIN", "GROUP_ROLE_OWNER"}:
+                raise OpenError("delegated_mute_target_admin")
+            if str(member) == account or is_managed_account(str(member)):
+                raise OpenError("delegated_mute_target_bot")
+            if current.get(account, {}).get("groupRole") not in {
+                "GROUP_ROLE_ADMIN",
+                "GROUP_ROLE_OWNER",
+            }:
+                raise OpenError("moderation_permission")
+            if target.get("groupRole") != "GROUP_ROLE_MEMBER":
                 raise OpenError("delegated_mute_protected")
+            # The native client always authorizes under its HTTP lock before
+            # submission. Only that live mute list can safely authorize a write.
+            if preflight and isinstance(
+                getattr(adapter, "business", None), BusinessClient
+            ):
+                checked = True
+                return
             if not recalling and member in await muted_member_ids(
-                adapter, group, authorize=guard, expected_member=(member, peer)
+                adapter,
+                group,
+                authorize=guard,
+                expected_member=(member, peer),
+                directory={"complete": True, "groupMemberInfo": list(current.values())},
             ):
                 raise OpenError("delegated_mute_existing")
-            if await asyncio.to_thread(
+            exempt = await asyncio.to_thread(
                 is_exempt, adapter.config["id"], account, group, member, peer
-            ):
-                raise OpenError("delegated_mute_protected")
-            _, blocked = await asyncio.to_thread(
-                BlacklistStore(adapter.config["id"]).read, account, group
             )
-            if any(row["member"] == member for row in blocked):
-                raise OpenError("delegated_mute_protected")
+            if exempt and (recalling or whitelist_removed):
+                raise OpenError("delegated_mute_exempt")
+            # Enrollment is not a live mute: a fresh delegated command may
+            # mute an unmuted target without changing its blacklist policy.
             if (
                 await asyncio.to_thread(read_grants, adapter.config["id"], account)
                 != grants
             ):
                 raise OpenError("delegated_mute_revoked")
             guard()
+            if (
+                exempt
+                and not preflight
+                and (
+                    not isinstance(getattr(adapter, "business", None), BusinessClient)
+                    or getattr(adapter.business, "_authorization_task", None)
+                    is asyncio.current_task()
+                )
+            ):
+                # Revoke once at submission, not while waiting for the HTTP lane.
+                # The disabled row also suppresses the current automatic grant.
+                whitelist_version, exemptions = await asyncio.to_thread(
+                    read_exemptions,
+                    adapter.config["id"],
+                    account,
+                    group,
+                    include_automatic=True,
+                )
+                guard()
+                if exemptions.get(member) != peer:
+                    raise OpenError("delegated_mute_exempt")
+
+                def removal_guard():
+                    """Recheck local authority inside the whitelist transaction.
+
+                    Raises:
+                        OpenError: If grants, roles or native identity changed.
+                    """
+                    guard()
+                    if read_grants(adapter.config["id"], account) != grants:
+                        raise OpenError("delegated_mute_revoked")
+                    latest = service.member_evidence.get((account, group), current)
+                    live = latest.get(member, {})
+                    if live.get("groupRole") in {
+                        "GROUP_ROLE_ADMIN",
+                        "GROUP_ROLE_OWNER",
+                    }:
+                        raise OpenError("delegated_mute_target_admin")
+                    if (
+                        str(live.get("nimId", "")) != peer
+                        or live.get("groupRole") != "GROUP_ROLE_MEMBER"
+                        or adapter.members.get(group, {}).get(member) != peer
+                    ):
+                        raise OpenError("delegated_mute_revoked")
+
+                try:
+                    await asyncio.to_thread(
+                        set_exemption,
+                        adapter.config["id"],
+                        account,
+                        group,
+                        member,
+                        peer,
+                        enabled=False,
+                        actor="server/" + operation,
+                        reason="Explicit delegated mute revokes speech exemption",
+                        guard=removal_guard,
+                        expected_version=whitelist_version,
+                    )
+                except ProtocolError as exc:
+                    if str(exc) == "member_whitelist_changed":
+                        raise OpenError("delegated_mute_exempt") from None
+                    raise
+                whitelist_removed = True
+                if await asyncio.to_thread(
+                    is_exempt, adapter.config["id"], account, group, member, peer
+                ):
+                    raise OpenError("delegated_mute_exempt")
+                if (
+                    await asyncio.to_thread(read_grants, adapter.config["id"], account)
+                    != grants
+                ):
+                    raise OpenError("delegated_mute_revoked")
+                guard()
             checked = True
 
-        await authorize()
-        result = await adapter.execute_action(
-            ActionRequest.bind(
-                adapter,
-                operation,
-                "mute",
-                int(group),
-                member=int(member),
-                minutes=minutes,
-                expected_nim=peer,
-                delegated_mute=True,
-            ),
-            authorize=authorize,
-        )
+        await authorize(preflight=True)
+        try:
+            result = await adapter.execute_action(
+                ActionRequest.bind(
+                    adapter,
+                    operation,
+                    "mute",
+                    int(group),
+                    member=int(member),
+                    minutes=minutes,
+                    expected_nim=peer,
+                    delegated_mute=True,
+                ),
+                authorize=authorize,
+            )
+        except Exception as exc:
+            if not whitelist_removed:
+                if (
+                    isinstance(exc, BusinessError)
+                    and str(exc) == "transport_timeout"
+                    and getattr(exc, "submitted", None) is False
+                ):
+                    raise OpenError("moderation_lookup_timeout") from None
+                raise
+            logger.warning("Delegated mute interrupted after whitelist removal")
+            return "已移出白名单。禁言未获成功回执，未启动撤回，不自动重试。"
         reply = {
             "accepted": f"禁言已受理：{minutes}分钟。",
             "verified": f"禁言已核验：{minutes}分钟。",
-            "rejected": "禁言被拒绝，未执行；请联系管理员核对平台权限。",
-            "unknown": "禁言结果未知，请管理员核对当前状态，不自动重试。",
-        }.get(result.get("status"), "禁言结果未知，请管理员核对，不自动重试。")
+            "rejected": (
+                "未提交禁言：提交前核验未通过。"
+                if result.get("submitted") is False
+                else "旺商聊拒绝本次禁言。"
+            ),
+            "unknown": "禁言结果待核对，未自动重试。",
+        }.get(result.get("status"), "禁言结果待核对，未自动重试。")
+        if whitelist_removed:
+            reply = "已移出白名单。" + reply
         if result.get("status") not in {"accepted", "verified"}:
             return reply
 
@@ -299,23 +445,19 @@ class DelegatedMutes:
         except Exception as exc:
             logger.warning("Delegated recall was not scheduled after accepted mute")
             reason = {
-                "recall_job_busy": "机器人正在执行另一批撤回，请管理员在后台查看",
-                "recall_selection_limit": "消息数量超过安全批量上限，请管理员在后台分批处理",
-                "recall_time_range_invalid": "原命令时间信息缺失或已超时",
-                "delegated_mute_protected": "成员已受保护或转入黑名单流程",
-                "delegated_mute_revoked": "授权、群状态或成员身份已变化",
-            }.get(str(exc), "权限或消息记录暂不可核实，请管理员在后台核对")
-            return (
-                reply + " 最近30分钟消息撤回未启动：" + reason + "；不影响已受理禁言。"
-            )
+                "recall_job_busy": "另一批撤回正在执行，请稍后再试",
+                "recall_selection_limit": "超过安全批量上限，请在后台分批处理",
+                "recall_time_range_invalid": "无法核实命令时间",
+                "delegated_mute_self": "不能处理自己",
+                "delegated_mute_target_admin": "成员已成为群主或管理员",
+                "delegated_mute_target_bot": "目标是机器人账号",
+                "delegated_mute_exempt": "目标白名单已变化",
+                "delegated_mute_protected": "无法核实目标身份",
+                "delegated_mute_revoked": "授权或成员身份已变化",
+            }.get(str(exc), "暂无法核实权限或消息，请在后台核对")
+            return f"{reply}撤回未启动：{reason}。"
         if job is None:
-            return reply + " 最近30分钟内没有可核实的目标消息，不追查更早记录。"
+            return reply + "近30分钟没有可撤回的消息。"
         if job["state"] not in {"queued", "running"}:
-            return (
-                reply + f" 此命令已有撤回任务{job['id'][:8]}，"
-                "请在后台核对结果；不重复启动或重试。"
-            )
-        return (
-            reply + f" 已安排撤回该成员命令前30分钟的{job['total']}条消息"
-            f"（任务{job['id'][:8]}，逐条限速处理，进度请在后台查看）。"
-        )
+            return reply + "已有撤回任务，未重复提交。"
+        return f"{reply}近30分钟的{job['total']}条消息待撤回。"

@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
-from astrbot.builtin_stars.wangshangliao_moderation.command_menu import Session
 from astrbot.builtin_stars.wangshangliao_moderation.open_store import OpenError
 from astrbot.builtin_stars.wangshangliao_moderation.policy import (
     GROUP_ADMIN_REQUIRED,
@@ -116,7 +115,7 @@ async def test_retired_commands_never_enter_group_management(setup, role, comman
     assert await step(value, event, command, native=True) == ""
     engine.run.assert_not_awaited()
     value.manager_command.assert_not_awaited()
-    assert not value.navigation.sessions
+    assert not hasattr(value.navigation, "sessions")
     assert value.store.tenants() == before
     event.platform.execute_action.assert_not_awaited()
     event.platform.get_moderation_members.assert_not_awaited()
@@ -174,8 +173,9 @@ async def test_injected_selection_cannot_grant_access_to_foreign_group(scoped_se
     event.message_obj.group_id = "6"
     event.platform.get_moderation_members.reset_mock()
     assert await engine.run(event, "成员列表") == "无权限"
-    assert await value.manager_command(event, "规则") == "无权限"
-    assert await value.manager_command(event, "关闭防刷屏") == "无权限"
+    for text in ("规则", "关闭防刷屏"):
+        with pytest.raises(OpenError, match="^group_command_denied$"):
+            await value.manager_command(event, text)
     value.roster.assert_not_awaited()
     event.platform.get_moderation_members.assert_not_awaited()
     event.platform.execute_action.assert_not_awaited()
@@ -206,7 +206,7 @@ async def test_cached_private_selection_cannot_enter_any_management_path(
     assert await step(value, event, command, native=True) == ""
     assert event.is_stopped()
     assert engine.selections == selection
-    assert not value.navigation.sessions
+    assert not hasattr(value.navigation, "sessions")
     assert value.store.tenants() == before
     value.roster.assert_not_awaited()
     event.platform.get_moderation_members.assert_not_awaited()
@@ -233,24 +233,22 @@ async def test_revoked_group_manager_cannot_reuse_directory_selection(scoped_set
     )
     await value.refresh()
     assert await engine.run(event, "成员列表") == "无权限"
-    assert await value.manager_command(event, "关闭防刷屏") == "无权限"
+    with pytest.raises(OpenError, match="^group_command_denied$"):
+        await value.manager_command(event, "关闭防刷屏")
     value.roster.assert_not_awaited()
     event.platform.get_moderation_members.assert_not_awaited()
     event.platform.execute_action.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_role_loss_invalidates_group_confirmation_and_promotion_keeps_rules(
+async def test_role_loss_blocks_group_commands_and_promotion_keeps_rules(
     setup,
 ):
     value, _, event = setup
-    value.navigation.sessions[value.navigation.key(event)] = Session(
-        expires=time.monotonic() + 60, confirm="确认本群扣费"
-    )
     before = copy.deepcopy(value.store.tenant("1", "5"))
     event.platform.config["_open_native_roles"]["5"] = "GROUP_ROLE_MEMBER"
-    assert GROUP_ADMIN_REQUIRED == await step(value, event, "1", native=True)
-    assert not value.navigation.sessions
+    assert GROUP_ADMIN_REQUIRED == await step(value, event, "规则", native=True)
+    assert not hasattr(value.navigation, "sessions")
     assert value.store.tenant("1", "5") == before
     event.platform.config["_open_native_roles"]["5"] = "GROUP_ROLE_ADMIN"
     assert "广告审核：开启" in await step(value, event, "规则", native=True)

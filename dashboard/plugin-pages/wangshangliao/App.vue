@@ -33,6 +33,8 @@ import CurrentMutesPanel from "./CurrentMutesPanel.vue";
 import BulkRecallPanel from "./BulkRecallPanel.vue";
 import SpeechActivityPanel from "./SpeechActivityPanel.vue";
 import VideoRelayPanel from "./VideoRelayPanel.vue";
+import GroupCallPanel from "./GroupCallPanel.vue";
+import LotteryClaims from "./LotteryClaims.vue";
 import { getPlatformInstanceName } from "../../src/utils/platformInstanceName.mjs";
 
 type Policy = Record<string, any>;
@@ -43,9 +45,6 @@ type Bot = {
   account_id?: string;
   enabled_groups?: string[];
   reply_groups?: Record<string, boolean>;
-  ai_routes?: {
-    groups?: Record<string, string>;
-  };
   moderation?: Policy;
   revision: string;
   state: string;
@@ -57,13 +56,13 @@ type Bot = {
   group_names?: Record<string, string>;
 };
 type Audit = {
-  reviews: Array<Record<string, any>>;
   sanctions: Array<Record<string, any>>;
   counts: Array<Record<string, any>>;
   rules: Array<Record<string, any>>;
   recalls: Array<Record<string, any>>;
   recalls_available: boolean;
 };
+type LotteryMember = { member: string; peer: string; name: string; account_id?: string };
 type ActivityState = {
   lottery: {
     prize: string;
@@ -77,12 +76,17 @@ type ActivityState = {
     by_invites: boolean;
     remarks: string;
     entry_phrase: string;
+    entry_reply: string;
+    reminder_minutes?: number;
+    settlement_hours?: number;
     prize_tiers: Array<{ amount: string; count: number }>;
-    reserved_members: Array<{ member: string; peer: string; name: string; amount: string }>;
+    reserved_members: Array<LotteryMember & { amount: string }>;
     start_at: string;
+    draw_at: string;
     luckiest_bonus: string;
     integer_packets: boolean;
     draw_on_full: boolean;
+    open_enrollment: boolean;
   };
   invite_rate: string;
   invitation: {
@@ -119,9 +123,9 @@ const bridge = (window as unknown as { AstrBotPluginPage?: Bridge })
 const locale = ref("zh-CN");
 const t = (zh: string, en: string) => (locale.value.startsWith("zh") ? zh : en);
 const bots = ref<Bot[]>([]);
-const providers = ref<Array<{ id: string; model: string }>>([]);
 const botId = ref("");
 const groupId = ref("");
+const callBotId = "wangshangliao_f79c5b81";
 const tab = ref("settings");
 const integrated = ref(false);
 const loading = ref(true);
@@ -144,6 +148,7 @@ const relayEpoch = ref(0);
 const form = ref<Policy>({});
 const original = ref("");
 const activityState = ref<ActivityState | null>(null);
+const defaultEntryReply = "参与成功！当前已参与{人数}人";
 const activityForm = ref<ActivityState["lottery"] & { invite_rate: string }>({
   prize: "",
   winners: 3,
@@ -156,12 +161,17 @@ const activityForm = ref<ActivityState["lottery"] & { invite_rate: string }>({
   by_invites: false,
   remarks: "",
   entry_phrase: "参与抽奖",
+  entry_reply: "",
+  reminder_minutes: 0,
+  settlement_hours: 8,
   prize_tiers: [],
   reserved_members: [],
   start_at: "",
+  draw_at: "",
   luckiest_bonus: "0.00",
   integer_packets: false,
   draw_on_full: false,
+  open_enrollment: false,
   invite_rate: "0.00",
 });
 const activityOriginal = ref("");
@@ -169,16 +179,86 @@ const activityControlling = ref(false);
 const activityControlRequest = ref("");
 const activityControlScope = ref("");
 const activityControlUnconfirmed = ref(false);
+const lotteryDialog = ref<HTMLDialogElement | null>(null);
+const lotteryConfirmation = ref<{
+  action: "start" | "cancel"; title: string; lines: string[]; roundId: string;
+  bot: string; group: string; revision: string;
+} | null>(null);
 const reservedQuery = ref("");
 const reservedTier = ref("");
-const reservedResults = ref<Array<{ member: string; peer: string; name: string }>>([]);
-const reservedChosen = ref("");
+const reservedResults = ref<LotteryMember[]>([]);
+const reservedError = ref("");
 const reservedSearching = ref(false);
 const reservedSearched = ref(false);
 let reservedSequence = 0;
 const activeLottery = computed(() => activityState.value?.current_lottery &&
   ["scheduled", "schedule_blocked", "announcing", "open", "blocked", "drawing", "notice_unknown", "result_unknown"]
     .includes(activityState.value.current_lottery.status));
+const editableCurrentReservations = computed(() => Boolean(
+  activityState.value?.current_lottery?.packet_mode === "tiered" &&
+  activityState.value.current_lottery.prize_tiers?.length > 0 &&
+  ["scheduled", "schedule_blocked", "open", "blocked"].includes(
+    activityState.value.current_lottery.status,
+  ),
+));
+const currentReservationTier = ref("");
+const currentReservationQuery = ref("");
+const currentReservationResults = ref<LotteryMember[]>([]);
+const currentReservationError = ref("");
+const currentReservationSearched = ref(false);
+const currentReservationSearching = ref(false);
+const currentReservations = ref<ActivityState["lottery"]["reserved_members"]>([]);
+type Reservation = ActivityState["lottery"]["reserved_members"][number];
+let currentReservationSequence = 0;
+const selectedCurrentTier = computed(() => (
+  activityState.value?.current_lottery?.prize_tiers || []
+).find((tier: { amount: string; count: number }) =>
+  tier.amount === currentReservationTier.value,
+));
+const currentTierSlots = computed(() => (selectedCurrentTier.value?.count ?? 0) -
+  currentReservations.value.filter(member => member.amount === currentReservationTier.value).length);
+const currentReservationsDirty = computed(() =>
+  JSON.stringify(currentReservations.value) !==
+  JSON.stringify(activityState.value?.current_lottery?.reserved_members || []),
+);
+const lotteryView = ref<"current" | "draft" | "claims">("draft");
+const openLotteryEnrollment = computed(() =>
+  activityForm.value.packet_mode === "tiered" && activityForm.value.open_enrollment,
+);
+const drawWhenFull = computed(() => activityForm.value.packet_mode !== "prize" &&
+  !openLotteryEnrollment.value && activityForm.value.draw_on_full);
+const calendarDraw = ref(true);
+const drawMode = computed({
+  get: () => drawWhenFull.value ? "full" : calendarDraw.value ? "calendar" : "duration",
+  set: (mode: string) => {
+    activityForm.value.draw_on_full = mode === "full";
+    if (mode !== "full") calendarDraw.value = mode === "calendar";
+  },
+});
+const drawDate = ref("");
+const drawClock = ref("23:59:59");
+const drawDeadline = computed(() => {
+  if (drawWhenFull.value || !calendarDraw.value || !drawDate.value || !drawClock.value) return "";
+  const clock = drawClock.value.length === 5 ? `${drawClock.value}:00` : drawClock.value;
+  return `${drawDate.value}T${clock}`;
+});
+const drawError = computed(() => {
+  if (drawWhenFull.value || !calendarDraw.value) return "";
+  if (!drawDeadline.value) return t("请选择开奖日期和时间", "Choose a draw date and time");
+  const end = Date.parse(`${drawDeadline.value}+08:00`);
+  const start = activityForm.value.start_at;
+  const opens = start ? Date.parse(`${start}+08:00`) : Date.now();
+  if (!Number.isFinite(end) || end <= Date.now()) return t("开奖时间已过，请重新选择", "Choose a future draw time");
+  if (end <= opens) return t("开奖时间须晚于开始时间", "The draw must be after opening");
+  if (end - opens > 7 * 86400000) return t("开奖时间须在报名开始后7天内", "Draw within 7 days of opening");
+  return "";
+});
+const selectedPrizeTier = computed(() => activityForm.value.prize_tiers.find(
+  tier => tier.amount === reservedTier.value && Number(tier.amount) > 0 &&
+    Number(tier.count) > 0,
+));
+const reservedSlots = computed(() => (selectedPrizeTier.value?.count ?? 0)
+  - activityForm.value.reserved_members.filter(member => member.amount === reservedTier.value).length);
 const tierSummary = computed(() => {
   const tiers = activityForm.value.prize_tiers;
   const count = tiers.reduce((sum, tier) => sum + Number(tier.count || 0), 0);
@@ -201,16 +281,15 @@ function formatTiers(tiers: Array<{ amount: string; count: number }>) {
 function clearReservedSearch() {
   reservedSequence++;
   reservedResults.value = [];
-  reservedChosen.value = "";
+  reservedError.value = "";
   reservedSearching.value = false;
   reservedSearched.value = false;
 }
 async function searchReservedMembers() {
   if (!bridge || !botId.value || !groupId.value || !reservedQuery.value.trim()
-    || !reservedTier.value || reservedSearching.value || activitySaving.value
+    || !selectedPrizeTier.value || reservedSlots.value <= 0 || reservedSearching.value || activitySaving.value
     || activityForm.value.packet_mode !== "tiered")
     return;
-  activityError.value = "";
   clearReservedSearch();
   reservedSearching.value = true;
   const search = reservedSequence;
@@ -237,29 +316,84 @@ async function searchReservedMembers() {
   } catch (err) {
     if (search === reservedSequence && sequence === activitySequence
       && selectedBot === botId.value && selectedGroup === groupId.value)
-      activityError.value = err instanceof Error ? err.message : t("群成员搜索失败", "Member search failed");
+      reservedError.value = err instanceof Error ? err.message : t("群成员搜索失败", "Member search failed");
   } finally {
     clearTimeout(timer);
     if (search === reservedSequence) reservedSearching.value = false;
   }
 }
-function addReservedMember() {
-  const member = reservedResults.value.find(item => item.member === reservedChosen.value);
-  const tier = activityForm.value.prize_tiers.find(item => item.amount === reservedTier.value);
-  if (!member || !tier || !Number.isFinite(Number(tier.amount)) || Number(tier.amount) <= 0) return;
-  if (activityForm.value.reserved_members.some(item => item.member === member.member)) {
-    activityError.value = t("同一成员只能指定一个固定档位", "A member can only hold one fixed tier");
-    return;
-  }
-  const used = activityForm.value.reserved_members.filter(item => item.amount === tier.amount).length;
-  if (used >= Number(tier.count)) {
-    activityError.value = t("该固定档位的指定人数已满", "This fixed tier has no reservation slots left");
-    return;
-  }
-  activityForm.value.reserved_members.push({ ...member, amount: tier.amount });
-  activityError.value = "";
+function addReservedMember(uid: string) {
+  const member = reservedResults.value.find(item => item.member === uid);
+  if (!member || !selectedPrizeTier.value || reservedSlots.value <= 0 || activitySaving.value
+    || activityForm.value.reserved_members.some(item => item.member === uid)) return;
+  activityForm.value.reserved_members.push({ ...member, amount: selectedPrizeTier.value.amount });
   reservedQuery.value = "";
   clearReservedSearch();
+}
+function clearCurrentReservationSearch() {
+  currentReservationSequence++;
+  currentReservationResults.value = [];
+  currentReservationError.value = "";
+  currentReservationSearching.value = false;
+  currentReservationSearched.value = false;
+}
+function resetCurrentReservations() {
+  currentReservations.value = (
+    activityState.value?.current_lottery?.reserved_members || []
+  ).map((member: Reservation) => ({ ...member }));
+  currentReservationQuery.value = "";
+  clearCurrentReservationSearch();
+}
+async function searchCurrentReservationMembers() {
+  if (!bridge || !botId.value || !groupId.value || !currentReservationQuery.value.trim()
+    || !selectedCurrentTier.value || currentTierSlots.value <= 0
+    || currentReservationSearching.value || activitySaving.value
+    || !editableCurrentReservations.value)
+    return;
+  clearCurrentReservationSearch();
+  currentReservationSearching.value = true;
+  const search = currentReservationSequence;
+  const selectedBot = botId.value, selectedGroup = groupId.value, sequence = activitySequence;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const data = await Promise.race([
+      bridge.apiGet("lottery-members", {
+        bot_id: selectedBot,
+        group_id: selectedGroup,
+        query: currentReservationQuery.value.trim(),
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(
+          t("群成员查询超时，请稍后重试", "Member search timed out; please retry"),
+        )), 18000);
+      }),
+    ]);
+    if (search === currentReservationSequence && sequence === activitySequence
+      && selectedBot === botId.value && selectedGroup === groupId.value) {
+      currentReservationResults.value = data.members || [];
+      currentReservationSearched.value = true;
+    }
+  } catch (err) {
+    if (search === currentReservationSequence && sequence === activitySequence
+      && selectedBot === botId.value && selectedGroup === groupId.value)
+      currentReservationError.value = err instanceof Error
+        ? err.message : t("群成员搜索失败", "Member search failed");
+  } finally {
+    clearTimeout(timer);
+    if (search === currentReservationSequence) currentReservationSearching.value = false;
+  }
+}
+function addCurrentReservation(uid: string) {
+  const member = currentReservationResults.value.find(item => item.member === uid);
+  if (!member || !selectedCurrentTier.value || currentTierSlots.value <= 0
+    || activitySaving.value || currentReservations.value.some(item => item.member === uid))
+    return;
+  currentReservations.value.push({ ...member, amount: selectedCurrentTier.value.amount });
+  currentReservationQuery.value = "";
+  clearCurrentReservationSearch();
+}
+function removeCurrentReservation(uid: string) {
+  currentReservations.value = currentReservations.value.filter(item => item.member !== uid);
 }
 function addPrizeTier() {
   let amount = 288;
@@ -305,7 +439,6 @@ const scheduleState = ref<ScheduleState>({
 const confirmSchedulePause = ref(false);
 const pending = ref<(() => void) | null>(null);
 const emptyAudit = (): Audit => ({
-  reviews: [],
   sanctions: [],
   counts: [],
   rules: [],
@@ -314,6 +447,31 @@ const emptyAudit = (): Audit => ({
 });
 const audit = ref<Audit>(emptyAudit());
 const bot = computed(() => bots.value.find((item) => item.id === botId.value));
+const connectionWarning = computed(() => {
+  if (bot.value?.state !== "error") return "";
+  switch (bot.value.current_error) {
+    case "client_upgrade_required":
+      return t(
+        "旺商聊要求升级客户端（1200）。机器人已离线，群消息暂停处理。",
+        "Wangshangliao requires a client upgrade (1200). The bot is offline and group messages are not being processed.",
+      );
+    case "client_check_failed":
+      return t(
+        "旺商聊客户端校验未通过（1200）。机器人已离线，群消息暂停处理。请检查接入器兼容性。",
+        "Wangshangliao client check failed (1200). The bot is offline and group messages are not being processed. Check adapter compatibility.",
+      );
+    case "nim_kicked":
+      return t(
+        "旺商聊已断开消息连接。请核对其他设备的登录情况。",
+        "Wangshangliao closed the connection. Check sign-ins on other devices.",
+      );
+    default:
+      return t(
+        "机器人已离线，群消息暂停处理。请查看运行日志。",
+        "The bot is offline and group messages are not being processed. Check the logs.",
+      );
+  }
+});
 const groupOptions = computed(() => [
   ...new Set([
     ...(bot.value?.enabled_groups || []),
@@ -326,7 +484,9 @@ const dirty = computed(
 const activityDirty = computed(
   () =>
     activityOriginal.value !== "" &&
-    JSON.stringify(activityForm.value) !== activityOriginal.value,
+    (JSON.stringify(activityForm.value) !== activityOriginal.value ||
+      drawDeadline.value !== activityForm.value.draw_at ||
+      (!drawWhenFull.value && calendarDraw.value && !drawDeadline.value && !!activityState.value?.lottery.prize)),
 );
 const groupPermissions = computed<string[]>(
   () => form.value.group?.permissions || [],
@@ -338,6 +498,8 @@ let scheduleSequence = 0;
 let unsubscribe: (() => void) | undefined;
 watch([botId, groupId, reservedQuery, () => activityForm.value.packet_mode],
   clearReservedSearch, { flush: "sync" });
+watch([botId, groupId, currentReservationQuery, currentReservationTier],
+  clearCurrentReservationSearch, { flush: "sync" });
 
 const tabs = computed(() => [
   { id: "open", name: integrated.value ? t("开通", "Activation") : t("开放服务", "Open Service"), icon: Network },
@@ -345,6 +507,7 @@ const tabs = computed(() => [
   { id: "business", name: t("群聊与运行", "Groups & Runtime"), icon: Settings2 },
   { id: "speech-activity", name: t("发言统计", "Speech Activity"), icon: MessageSquareText },
   { id: "video-relay", name: t("视频转发", "Video Relay"), icon: Video },
+  { id: "group-call", name: t("群通话", "Group Call"), icon: Video },
   { id: "settings", name: t("审核配置", "Moderation"), icon: Settings2 },
   { id: "permissions", name: t("群授权", "Group Grants"), icon: ShieldCheck },
   { id: "activities", name: t("玩家福利抽奖", "Player Lottery"), icon: Gift },
@@ -361,15 +524,11 @@ const tabs = computed(() => [
   },
   { id: "architecture", name: t("架构表", "Architecture"), icon: Network },
   { id: "matrix", name: t("权限表", "Permissions"), icon: TableProperties },
-  { id: "group-ai", name: t("群聊与热群", "Group AI"), icon: MessageSquareText },
-  { id: "plans", name: t("套餐与额度", "Plans & Quotas"), icon: Wallet },
-  { id: "model", name: t("模型与预算", "Model & Budget"), icon: ShieldCheck },
   { id: "runtime", name: t("服务总控", "Service Controls"), icon: Settings2 },
   { id: "open-audit", name: t("群管审计", "Management Audit"), icon: ClipboardList },
 ].filter(item => integrated.value ? !["business", "settings"].includes(item.id) : item.id !== "rules"));
 const sections = computed(() => [
-  { id: "groups", name: t("群管理", "Groups"), icon: Network, tabs: ["open", "rules", "business", "settings", "permissions", "speech-activity", "video-relay"] },
-  { id: "ai", name: t("AI服务", "AI"), icon: MessageSquareText, tabs: ["group-ai", "plans", "model"] },
+  { id: "groups", name: t("群管理", "Groups"), icon: Network, tabs: ["open", "rules", "business", "settings", "permissions", "speech-activity", "video-relay", "group-call"] },
   { id: "finance", name: t("活动与财务", "Activities & Finance"), icon: Wallet, tabs: ["activities", "invite-rewards", "cashback"] },
   { id: "runtime", name: t("运行与日志", "Runtime & Logs"), icon: CalendarClock, tabs: ["runtime", "schedule", "audit", "operations", "open-audit"] },
   { id: "help", name: t("使用帮助", "Help"), icon: Terminal, tabs: ["commands", "examples", "architecture", "matrix"] },
@@ -379,8 +538,8 @@ const sectionTabs = computed(() => section.value.tabs
   .flatMap(id => tabs.value.filter(item => item.id === id)));
 const lastTabs = ref<Record<string, string>>({});
 const openViews: Record<string, string> = {
-  open: "groups", rules: "rules", "group-ai": "group-ai",
-  plans: "plans", model: "model", runtime: "runtime", "open-audit": "audit",
+  open: "groups", rules: "rules",
+  runtime: "runtime", "open-audit": "audit",
 };
 const openVisible = computed(() => tab.value in openViews);
 const openView = ref("groups");
@@ -421,6 +580,7 @@ const commands = computed(() => [
   { command: "排名", action: "ranking", public: true },
   { command: "参加抽奖", action: "lottery_join", public: true },
   { command: "抽奖状态", action: "lottery_status", public: true },
+  { command: "我要领奖", action: "lottery_claim", public: true },
   { command: "我的邀请", action: "own_invites", public: true },
   { command: "邀请奖励", action: "invite_rewards", public: true },
   { command: "公告 公告内容", action: "announce" },
@@ -495,7 +655,7 @@ function label(value: string): string {
     allow: ["正常", "Allowed"],
     violation: ["违规", "Violation"],
     review: ["证据不足", "Review"],
-    fallback: ["规则兜底", "Rule fallback"],
+    fallback: ["审核规则", "Moderation rules"],
     mute: ["禁言", "Mute"],
     kick: ["踢出", "Remove"],
     external_promotion: ["外部引流", "External promotion"],
@@ -503,6 +663,7 @@ function label(value: string): string {
     mute_keyword: ["禁言关键词", "Mute keyword"],
     blacklist_keyword: ["关键词拉黑并禁言", "Keyword blacklist and mute"],
     consecutive_digits: ["连续6位以上数字（禁言1分钟）", "6+ consecutive digits (1-minute mute)"],
+    billiards_emoji: ["含🎱表情（禁言1分钟）", "Eight-ball emoji (1-minute mute)"],
     kick_keyword: ["高风险关键词", "High-risk keyword"],
     none: ["无", "None"],
     warned: ["已警告", "Warned"],
@@ -534,6 +695,7 @@ function label(value: string): string {
     scheduled: ["待定时发布", "Scheduled"],
     schedule_blocked: ["定时发布已阻止", "Scheduled publication blocked"],
     scheduled_start_missed: ["错过预约时刻超过60秒；请取消后重新预约，不自动补发", "More than 60 seconds late; cancel and reschedule. No catch-up sends."],
+    scheduled_draw_missed: ["已过开奖时间，未发布。请取消后重新预约。", "Draw deadline passed. Cancel and reschedule."],
     scheduled_start_verification_failed: ["到点成员权限核验失败；请核对后取消并重新预约", "Member verification failed; check permissions, cancel and reschedule."],
     activity_owner_revoked: ["创建者已失去管理授权；请取消后由当前管理员重新预约", "Creator authorization revoked; cancel and reschedule as a current administrator."],
     activity_proactive_not_authorized: ["本群未授权主动发送；请核对后重新预约", "Proactive group sending is not authorized; check grants and reschedule."],
@@ -568,12 +730,6 @@ function fillForm() {
       recall_enabled: settings.recall_enabled === true,
       progressive_mute: settings.progressive_mute === true,
       cooldown_seconds: settings.cooldown_seconds ?? 60,
-      semantic: {
-        enabled: settings.semantic?.enabled === true,
-        provider_id: settings.semantic?.provider_id || "",
-        timeout_seconds: settings.semantic?.timeout_seconds ?? 12,
-        context_limit: settings.semantic?.context_limit ?? 20,
-      },
       mute_keywords: [...(settings.mute_keywords ?? settings.keywords ?? [])],
       kick_keywords: [...(settings.kick_keywords || [])],
     },
@@ -584,8 +740,6 @@ function fillForm() {
           card_auto: settings.card_auto?.[groupId.value] === true,
           card_suffix: settings.card_suffix?.[groupId.value] || "",
           reply: bot.value?.reply_groups?.[groupId.value] !== false,
-          customer_provider_id:
-            bot.value?.ai_routes?.groups?.[groupId.value] || "",
         }
       : {},
     enabled_groups: [...(bot.value?.enabled_groups || [])],
@@ -596,7 +750,7 @@ function fillForm() {
     developer_test: {
       sender_instance: "",
       groups: [],
-      scopes: ["group_commands", "group_ai", "group_rules"],
+      scopes: ["group_commands", "group_rules"],
       keywords: [],
       seconds: 300,
       budget: 3,
@@ -604,35 +758,54 @@ function fillForm() {
     },
   };
   form.value.developer_test.scopes = form.value.developer_test.scopes
-    .filter((scope: string) => ["group_commands", "group_ai", "group_rules"].includes(scope));
+    .filter((scope: string) => ["group_commands", "group_rules"].includes(scope));
   original.value = JSON.stringify(form.value);
 }
 function fillActivityForm() {
   const settings = activityState.value;
+  const period = settings?.lottery;
   activityForm.value = {
-    prize: settings?.lottery.prize || "",
-    winners: settings?.lottery.winners ?? 3,
-    duration_minutes: settings?.lottery.duration_minutes ?? 10,
-    capacity: settings?.lottery.capacity ?? 15,
-    invite_gate: settings?.lottery.invite_gate ?? 0,
-    contact: settings?.lottery.contact || "",
-    total_amount: settings?.lottery.total_amount ?? "0.00",
-    packet_mode: settings?.lottery.prize ? settings.lottery.packet_mode || "prize" : "ordinary",
-    by_invites: settings?.lottery.by_invites ?? Boolean(settings?.lottery.invite_gate),
-    remarks: settings?.lottery.remarks || "",
-    entry_phrase: settings?.lottery.entry_phrase || "参与抽奖",
-    prize_tiers: (settings?.lottery.prize_tiers || []).map(tier => ({ ...tier })),
-    reserved_members: (settings?.lottery.reserved_members || []).map(member => ({ ...member })),
-    start_at: settings?.lottery.start_at || "",
-    luckiest_bonus: settings?.lottery.luckiest_bonus ?? "0.00",
-    integer_packets: settings?.lottery.integer_packets ?? false,
-    draw_on_full: settings?.lottery.draw_on_full ?? false,
+    prize: period?.prize ?? "",
+    winners: period?.winners ?? 3,
+    duration_minutes: period?.duration_minutes ?? 10,
+    capacity: period?.capacity ?? 15,
+    invite_gate: period?.invite_gate ?? 0,
+    contact: period?.contact ?? "",
+    total_amount: period?.total_amount ?? "0.00",
+    packet_mode: period?.packet_mode
+      ?? (settings?.lottery.prize ? settings.lottery.packet_mode || "prize" : "ordinary"),
+    by_invites: period?.by_invites ?? Boolean(period?.invite_gate),
+    remarks: period?.remarks ?? "",
+    entry_phrase: period?.entry_phrase ?? "参与抽奖",
+    entry_reply: period?.entry_reply ?? "",
+    reminder_minutes: period?.reminder_minutes ?? 0,
+    settlement_hours: period?.settlement_hours ?? 8,
+    prize_tiers: (period?.prize_tiers ?? []).map(tier => ({ ...tier })),
+    reserved_members: (period?.reserved_members ?? []).map(member => ({ ...member })),
+    start_at: period?.start_at ?? "",
+    draw_at: period?.draw_at ?? "",
+    luckiest_bonus: period?.luckiest_bonus ?? "0.00",
+    integer_packets: period?.integer_packets ?? false,
+    draw_on_full: period?.draw_on_full ?? false,
+    open_enrollment: period?.open_enrollment ?? false,
     invite_rate: settings?.invite_rate ?? "0.00",
   };
+  calendarDraw.value = !!period?.draw_at || !period?.prize || !!period?.draw_on_full;
+  const [day, clock] = (period?.draw_at || "").split("T");
+  drawDate.value = day;
+  drawClock.value = clock || "23:59:59";
   reservedQuery.value = "";
   reservedTier.value = activityForm.value.prize_tiers[0]?.amount || "";
   clearReservedSearch();
   activityOriginal.value = JSON.stringify(activityForm.value);
+  currentReservations.value = (
+    settings?.current_lottery?.reserved_members || []
+  ).map((member: Reservation) => ({ ...member }));
+  currentReservationQuery.value = "";
+  currentReservationTier.value = (
+    activityState.value?.current_lottery?.prize_tiers?.[0]?.amount || ""
+  );
+  clearCurrentReservationSearch();
 }
 async function loadAudit() {
   const sequence = ++auditSequence;
@@ -677,6 +850,7 @@ async function loadActivities() {
     });
     if (sequence === activitySequence) {
       activityState.value = data;
+      lotteryView.value = activeLottery.value ? "current" : "draft";
       activityControlUnconfirmed.value = false;
       fillActivityForm();
     }
@@ -730,7 +904,6 @@ async function reload() {
     integrated.value = data.open_mode === "integrated";
     if (integrated.value && !wasIntegrated) tab.value = "open";
     bots.value = data.bots.filter((item: Bot) => item.enable !== false);
-    providers.value = data.providers;
     if (!bots.value.some((item) => item.id === botId.value))
       botId.value = bots.value[0]?.id || "";
     if (!bot.value?.enabled_groups?.includes(groupId.value))
@@ -748,12 +921,14 @@ async function reload() {
 }
 function guard(action: () => void) {
   notice.value = "";
-  if (dirty.value || activityDirty.value || managersDirty.value || settlementDirty.value || relayDirty.value) {
+  if (dirty.value || activityDirty.value || currentReservationsDirty.value
+      || managersDirty.value || settlementDirty.value || relayDirty.value) {
     pending.value = () => {
       if (relayDirty.value) {
         relayEpoch.value++;
         relayDirty.value = false;
       }
+      if (currentReservationsDirty.value) resetCurrentReservations();
       action();
     };
   }
@@ -828,48 +1003,83 @@ async function save() {
 async function saveActivities() {
   if (
     !activityState.value || !bridge || busy.value || activityLoading.value
-    || activitySaving.value || activityControlling.value || !activityDirty.value
+    || activitySaving.value || activityControlling.value
+    || (tab.value === "activities" && lotteryView.value === "current"
+      ? !currentReservationsDirty.value
+      : !activityDirty.value)
   )
     return;
   const sequence = activitySequence, selectedBot = botId.value, selectedGroup = groupId.value;
+  const currentView = tab.value === 'activities' && lotteryView.value === 'current';
   activitySaving.value = true;
   activityError.value = "";
   notice.value = "";
   try {
     const invitationOnly = tab.value === "invite-rewards";
+    const currentLottery = activityState.value.current_lottery;
+    const currentReservationsPayload = currentView && editableCurrentReservations.value
+      ? currentReservations.value
+        .filter(member => (currentLottery?.prize_tiers || []).some(
+          (tier: { amount: string }) => tier.amount === member.amount,
+        ))
+        .map(member => ({
+          member: member.member, peer: member.peer, amount: member.amount,
+        }))
+      : [];
     const saved = await bridge.apiPost("activities", {
       bot_id: selectedBot,
       group_id: selectedGroup,
       revision: activityState.value.revision,
       ...(invitationOnly ? { invite_rate: activityForm.value.invite_rate } : { lottery: {
+        ...(currentView ? { current_only: true } : { draft_only: true }),
         prize: activityForm.value.prize,
         winners: activityForm.value.packet_mode === "prize" ? activityForm.value.winners : activityForm.value.capacity,
         duration_minutes: activityForm.value.duration_minutes,
         capacity: activityForm.value.capacity,
-        invite_gate: activityForm.value.by_invites ? activityForm.value.invite_gate : 0,
+        invite_gate: !openLotteryEnrollment.value && activityForm.value.by_invites ? activityForm.value.invite_gate : 0,
         contact: activityForm.value.contact,
         total_amount: activityForm.value.total_amount,
         packet_mode: activityForm.value.packet_mode,
-        by_invites: activityForm.value.by_invites,
+        by_invites: !openLotteryEnrollment.value && activityForm.value.by_invites,
         remarks: activityForm.value.remarks,
         entry_phrase: activityForm.value.entry_phrase,
+        ...(!currentView ? { entry_reply: activityForm.value.entry_reply.trim(), draw_at: drawDeadline.value } : {}),
+        reminder_minutes: activityForm.value.reminder_minutes,
+        settlement_hours: activityForm.value.settlement_hours,
         start_at: activityForm.value.start_at,
         luckiest_bonus: activityForm.value.packet_mode === "lucky" ? activityForm.value.luckiest_bonus : "0.00",
         integer_packets: activityForm.value.packet_mode !== "prize" && activityForm.value.integer_packets,
-        draw_on_full: activityForm.value.packet_mode !== "prize" && activityForm.value.draw_on_full,
+        draw_on_full: drawWhenFull.value,
+        open_enrollment: openLotteryEnrollment.value,
         prize_tiers: activityForm.value.packet_mode === "tiered"
           ? activityForm.value.prize_tiers.map(tier => ({ amount: tier.amount, count: tier.count })) : [],
-        reserved_members: activityForm.value.packet_mode === "tiered"
-          ? activityForm.value.reserved_members.map(member => ({
+        reserved_members: currentView
+          ? currentReservationsPayload
+          : activityForm.value.packet_mode === "tiered"
+          ? activityForm.value.reserved_members
+            .map(member => ({
               member: member.member, peer: member.peer, amount: member.amount,
             })) : [],
       } }),
     });
     if (sequence !== activitySequence || selectedBot !== botId.value || selectedGroup !== groupId.value)
       return;
+    const previousRound = activityState.value.current_lottery?.id;
+    const keepCurrent = !currentView && currentReservationsDirty.value
+      && previousRound && previousRound === saved.current_lottery?.id;
+    const pendingMembers = keepCurrent ? currentReservations.value : null;
     activityState.value = saved;
-    fillActivityForm();
-    notice.value = t("活动参数已保存", "Activity settings saved");
+    if (currentView && !invitationOnly) {
+      currentReservations.value = (saved.current_lottery?.reserved_members ?? [])
+        .map((member: Reservation) => ({ ...member }));
+    } else {
+      fillActivityForm();
+      if (pendingMembers) currentReservations.value = pendingMembers;
+    }
+    notice.value = invitationOnly ? t("邀请奖励已保存", "Invitation reward saved")
+      : currentView
+        ? t("本期指定成员已保存，其他活动参数未修改", "Current reservations saved; other draw settings unchanged.")
+        : t("草稿已保存，本期活动未修改", "Draft saved. Current draw unchanged.");
   } catch (err) {
     if (sequence === activitySequence && selectedBot === botId.value && selectedGroup === groupId.value)
       activityError.value =
@@ -881,14 +1091,62 @@ async function saveActivities() {
   }
 }
 
-async function controlLottery(action: "start" | "cancel") {
-  if (!bridge || !activityState.value || activityDirty.value || busy.value || activityLoading.value || activitySaving.value || activityControlUnconfirmed.value)
+function prepareLotteryControl(action: "start" | "cancel") {
+  if (!activityState.value || !lotteryDialog.value) return;
+  const { lottery, revision } = activityState.value;
+  const groupName = bot.value?.group_names?.[groupId.value] || groupId.value;
+  const lines = [t(`群聊：${groupName}`, `Group: ${groupName}`)];
+  let title = t("确认取消当前抽奖", "Cancel the current draw");
+  if (action === "start") {
+    const { prize, capacity, winners, packet_mode, duration_minutes, draw_on_full, start_at } = lottery;
+    const entryLimit = openLotteryEnrollment.value || !capacity ? t("不限", "Unlimited") : String(capacity);
+    const prizes = packet_mode === "prize" ? winners : capacity;
+    const scheduled = start_at ? Date.parse(`${start_at}+08:00`) / 1000 : 0;
+    const drawTime = draw_on_full && !openLotteryEnrollment.value
+      ? t("报满后开奖", "When full")
+      : lottery.draw_at
+        ? lottery.draw_at.replace("T", " ")
+        : scheduled
+        ? date(scheduled + duration_minutes * 60)
+        : t(`开始后 ${duration_minutes} 分钟`, `${duration_minutes} min after opening`);
+    title = start_at ? t("确认预约抽奖", "Schedule the draw") : t("确认发布抽奖", "Publish the draw");
+    lines.push(
+      t(`活动：${prize}`, `Draw: ${prize}`),
+      t(`报名上限：${entryLimit} · 中奖名额：${prizes}`, `Entry limit: ${entryLimit} · Prizes: ${prizes}`),
+      t(`开始（北京时间）：${scheduled ? date(scheduled) : "确认后立即发布"}`, `Opens (Beijing time): ${scheduled ? date(scheduled) : "Immediately"}`),
+      t(`开奖（北京时间）：${drawTime}`, `Draw (Beijing time): ${drawTime}`),
+      t(`报名口令：${lottery.entry_phrase}`, `Entry phrase: ${lottery.entry_phrase}`),
+      t(`报名成功回复：${lottery.entry_reply || defaultEntryReply}`, `Entry confirmation: ${lottery.entry_reply || defaultEntryReply}`),
+      t(`开奖后 ${lottery.settlement_hours ?? 8} 小时自动结算`, `Auto-close ${lottery.settlement_hours ?? 8} h after publication`),
+      lottery.reminder_minutes
+        ? t(`口令播报：每 ${lottery.reminder_minutes} 分钟`, `Reminder every ${lottery.reminder_minutes} min`)
+        : t("口令播报：关闭", "Reminders off"),
+    );
+  } else {
+    lines.push(t("下一期草稿不会受影响。", "The next draft is kept."));
+  }
+  const roundId = action === "cancel" ? activityState.value.current_lottery?.id || "" : "";
+  if (action === "cancel" && !roundId) return;
+  lotteryConfirmation.value = { action, title, lines, bot: botId.value, group: groupId.value, revision, roundId };
+  lotteryDialog.value.showModal();
+}
+
+async function controlLottery() {
+  const confirmation = lotteryConfirmation.value;
+  lotteryDialog.value?.close();
+  if (!confirmation || !bridge || !activityState.value || busy.value || activityLoading.value || activitySaving.value || activityControlUnconfirmed.value)
     return;
-  const selectedBot = botId.value, selectedGroup = groupId.value, sequence = activitySequence;
-  if (action === "cancel" && !window.confirm(t("取消当前活动？已生成的开奖结果不会重抽。", "Cancel this draw? Existing results are never rerolled.")))
+  const { action, bot: selectedBot, group: selectedGroup, revision, roundId } = confirmation;
+  if (activityControlling.value) return;
+  const sequence = activitySequence;
+  if (selectedBot !== botId.value || selectedGroup !== groupId.value || revision !== activityState.value.revision
+    || (action === "start" && (activeLottery.value || activityDirty.value))) {
+    activityError.value = t("活动状态已变化，请核对后重新确认。", "The draw state changed. Review it and confirm again.");
     return;
+  }
+  const keepDraft = action === "cancel" && activityDirty.value;
   activityControlling.value = true;
-  const scope = JSON.stringify([selectedBot, selectedGroup, action]);
+  const scope = JSON.stringify([selectedBot, selectedGroup, action, roundId]);
   if (activityControlScope.value !== scope) {
     activityControlRequest.value = "";
     activityControlScope.value = scope;
@@ -896,15 +1154,34 @@ async function controlLottery(action: "start" | "cancel") {
   activityControlRequest.value ||= crypto.randomUUID();
   activityError.value = "";
   try {
+    if (action === "cancel") {
+      const latest = await bridge.apiGet("activities", {
+        bot_id: selectedBot, group_id: selectedGroup,
+      });
+      if (sequence !== activitySequence || selectedBot !== botId.value || selectedGroup !== groupId.value)
+        return;
+      const round = latest.current_lottery;
+      if (latest.revision !== revision || round?.id !== roundId ||
+          !["scheduled", "schedule_blocked", "open", "blocked"].includes(round.status)) {
+        activityState.value = latest;
+        if (!keepDraft) fillActivityForm();
+        activityControlRequest.value = "";
+        notice.value = round?.id === roundId && round.status === "finished"
+          ? t("本期已开奖，无需取消。", "This draw has already finished.")
+          : t("活动状态已更新，未提交取消。", "Draw updated. No cancellation submitted.");
+        return;
+      }
+    }
     const result = await bridge.apiPost("lottery-control", {
       bot_id: selectedBot, group_id: selectedGroup, revision: activityState.value.revision,
       operation_id: activityControlRequest.value, action,
-      lottery_id: action === "cancel" ? activityState.value.current_lottery?.id || "" : "",
+      lottery_id: roundId,
     });
     if (sequence !== activitySequence || selectedBot !== botId.value || selectedGroup !== groupId.value)
       return;
     activityState.value = result.state;
-    fillActivityForm();
+    lotteryView.value = activeLottery.value ? "current" : "draft";
+    if (!keepDraft) fillActivityForm();
     notice.value = result.result;
     activityControlRequest.value = "";
     activityControlScope.value = "";
@@ -967,6 +1244,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unsubscribe?.();
   clearReservedSearch();
+  clearCurrentReservationSearch();
   auditSequence++;
   activitySequence++;
   scheduleSequence++;
@@ -987,9 +1265,14 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="header-actions">
-        <span v-if="bot && !openVisible" class="badge" :class="bot.state"
-          ><span class="status-dot" />{{ label(bot.state) }}</span
-        ><span v-if="bot && !openVisible && bot.business_active !== undefined" class="badge" :class="{ warning: !bot.business_active }">{{ bot.business_active ? t("业务运行中", "Business active") : t("业务暂停", "Business paused") }}</span><button
+        <span v-if="bot && !openVisible" class="badge" :class="bot.state">
+          <span class="status-dot" />{{ label(bot.state) }}
+        </span>
+        <span v-if="bot && !openVisible && bot.business_active !== undefined && (!bot.business_active || bot.state === 'online')"
+          class="badge" :class="{ warning: !bot.business_active }">
+          {{ bot.business_active ? t("业务运行中", "Business active") : t("业务暂停", "Business paused") }}
+        </span>
+        <button
           type="button"
           class="icon-button"
           :disabled="busy"
@@ -1005,6 +1288,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </header>
+    <div v-if="connectionWarning" role="alert" class="message error">{{ connectionWarning }}</div>
     <div v-if="error" role="alert" class="message error">{{ error }}</div>
     <div v-if="notice" role="status" class="message success">{{ notice }}</div>
     <div v-if="loading && !bot" class="empty">
@@ -1036,7 +1320,7 @@ onBeforeUnmount(() => {
           {{ item.name }}
         </button>
       </nav>
-      <div v-if="!openVisible && !['examples', 'architecture', 'cashback'].includes(tab)" class="scope-bar">
+      <div v-if="!openVisible && !['examples', 'architecture', 'cashback', 'group-call'].includes(tab)" class="scope-bar">
         <label
           >{{ t("机器人实例", "Bot instance")
           }}<select
@@ -1088,9 +1372,7 @@ onBeforeUnmount(() => {
         <div>
           <span>{{ t("审核方式", "Review mode") }}</span
           ><strong>{{
-            activePolicy.semantic?.enabled
-              ? t("AI + 规则兜底", "AI + fallback")
-              : t("确定性规则", "Rules")
+              t("确定性规则", "Rules")
           }}</strong>
         </div>
         <div>
@@ -1113,6 +1395,8 @@ onBeforeUnmount(() => {
         role="tabpanel" aria-labelledby="tab-video-relay" :bot-id="botId" :group-id="groupId"
         :group-name="bot.group_names?.[groupId]" :locale="locale" :bridge="bridge"
         @dirty="relayDirty = $event" @busy="relayBusy = $event" />
+      <GroupCallPanel v-if="tab === 'group-call' && bridge" :bot-id="callBotId"
+        :group-id="groupId" :locale="locale" :bridge="bridge" />
       <form @submit.prevent="['settings', 'permissions', 'business'].includes(tab) && save()">
         <fieldset :disabled="busy" class="form-body">
           <OpenService v-if="bridge" v-show="openVisible" :id="openVisible ? `panel-${tab}` : 'panel-open-service-hidden'"
@@ -1129,38 +1413,6 @@ onBeforeUnmount(() => {
             role="tabpanel"
             aria-labelledby="tab-settings"
           >
-            <h2>{{ t("AI 对话模型路由", "AI conversation routing") }}</h2>
-            <div class="field-grid">
-              <label class="wide"
-                >{{
-                  t("本群 @ 对话模型", "Conversation model for this group")
-                }}<select v-model="form.group.customer_provider_id">
-                  <option value="">
-                    {{
-                      t(
-                        "沿用当前群会话模型",
-                        "Use current group conversation model",
-                      )
-                    }}
-                  </option>
-                  <option
-                    v-for="item in providers"
-                    :key="item.id"
-                    :value="item.id"
-                  >
-                    {{ item.id }} · {{ item.model }}
-                  </option>
-                </select></label
-              >
-            </div>
-            <p class="field-note">
-              {{
-                t(
-                  "群聊模型使用本群现有的人格与知识库；违规审核模型在下方单独设置。",
-                  "Group conversations use this group's persona and knowledge base; moderation has a separate model below.",
-                )
-              }}
-            </p>
             <h2>{{ t("自动违规处理", "Automatic moderation") }}</h2>
             <div class="switch-row">
               <label for="moderation">{{
@@ -1186,76 +1438,14 @@ onBeforeUnmount(() => {
                 class="switch"
               />
             </div>
-            <div class="switch-row">
-              <label for="semantic">{{
-                t("AI 上下文语义审核", "AI contextual review")
-              }}</label
-              ><input
-                id="semantic"
-                v-model="form.policy.semantic.enabled"
-                type="checkbox"
-                role="switch"
-                class="switch"
-              />
-            </div>
-            <div v-if="form.policy.semantic.enabled" class="field-grid">
-              <label class="wide"
-                >{{ t("违规审核模型", "Violation-review model")
-                }}<select
-                  v-model="form.policy.semantic.provider_id"
-                  id="provider"
-                >
-                  <option value="">
-                    {{ t("使用会话模型", "Use session model") }}
-                  </option>
-                  <option
-                    v-if="
-                      form.policy.semantic.provider_id &&
-                      !providers.some(
-                        (item) => item.id === form.policy.semantic.provider_id,
-                      )
-                    "
-                    :value="form.policy.semantic.provider_id"
-                  >
-                    {{ form.policy.semantic.provider_id }} ·
-                    {{ t("不可用", "Unavailable") }}
-                  </option>
-                  <option
-                    v-for="item in providers"
-                    :key="item.id"
-                    :value="item.id"
-                  >
-                    {{ item.id }}
-                  </option>
-                </select></label
-              >
-              <label
-                >{{ t("审核超时（秒）", "Timeout (seconds)")
-                }}<input
-                  v-model.number="form.policy.semantic.timeout_seconds"
-                  id="timeout"
-                  type="number"
-                  min="1"
-                  max="30"
-                  step="1"
-                  required
-              /></label>
-              <label
-                >{{ t("上下文条数", "Context messages")
-                }}<input
-                  v-model.number="form.policy.semantic.context_limit"
-                  id="context-limit"
-                  type="number"
-                  min="1"
-                  max="50"
-                  step="1"
-                  required
-              /></label>
-            </div>
-            <h2>{{ t("规则兜底", "Rule fallback") }}</h2>
+            <h2>{{ t("审核规则", "Moderation rules") }}</h2>
             <div class="switch-row">
               <span>{{ t("刷屏阈值", "Flood thresholds") }}</span>
               <span>{{ t("3秒5条 / 10秒15条 / 30秒同文5条", "5 messages / 3s; 15 / 10s; 5 identical / 30s") }}</span>
+            </div>
+            <div class="switch-row">
+              <span>{{ t("图片与表情包", "Images and stickers") }}</span>
+              <span>{{ t("10秒5张或30秒8张，直接禁言1分钟并撤回", "5 in 10s or 8 in 30s: mute for 1 minute, then recall") }}</span>
             </div>
             <div class="switch-row">
               <label for="progressive-mute">{{
@@ -1458,6 +1648,21 @@ onBeforeUnmount(() => {
             <LoaderCircle :size="18" class="spin" />{{ t("读取中", "Loading") }}
           </p>
           <template v-if="activityState">
+            <div class="lottery-views" role="group" :aria-label="t('抽奖视图', 'Lottery view')">
+              <button type="button" :aria-pressed="lotteryView === 'current'" @click="lotteryView = 'current'">
+                {{ t("进行中", "Current") }}
+              </button>
+              <button type="button" :aria-pressed="lotteryView === 'draft'" @click="lotteryView = 'draft'">
+                {{ t("草稿", "Draft") }}{{ activityDirty ? " ·" : "" }}
+              </button>
+          <button type="button" :aria-pressed="lotteryView === 'claims'" @click="lotteryView = 'claims'">
+            {{ t("领奖核验", "Claims") }}
+          </button>
+            </div>
+        <LotteryClaims v-if="lotteryView === 'claims' && bridge && botId && groupId"
+          :key="JSON.stringify([botId, groupId])" :bot="botId" :group="groupId" :bridge="bridge" :t="t" />
+        <template v-else-if="lotteryView === 'current'">
+            <p v-if="!activeLottery" class="message">{{ t("暂无进行中的活动", "No active draw") }}</p>
             <div class="control-overview">
               <div>
                 <span>{{ t("当前抽奖", "Current lottery") }}</span>
@@ -1467,7 +1672,7 @@ onBeforeUnmount(() => {
                     : t("无进行中活动", "No active draw")
                 }}</strong>
               </div>
-              <div><span>{{ t("参与口令", "Entry command") }}</span><strong>{{ activityState.current_lottery?.entry_phrase || activityState.lottery.entry_phrase || "参与抽奖" }}</strong></div>
+              <div v-if="activityState.current_lottery"><span>{{ t("参与口令", "Entry command") }}</span><strong>{{ activityState.current_lottery.entry_phrase }}</strong></div>
             </div>
             <dl
               v-if="activityState.current_lottery"
@@ -1493,11 +1698,13 @@ onBeforeUnmount(() => {
                 <dt>{{ t("报名人数", "Entries") }}</dt>
                 <dd>
                   {{ activityState.current_lottery.entries }} /
-                  {{
-                    activityState.current_lottery.capacity ||
-                    t("不限", "unlimited")
-                  }}
+                  {{ activityState.current_lottery.open_enrollment ? t("不限", "unlimited")
+                    : activityState.current_lottery.capacity || t("不限", "unlimited") }}
                 </dd>
+              </div>
+              <div v-if="activityState.current_lottery.open_enrollment">
+                <dt>{{ t("本期红包份数", "Prize packets this round") }}</dt>
+                <dd>{{ activityState.current_lottery.capacity }}</dd>
               </div>
               <div>
                 <dt>{{ t("开始时间（北京时间）", "Start time (Beijing)") }}</dt>
@@ -1505,11 +1712,25 @@ onBeforeUnmount(() => {
               </div>
               <div>
                 <dt>{{ t("开奖时间（北京时间）", "Draw time (Beijing)") }}</dt>
-                <dd>{{ activityState.current_lottery.draw_on_full ? t("报满设定人数后公布", "Publish when full") : activityState.current_lottery.status === "schedule_blocked" ? t("尚未发布，无开奖时间", "Not published; no draw time") : date(activityState.current_lottery.ends) }}{{ activityState.current_lottery.status === "scheduled" && !activityState.current_lottery.draw_on_full ? t("（预计）", " (estimated)") : "" }}</dd>
+                <dd>{{ activityState.current_lottery.draw_on_full ? t("报满设定人数后公布", "Publish when full") : activityState.current_lottery.status === "schedule_blocked" ? t("尚未发布，无开奖时间", "Not published; no draw time") : date(activityState.current_lottery.ends) }}{{ activityState.current_lottery.status === "scheduled" && !activityState.current_lottery.draw_on_full && !activityState.current_lottery.fixed_ends ? t("（预计）", " (estimated)") : "" }}</dd>
               </div>
               <div>
                 <dt>{{ t("领奖联系人", "Claim contact") }}</dt>
                 <dd>{{ activityState.current_lottery.contact }}</dd>
+              </div>
+              <div v-if="activeLottery">
+                <dt>{{ t("本期口令播报", "Current reminders") }}</dt>
+                <dd>{{ activityState.current_lottery.reminder_minutes
+                  ? t(`每 ${activityState.current_lottery.reminder_minutes} 分钟 · 不自动撤回`, `Every ${activityState.current_lottery.reminder_minutes} min · no automatic recall`)
+                  : t("关闭", "Off") }}</dd>
+              </div>
+              <div>
+                <dt>{{ t("自动结算", "Auto-close") }}</dt>
+                <dd>{{ t(`开奖后 ${activityState.current_lottery.settlement_hours ?? 8} 小时`, `${activityState.current_lottery.settlement_hours ?? 8} h after publication`) }}</dd>
+              </div>
+              <div>
+                <dt>{{ t("报名成功回复", "Entry confirmation") }}</dt>
+                <dd class="lottery-entry-reply">{{ activityState.current_lottery.entry_reply || defaultEntryReply }}</dd>
               </div>
               <div v-if="activityState.current_lottery.remarks">
                 <dt>{{ t("活动备注", "Activity remarks") }}</dt>
@@ -1534,7 +1755,85 @@ onBeforeUnmount(() => {
                 <dd>{{ label(activityState.current_lottery.error) }}</dd>
               </div>
             </dl>
-            <h2>{{ t("下一期抽奖参数", "Next lottery settings") }}</h2>
+            <div v-if="activeLottery" class="lottery-current-actions">
+              <button type="button"
+                :disabled="activitySaving || activityControlling || activityControlUnconfirmed || !['scheduled','schedule_blocked','open','blocked'].includes(activityState.current_lottery?.status)"
+                @click="prepareLotteryControl('cancel')"><Trash2 :size="17" />{{ t("取消活动", "Cancel draw") }}</button>
+            </div>
+            <template v-if="editableCurrentReservations">
+              <div class="section-heading lottery-reservation-heading">
+                <h3>{{ t("本期指定档位成员", "Current reservations") }}</h3>
+              </div>
+              <p class="message">
+                {{ t("指定不代表报名。本人须在本期有效报名，且开奖时身份仍有效，否则该份奖品随机抽给其他有效报名者。修改本期名单不影响草稿。", "A reservation is not an entry. The member must enter and remain eligible at draw time. Otherwise the prize is drawn among other eligible entrants. The draft stays unchanged.") }}
+              </p>
+              <div class="lottery-reservation-search">
+                <label>{{ t("对应固定档位", "Fixed tier") }}
+                  <select v-model="currentReservationTier" :aria-label="t('本期指定成员固定档位', 'Current reservation tier')">
+                    <option v-for="tier in activityState.current_lottery?.prize_tiers" :key="tier.amount" :value="tier.amount">
+                      {{ tier.amount }} {{ t("元", "CNY") }} · {{ tier.count }} {{ t("份", "packets") }}
+                    </option>
+                  </select>
+                </label>
+                <div class="lottery-member-query">
+                  <label>{{ t("当前群成员", "Current group member") }}
+                    <input v-model="currentReservationQuery" type="search" maxlength="64"
+                      :placeholder="t('群昵称、旺商号或内部 UID', 'Nickname, account number or UID')"
+                      autocomplete="off" :disabled="!selectedCurrentTier || currentTierSlots <= 0 || activitySaving"
+                      @keydown.enter.prevent="searchCurrentReservationMembers" />
+                  </label>
+                  <button type="button" :disabled="currentReservationSearching || !currentReservationQuery.trim() || !selectedCurrentTier || currentTierSlots <= 0 || activitySaving" @click="searchCurrentReservationMembers">
+                    <LoaderCircle v-if="currentReservationSearching" :size="16" class="spin" />
+                    <Users v-else :size="16" />{{ t("搜索", "Search") }}
+                  </button>
+                </div>
+              </div>
+              <p v-if="selectedCurrentTier && currentTierSlots <= 0" class="message" role="status">
+                {{ t("该档位已满；请选择其他档位或移除成员。", "This tier is full; choose another tier or remove a reservation.") }}
+              </p>
+              <p v-if="currentReservationError" class="message error" role="alert">{{ currentReservationError }}</p>
+              <p v-if="currentReservationSearched && !currentReservationResults.length" class="message" role="status">
+                {{ t("没找到符合条件的成员；请核对当前群及群昵称。", "No eligible member found. Check the current group and nickname.") }}
+              </p>
+              <ul v-if="currentReservationResults.length" class="lottery-member-results"
+                :aria-label="t('本期指定成员搜索结果', 'Current reservation search results')">
+                <li v-for="member in currentReservationResults" :key="member.member">
+                  <span>{{ member.name }}<small v-if="member.account_id">{{ t("旺商号", "Account") }} {{ member.account_id }}</small><small>{{ t("内部 UID", "Internal UID") }} {{ member.member }}</small></span>
+                  <button type="button"
+                    :disabled="!selectedCurrentTier || currentTierSlots <= 0 || activitySaving || currentReservations.some(item => item.member === member.member)"
+                    @click="addCurrentReservation(member.member)">
+                    <Plus :size="16" />{{ currentReservations.some(item => item.member === member.member)
+                      ? t("已指定", "Reserved") : t("指定", "Reserve") }}
+                  </button>
+                </li>
+              </ul>
+              <ul v-if="currentReservations.length" class="lottery-reserved-members">
+                <li v-for="member in currentReservations" :key="member.member">
+                  <span><strong>{{ member.name }}</strong><small v-if="member.account_id">{{ t("旺商号", "Account") }} {{ member.account_id }}</small><small>{{ t("内部 UID", "Internal UID") }} {{ member.member }} · {{ member.amount }} {{ t("元", "CNY") }}</small></span>
+                  <button type="button" class="icon-button" :title="t('移除指定成员', 'Remove reservation')"
+                    @click="removeCurrentReservation(member.member)"><Trash2 :size="17" /></button>
+                </li>
+              </ul>
+              <p v-else class="message">{{ t("未指定成员，全部档位按原规则随机分配。", "No reservations; all tiers use the default random allocation.") }}</p>
+              <div class="save-bar">
+                <span :class="{ warning: currentReservationsDirty }">
+                  {{ currentReservationsDirty ? t("指定成员有未保存更改", "Unsaved reservation changes") : t("本期指定成员已同步", "Current reservations are up to date") }}
+                </span>
+                <div class="lottery-controls">
+                  <button type="button" :disabled="activitySaving || !currentReservationsDirty" @click="resetCurrentReservations">
+                    {{ t("放弃名单修改", "Discard reservation changes") }}
+                  </button>
+                  <button type="button" class="primary" :disabled="activitySaving || !currentReservationsDirty" @click="saveActivities">
+                    <LoaderCircle v-if="activitySaving" :size="17" class="spin" />
+                    <Save v-else :size="17" />{{ t("保存本期指定成员", "Save current reservations") }}
+                  </button>
+                </div>
+              </div>
+            </template>
+            </template>
+            <template v-else>
+            <h2 class="lottery-draft-heading">{{ t("下一期抽奖参数", "Next lottery settings") }}</h2>
+            <fieldset :disabled="activitySaving" class="lottery-frozen-fields">
             <div class="field-grid">
               <label
                 >{{ t("活动名称", "Draw name")
@@ -1555,6 +1854,26 @@ onBeforeUnmount(() => {
               <label>{{ t("报名口令（整句）", "Entry phrase (exact)") }}
                 <input v-model="activityForm.entry_phrase" type="text" minlength="1" maxlength="32" required />
               </label>
+              <label>{{ t("口令播报间隔", "Entry reminders") }}
+                <select v-model.number="activityForm.reminder_minutes">
+                  <option :value="0">{{ t("关闭", "Off") }}</option>
+                  <option v-for="n in [1, 3, 5]" :key="n" :value="n">
+                    {{ t(`每 ${n} 分钟`, `Every ${n} min`) }}
+                  </option>
+                </select>
+              </label>
+              <label class="wide">
+                {{ t("报名成功回复（选填）", "Entry confirmation (optional)") }}
+                <textarea v-model="activityForm.entry_reply" rows="2" maxlength="128"
+                  :aria-label="t('报名成功回复（选填）', 'Entry confirmation (optional)')"
+                  :placeholder="defaultEntryReply" aria-describedby="lottery-reply-help" />
+                <small id="lottery-reply-help">{{ t("留空使用默认回复。{人数} 会替换为当前参与人数。机器人自动 @ 报名者，回复不自动撤回。", "Leave blank for the default. {人数} becomes the entry count. The bot mentions the entrant and keeps its reply visible.") }}</small>
+                <small class="lottery-entry-reply">{{ t("示例：@群友 ", "Example: @Member ") }}{{ (activityForm.entry_reply.trim() || defaultEntryReply).split("{人数}").join("12") }}</small>
+              </label>
+              <small class="wide">{{ t("群员发送「抽奖」或「抽奖口令」可查询本期口令，不计报名；机器人提示不自动撤回。若整句正是本期口令，则直接报名。", "Members can send 抽奖 or 抽奖口令 to check the phrase without joining. The hint stays visible. An exact entry phrase always registers instead.") }}</small>
+              <label>{{ t("开奖后自动结算（小时）", "Auto-close after draw (hours)") }}
+                <input v-model.number="activityForm.settlement_hours" type="number" min="1" max="24" step="1" required />
+              </label>
               <label v-if="activityForm.packet_mode !== 'prize'">{{ t("总金额（元）", "Total amount (CNY)") }}
                 <input v-model="activityForm.total_amount" type="number" :min="activityForm.integer_packets ? 1 : 0.01" max="999999.99" :step="activityForm.integer_packets ? 1 : 0.01" required />
               </label>
@@ -1562,11 +1881,9 @@ onBeforeUnmount(() => {
                 <input v-model="activityForm.integer_packets" type="checkbox" />
                 {{ t("仅整数元（每份至少1元）", "Whole yuan only (minimum CNY 1)") }}
               </label>
-              <label v-if="activityForm.packet_mode !== 'prize'">{{ t("开奖方式", "Draw trigger") }}
-                <select v-model="activityForm.draw_on_full" :aria-label="t('开奖方式', 'Draw trigger')">
-                  <option :value="false">{{ t("倒计时结束", "Countdown deadline") }}</option>
-                  <option :value="true">{{ t("报满人数", "When full") }}</option>
-                </select>
+              <label v-if="activityForm.packet_mode === 'tiered'" class="check">
+                <input v-model="activityForm.open_enrollment" type="checkbox" />
+                <strong>{{ t("全群报名（不限人数）", "Open to all group members") }}</strong>
               </label>
               <label v-if="activityForm.packet_mode === 'lucky'">{{ t("人气王额外奖励（元，0为不加奖）", "Luckiest winner bonus (CNY, 0 = off)") }}
                 <input v-model="activityForm.luckiest_bonus" type="number" min="0" max="999999.99" :step="activityForm.integer_packets ? 1 : 0.01" required />
@@ -1589,6 +1906,7 @@ onBeforeUnmount(() => {
                   step="1"
                   required
               /></label>
+              <div class="wide field-grid lottery-timing">
               <label
                 >{{ t("开始时间（北京时间，留空立即发送）", "Start time (Beijing, blank = immediate)")
                 }}<input
@@ -1597,18 +1915,34 @@ onBeforeUnmount(() => {
                   step="60"
                 />
               </label>
-              <label v-if="!activityForm.draw_on_full || activityForm.packet_mode === 'prize'"
-                >{{ t("倒计时（分钟）", "Countdown (minutes)")
-                }}<input
-                  v-model.number="activityForm.duration_minutes"
-                  type="number"
-                  min="1"
-                  max="10080"
-                  step="1"
-                  required
-              /></label>
+              <label>{{ t("开奖方式", "Draw trigger") }}
+                <select v-model="drawMode" :aria-label="t('开奖方式', 'Draw trigger')">
+                  <option value="calendar">{{ t("指定日期和时间", "Calendar date and time") }}</option>
+                  <option value="duration">{{ t("按报名时长", "Enrollment duration") }}</option>
+                  <option v-if="activityForm.packet_mode !== 'prize' && !openLotteryEnrollment" value="full">{{ t("报满人数", "When full") }}</option>
+                </select>
+              </label>
+              <template v-if="!drawWhenFull">
+                <template v-if="calendarDraw">
+                  <label>{{ t("开奖日期（北京时间）", "Draw date (Beijing)") }}
+                    <input v-model="drawDate" type="date" required />
+                  </label>
+                  <label>{{ t("开奖时刻（时:分:秒）", "Draw time (HH:mm:ss)") }}
+                    <input v-model="drawClock" type="time" step="1" required />
+                  </label>
+                  <div class="wide lottery-deadline" aria-live="polite">
+                    <CalendarClock :size="17" />
+                    <span v-if="drawError" class="warning">{{ drawError }}</span>
+                    <strong v-else>{{ t("北京时间", "Beijing time") }} {{ drawDeadline.replace('T', ' ') }} {{ t("开奖", "") }}</strong>
+                  </div>
+                </template>
+                <label v-else>{{ t("报名时长（分钟）", "Enrollment (minutes)") }}
+                  <input v-model.number="activityForm.duration_minutes" type="number" min="1" max="10080" step="1" required />
+                </label>
+              </template>
+              </div>
               <label
-                >{{ activityForm.packet_mode === 'prize' ? t("参与上限（0为不限）", "Entry limit (0 = unlimited)") : t("参加人数", "Participant count")
+                >{{ openLotteryEnrollment ? t("红包份数（中奖名额）", "Prize packets (winner slots)") : activityForm.packet_mode === 'prize' ? t("参与上限（0为不限）", "Entry limit (0 = unlimited)") : t("参加人数", "Participant count")
                 }}<input
                   v-model.number="activityForm.capacity"
                   type="number"
@@ -1617,11 +1951,11 @@ onBeforeUnmount(() => {
                   step="1"
                   required
               /></label>
-              <label class="check">
+              <label v-if="!openLotteryEnrollment" class="check">
                 <input v-model="activityForm.by_invites" type="checkbox" />
                 {{ t("是否按照邀请进行抽奖", "Require verified invitations") }}
               </label>
-              <label v-if="activityForm.by_invites"
+              <label v-if="!openLotteryEnrollment && activityForm.by_invites"
                 >{{ t("拉几人可以抽（有效邀请）", "Verified invites required to enter")
                 }}<input
                   v-model.number="activityForm.invite_gate"
@@ -1633,9 +1967,10 @@ onBeforeUnmount(() => {
               /></label>
               <label class="wide">{{ t("抽奖备注／参与要求（选填）", "Lottery remarks / eligibility (optional)") }}
                 <textarea v-model="activityForm.remarks" rows="3" maxlength="500"
-                  :placeholder="t('例如：须使用指定头像，昵称包含活动标识；领奖时由管理员核验。', 'For example: use the required avatar and event name tag; verified by the claim administrator.')" />
+                  :placeholder="t('例如：中奖后联系负责人，由负责人核对是否发布朋友圈。', 'For example: winners contact the organizer for manual verification of their post.')" />
               </label>
             </div>
+            </fieldset>
             <dl v-if="activityForm.packet_mode === 'lucky' && Number(activityForm.luckiest_bonus) > 0"
               class="policy-details" aria-live="polite">
               <div><dt>{{ t("人气王", "Luckiest winner") }}</dt><dd>{{ t("本期最高红包者；并列随机选1人", "Highest packet; one randomly chosen if tied") }}</dd></div>
@@ -1644,7 +1979,9 @@ onBeforeUnmount(() => {
               </div>
             </dl>
             <p class="message">
-              {{ t("活动开始后，群员发送报名口令即可参与。", "Members enter using the entry phrase after publication.") }}
+              {{ openLotteryEnrollment
+                ? t("本群成员发送报名口令即可报名；到点开奖，每人最多中一份。", "Members enter with the entry phrase. The draw closes on time, with at most one prize per person.")
+                : t("活动开始后，群员发送报名口令即可参与。", "Members enter using the entry phrase after publication.") }}
             </p>
             <template v-if="activityForm.packet_mode === 'tiered'">
               <div class="section-heading">
@@ -1672,7 +2009,11 @@ onBeforeUnmount(() => {
               <div class="section-heading lottery-reservation-heading">
                 <h3>{{ t("指定档位成员（选填）", "Reserved tier members (optional)") }}</h3>
               </div>
-              <div class="lottery-reservation-search">
+              <p class="message">{{ t("指定不代表报名。开奖时仅向已有效报名的指定成员分配该档；否则随机抽给其他有效报名者，每人最多一份。", "A reservation is not an entry. At draw time, unclaimed reservations go to other eligible entrants at random, at most one per person.") }}</p>
+              <p v-if="!activityForm.prize_tiers.length" class="message">
+                {{ t("先添加固定金额档位，才能为该档位选人。", "Add a fixed amount tier before choosing a member.") }}
+              </p>
+              <div v-else class="lottery-reservation-search">
                 <label>{{ t("对应固定档位", "Fixed tier") }}
                   <select v-model="reservedTier" :aria-label="t('指定成员对应固定档位', 'Reserved member fixed tier')">
                     <option v-for="tier in activityForm.prize_tiers" :key="tier.amount" :value="tier.amount">
@@ -1683,31 +2024,39 @@ onBeforeUnmount(() => {
                 <div class="lottery-member-query">
                   <label>{{ t("当前群成员", "Current group member") }}
                     <input v-model="reservedQuery" type="search" maxlength="64"
-                      :placeholder="t('输入名称或UID', 'Name or UID')" autocomplete="off"
+                      :placeholder="t('群昵称、旺商号或内部 UID', 'Nickname, account number or UID')" autocomplete="off"
+                      :disabled="!selectedPrizeTier || reservedSlots <= 0 || activitySaving"
                       @keydown.enter.prevent="searchReservedMembers" />
                   </label>
-                  <button type="button" :disabled="reservedSearching || !reservedQuery.trim() || !reservedTier" @click="searchReservedMembers">
+                  <button type="button" :disabled="reservedSearching || !reservedQuery.trim() || !selectedPrizeTier || reservedSlots <= 0 || activitySaving" @click="searchReservedMembers">
                     <LoaderCircle v-if="reservedSearching" :size="16" class="spin" />
                     <Users v-else :size="16" />{{ t("搜索", "Search") }}
                   </button>
                 </div>
               </div>
-              <p v-if="reservedSearched && !reservedResults.length" class="message" role="status">
-                {{ t("未找到可参与抽奖的当前群成员", "No eligible current group members found") }}
+              <p v-if="selectedPrizeTier && reservedSlots <= 0" class="message" role="status">
+                {{ t("该档位已满；请选择其他档位，或移除已指定的成员。", "This tier is full. Select another tier or remove a reservation.") }}
               </p>
-              <div v-if="reservedResults.length" class="lottery-member-results" role="radiogroup"
+              <p v-if="reservedError" class="message error" role="alert">{{ reservedError }}</p>
+              <p v-if="reservedSearched && !reservedResults.length" class="message" role="status">
+                {{ t("没找到符合条件的成员；请核对当前群及群昵称。", "No eligible member found. Check the current group and nickname.") }}
+              </p>
+              <ul v-if="reservedResults.length" class="lottery-member-results"
                 :aria-label="t('指定成员搜索结果', 'Reserved member search results')">
-                <label v-for="member in reservedResults" :key="member.member">
-                  <input v-model="reservedChosen" type="radio" name="reserved-lottery-member" :value="member.member" />
-                  <span>{{ member.name }}<small>UID {{ member.member }}</small></span>
-                </label>
-                <button type="button" :disabled="!reservedChosen || !reservedTier" @click="addReservedMember">
-                  <Plus :size="16" />{{ t("加入指定方案", "Add reservation") }}
-                </button>
-              </div>
+                <li v-for="member in reservedResults" :key="member.member">
+                  <span>{{ member.name }}<small v-if="member.account_id">{{ t("旺商号", "Account") }} {{ member.account_id }}</small><small>{{ t("内部 UID", "Internal UID") }} {{ member.member }}</small></span>
+                  <button type="button"
+                    :disabled="!selectedPrizeTier || reservedSlots <= 0 || activitySaving || activityForm.reserved_members.some(item => item.member === member.member)"
+                    :aria-label="t(`指定 ${member.name}`, `Reserve for ${member.name}`)"
+                    @click="addReservedMember(member.member)">
+                    <Plus :size="16" />{{ activityForm.reserved_members.some(item => item.member === member.member)
+                      ? t("已指定", "Reserved") : t("指定", "Reserve") }}
+                  </button>
+                </li>
+              </ul>
               <ul v-if="activityForm.reserved_members.length" class="lottery-reserved-members">
                 <li v-for="member in activityForm.reserved_members" :key="member.member">
-                  <span><strong>{{ member.name }}</strong><small>UID {{ member.member }} · {{ member.amount }} {{ t("元", "CNY") }}</small></span>
+                  <span><strong>{{ member.name }}</strong><small v-if="member.account_id">{{ t("旺商号", "Account") }} {{ member.account_id }}</small><small>{{ t("内部 UID", "Internal UID") }} {{ member.member }} · {{ member.amount }} {{ t("元", "CNY") }}</small></span>
                   <button type="button" class="icon-button" :title="t('移除指定成员', 'Remove reservation')"
                     :aria-label="t(`移除${member.name}的指定档位`, `Remove ${member.name}'s reserved tier`)"
                     @click="activityForm.reserved_members = activityForm.reserved_members.filter(item => item.member !== member.member)">
@@ -1718,30 +2067,23 @@ onBeforeUnmount(() => {
               <p v-else class="message">{{ t("未指定成员，全部档位按原规则随机分配。", "No reservations; all tiers use the default random allocation.") }}</p>
             </template>
             <div class="save-bar">
-              <span :class="{ warning: activityDirty }">{{
+              <span :class="{ warning: activityDirty }" aria-live="polite">{{
                 activityDirty
-                  ? t("活动参数有未保存更改", "Unsaved activity changes")
-                  : t("活动参数已同步", "Activity settings are current")
+                  ? t("先保存抽奖参数，再发布。", "Save settings before publishing.")
+                  : activeLottery ? t("本期结束后可发布下一期。", "The next draw can be published when this one ends.")
+                    : t("活动参数已同步", "Activity settings are current")
               }}</span>
               <div class="lottery-controls">
-                <button v-if="!activeLottery" type="button" class="primary"
-                  :disabled="activityDirty || activitySaving || activityControlling || activityControlUnconfirmed"
-                  @click="controlLottery('start')"><CalendarClock :size="17" />
-                  {{ activityForm.start_at ? t("预约发布", "Schedule draw") : t("开启活动", "Start draw") }}
-                </button>
-                <button v-else type="button"
-                  :disabled="activityDirty || activitySaving || activityControlling || activityControlUnconfirmed || !['scheduled','schedule_blocked','open','blocked'].includes(activityState.current_lottery?.status)"
-                  @click="controlLottery('cancel')"><Trash2 :size="17" />{{ t("取消活动", "Cancel draw") }}</button>
                 <button
                   type="button"
                   :disabled="activitySaving || !activityDirty"
                   @click="fillActivityForm"
                 >
-                  {{ t("还原", "Reset") }}</button
+                    {{ t("还原", "Reset") }}</button
                 ><button
                   type="button"
                   class="primary"
-                  :disabled="activitySaving || !activityDirty"
+                  :disabled="activitySaving || !activityDirty || !!drawError"
                   @click="saveActivities"
                 >
                   <LoaderCircle
@@ -1751,11 +2093,17 @@ onBeforeUnmount(() => {
                   /><Save v-else :size="17" />{{
                     activitySaving
                       ? t("保存中", "Saving")
-                      : t("保存抽奖参数", "Save lottery settings")
+                      : t("保存草稿", "Save draft")
                   }}
+                </button>
+                <button v-if="!activeLottery" type="button" class="primary"
+                  :disabled="activityDirty || activitySaving || activityControlling || activityControlUnconfirmed || !activityState.lottery.prize || !!drawError"
+                  @click="prepareLotteryControl('start')"><CalendarClock :size="17" />
+                  {{ activityForm.start_at ? t("预约发布", "Schedule draw") : t("开启活动", "Start draw") }}
                 </button>
               </div>
             </div>
+            </template>
           </template>
         </section>
         <section v-if="tab === 'invite-rewards'" id="panel-invite-rewards" role="tabpanel" aria-labelledby="tab-invite-rewards">
@@ -2045,36 +2393,6 @@ onBeforeUnmount(() => {
                 <tr v-if="!audit.sanctions.length">
                   <td colspan="7" class="table-empty">
                     {{ t("暂无自动处罚", "No automatic sanctions") }}
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <h2>{{ t("最近 AI 审核", "Recent AI reviews") }}</h2>
-          <div class="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>{{ t("时间", "Time") }}</th>
-                  <th>{{ t("结论", "Decision") }}</th>
-                  <th>{{ t("类别", "Category") }}</th>
-                  <th>{{ t("原因", "Reason") }}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="row in audit.reviews" :key="row.message">
-                  <td>{{ date(row.created) }}</td>
-                  <td>
-                    <span class="badge" :class="row.decision">{{
-                      label(row.decision)
-                    }}</span>
-                  </td>
-                  <td>{{ label(row.category) }}</td>
-                  <td class="reason">{{ row.reason }}</td>
-                </tr>
-                <tr v-if="!audit.reviews.length">
-                  <td colspan="4" class="table-empty">
-                    {{ t("暂无 AI 审核记录", "No AI reviews") }}
                   </td>
                 </tr>
               </tbody>
@@ -2381,27 +2699,56 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </div>
+    <dialog ref="lotteryDialog" class="lottery-dialog" aria-labelledby="lottery-confirm-title"
+      @close="lotteryConfirmation = null">
+      <h2 id="lottery-confirm-title">{{ lotteryConfirmation?.title }}</h2>
+      <p v-for="(line, index) in lotteryConfirmation?.lines" :key="index">{{ line }}</p>
+      <div class="lottery-controls">
+        <button type="button" autofocus @click="lotteryDialog?.close()">{{ t("返回", "Back") }}</button>
+        <button type="button" class="primary" @click="controlLottery">
+          {{ lotteryConfirmation?.action === "cancel" ? t("确认取消", "Confirm cancellation") : t("确认", "Confirm") }}
+        </button>
+      </div>
+    </dialog>
   </main>
 </template>
 
 <style scoped>
-.lottery-remarks { white-space: pre-wrap; overflow-wrap: anywhere; }
+.lottery-entry-reply, .lottery-remarks { white-space: pre-wrap; overflow-wrap: anywhere; }
+.lottery-frozen-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
+.lottery-timing { align-items: end; margin-top: 0; padding: 16px 0; border-block: 1px solid var(--border); }
+.lottery-timing select { appearance: auto; border: 1px solid var(--border); border-radius: 5px; padding: 7px 10px; }
+.lottery-frozen-fields input:is([type="date"], [type="time"], [type="datetime-local"]) {
+  width: 100%; min-width: 0; min-height: 38px; padding: 7px 10px; box-sizing: border-box;
+  color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 5px;
+}
+.lottery-deadline { display: flex; align-items: center; gap: 8px; color: var(--primary, #087564); font-size: 14px; font-variant-numeric: tabular-nums; }
+.lottery-deadline svg { flex-shrink: 0; }
+.lottery-current-actions { display: flex; justify-content: flex-end; }
+.lottery-draft-heading { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--border); }
 .lottery-tier-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 36px; gap: 12px; align-items: end; margin-bottom: 12px; }
 .lottery-tier-row label { min-width: 0; display: grid; gap: 6px; }
 .lottery-tier-row input { width: 100%; min-width: 0; box-sizing: border-box; }
+.lottery-views { display: flex; gap: 8px; margin: 12px 0 18px; border-bottom: 1px solid var(--border); }
+.lottery-views button { flex: 1; max-width: 160px; background: transparent; border: 0; border-radius: 0; border-bottom: 3px solid transparent; color: var(--muted); }
+.lottery-views button[aria-pressed="true"] { color: var(--primary, #087564); border-color: currentColor; font-weight: 700; }
 .lottery-reservation-heading { margin-top: 20px; }
 .lottery-reservation-search { display: grid; grid-template-columns: minmax(180px, .7fr) minmax(0, 1.3fr); gap: 12px; align-items: end; }
 .lottery-reservation-search > label, .lottery-member-query label { display: grid; gap: 6px; min-width: 0; }
 .lottery-member-query { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; min-width: 0; }
 .lottery-reservation-search input, .lottery-reservation-search select { width: 100%; min-width: 0; box-sizing: border-box; }
-.lottery-member-results { display: grid; gap: 0; margin: 12px 0; max-height: 280px; overflow: auto; }
-.lottery-member-results label { display: flex; align-items: center; gap: 8px; padding: 10px 4px; border-bottom: 1px solid var(--border); }
+.lottery-member-results { list-style: none; padding: 0; margin: 12px 0; max-height: 280px; overflow: auto; }
+.lottery-member-results li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 6px 4px; border-bottom: 1px solid var(--border); }
 .lottery-member-results span, .lottery-reserved-members span { min-width: 0; overflow-wrap: anywhere; }
 .lottery-member-results small, .lottery-reserved-members small { display: block; color: var(--muted); font-size: 12px; }
-.lottery-member-results button { justify-self: start; margin-top: 10px; }
 .lottery-reserved-members { list-style: none; padding: 0; margin: 12px 0; }
 .lottery-reserved-members li { display: grid; grid-template-columns: minmax(0, 1fr) 36px; gap: 12px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--border); }
 .lottery-controls { flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+.lottery-dialog { width: min(460px, calc(100% - 32px)); box-sizing: border-box; padding: 20px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
+.lottery-dialog::backdrop { background: rgb(0 0 0 / .42); }
+.lottery-dialog h2 { margin: 0 0 16px; }
+.lottery-dialog p { margin: 0 0 8px; }
+.lottery-dialog .lottery-controls { display: flex; gap: 8px; margin-top: 16px; }
 @media (max-width: 640px) {
   .lottery-reservation-search { grid-template-columns: minmax(0, 1fr); }
 }

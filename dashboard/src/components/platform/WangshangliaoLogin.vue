@@ -59,8 +59,8 @@
     >
       {{
         label(
-          `本次运行有 ${receiveDecodeFailures} 条消息未通过解析或验证，未交给 AI、群管或结账处理。账号在线不代表这些消息已处理成功，请核对 AstrBot 日志。`,
-          `${receiveDecodeFailures} messages failed decoding or verification during this run and were not sent to AI, moderation, or settlement. Being online does not mean they were processed. Check the AstrBot logs.`,
+          `本次运行有 ${receiveDecodeFailures} 条消息未通过解析或验证，未交给群管或结账处理。账号在线不代表这些消息已处理成功，请核对 AstrBot 日志。`,
+          `${receiveDecodeFailures} messages failed decoding or verification during this run and were not sent to moderation or settlement. Being online does not mean they were processed. Check the AstrBot logs.`,
         )
       }}
     </v-alert>
@@ -275,8 +275,8 @@
         )
       }}</v-alert>
       <div class="d-flex flex-wrap ga-2">
-        <v-chip size="small" variant="tonal" :color="businessActive === true ? 'success' : businessActive === false ? 'warning' : undefined">
-          {{ businessActive === true ? label('业务运行中', 'Business active') : businessActive === false ? label('业务暂停', 'Business suspended') : label('业务状态待核实', 'Business status unavailable') }}
+        <v-chip size="small" variant="tonal" :color="businessRunning ? 'success' : businessActive === false ? 'warning' : undefined">
+          {{ businessStatus }}
         </v-chip>
         <v-chip size="small" variant="tonal">
           {{ groupsKnown ? `${label('已启用群', 'Enabled groups')} ${enabledGroupOptions.length}` : label('启用群数待核实', 'Enabled-group count unavailable') }}
@@ -397,6 +397,14 @@ const errorMessages = computed(() => {
       "请完成安全验证",
       "Complete the verification.",
     ],
+    client_check_failed: [
+      "旺商聊客户端校验未通过（1200）。请检查接入器兼容性，勿反复登录。",
+      "Wangshangliao client check failed (1200). Check adapter compatibility instead of signing in repeatedly.",
+    ],
+    client_upgrade_required: [
+      "旺商聊要求升级客户端（1200）。请先更新接入器，再恢复连接。",
+      "Wangshangliao requires a client upgrade (1200). Update the adapter before reconnecting.",
+    ],
     nim_kicked: [
       "旺商聊已断开此消息连接。请先核对官方 App 或其他设备的登录情况，再重新登录；不能仅据此判断账号被封。",
       "Wangshangliao closed this messaging connection. Check sign-ins in the official app or on other devices, then sign in again. This alone does not establish an account ban.",
@@ -508,10 +516,6 @@ const errorMessages = computed(() => {
       "登录验证已完成，但群设置发生变化，连接尚未保存。请刷新核对；群设置需在旺商聊管理页单独保存。",
       "Authentication completed, but group settings changed and the connection was not saved. Refresh and review them; save group settings separately under Wangshangliao Management.",
     ],
-    ai_routes_invalid: [
-      "登录验证已完成，但现有模型与群配置不匹配，连接尚未保存。请在旺商聊管理页核对配置，不要重复提交安全码。",
-      "Authentication completed, but the existing model routes do not match the groups. Check Wangshangliao Management instead of resubmitting the security code.",
-    ],
     developer_test_invalid: [
       "登录验证已完成，但测试配置与当前群设置不匹配，连接尚未保存。请在旺商聊管理页核对测试配置。",
       "Authentication completed, but the test configuration does not match the current groups. Check the test settings under Wangshangliao Management.",
@@ -585,7 +589,7 @@ async function saveAuthenticated() {
     const fields = [
       "id", "type", "enable", "name", "login_method",
       ...(!props.existing || !managedPolicy
-        ? ["enabled_groups", "reply_groups", "ai_routes",
+        ? ["enabled_groups", "reply_groups",
           "proactive_send", "moderation", "developer_test"]
         : []),
     ];
@@ -595,7 +599,6 @@ async function saveAuthenticated() {
       account_id: flow.value.account_id,
       nickname: flow.value.nickname,
     };
-    if (config.ai_routes) config.ai_routes = { groups: config.ai_routes.groups || {} };
     if (config.proactive_send) config.proactive_send = {
       ...config.proactive_send,
       targets: (config.proactive_send.targets || []).filter((target: string) => /^\d+$/.test(target)),
@@ -603,7 +606,7 @@ async function saveAuthenticated() {
     if (config.developer_test?.scopes) config.developer_test = {
       ...config.developer_test,
       scopes: config.developer_test.scopes.filter((scope: string) =>
-        ["group_commands", "group_ai", "group_rules"].includes(scope)),
+        ["group_commands", "group_rules"].includes(scope)),
     };
     const response = props.existing ? await botApi.update(props.modelValue.id, config) : await botApi.create(config);
     if (response.data.status !== 'ok')
@@ -623,7 +626,6 @@ async function saveAuthenticated() {
       'login_configuration_unavailable',
       'platform_config_fields',
       'login_business_settings_changed',
-      'ai_routes_invalid',
       'developer_test_invalid',
     ].includes(reason) ? reason : 'login_save_failed';
   } finally {
@@ -647,6 +649,14 @@ const businessActive = computed(() => typeof props.runtimeStat?.business_active 
   : typeof props.modelValue._business_active === "boolean"
     ? props.modelValue._business_active
     : null);
+const businessRunning = computed(() => businessActive.value === true &&
+  props.runtimeStat?.connection_state === "online" && !businessAuthExpired.value);
+const businessStatus = computed(() => {
+  if (businessRunning.value) return label("业务运行中", "Business active");
+  if (businessActive.value === true) return label("业务已启用", "Business enabled");
+  if (businessActive.value === false) return label("业务暂停", "Business suspended");
+  return label("业务状态待核实", "Business status unavailable");
+});
 const connectionNotice = computed<{
   type: "success" | "info" | "warning" | "error";
   title: string;

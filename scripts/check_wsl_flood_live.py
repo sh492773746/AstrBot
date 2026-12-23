@@ -24,11 +24,32 @@ from astrbot.core.platform.sources.wangshangliao.directory import member_directo
 from astrbot.core.platform.sources.wangshangliao.moderation import execute
 from astrbot.core.platform.sources.wangshangliao.policy import authorize_action
 from astrbot.core.platform.sources.wangshangliao.storage import Ledger, Vault
-from scripts.check_wsl_authorization_live import BOT, GROUP, PROFILE, RECEIVER, rows
-from scripts.check_wsl_migration_dialogue import PREFIX, ReadOnlyDialogue
+from scripts.check_wsl_authorization_live import (
+    BOT,
+    GROUP,
+    PROFILE,
+    RECEIVER,
+    Matrix,
+    rows,
+)
 
+PREFIX = "/api/v1/plugins/extensions/wangshangliao_moderation"
 ORDINARY_INSTANCE = "wangshangliao_398b2245"
 ORDINARY_ACCOUNT = "23691273"
+
+
+class FloodDashboard:
+    api = Matrix.api
+
+    def __init__(self, client, evidence):
+        self.client = client
+        self.evidence = evidence
+
+    def save(self, name, value):
+        path = self.evidence / name
+        with path.open("w", encoding="utf-8") as handle:
+            path.chmod(0o600)
+            json.dump(value, handle, ensure_ascii=False, indent=2)
 
 
 class LiveFlood:
@@ -37,7 +58,7 @@ class LiveFlood:
     def __init__(self, client, http, output):
         self.client = client
         self.output = output
-        self.dashboard = ReadOnlyDialogue(client, output)
+        self.dashboard = FloodDashboard(client, output)
         self.deployment = Deployment.load()
         self.sender = BusinessClient(self.deployment, http)
         self.admin = BusinessClient(self.deployment, http)
@@ -47,7 +68,6 @@ class LiveFlood:
         self.original_profile = None
         self.original_settings = None
         self.profile_changed = False
-        self.semantic_changed = False
         self.mute_possible = False
         self.tasks = []
         self.events = []
@@ -364,7 +384,7 @@ class LiveFlood:
         operation = None
         rec = []
         trigger = []
-        # Earlier ordinary messages can already be in the real semantic-review lane.
+        # Earlier ordinary messages may already be under review.
         # Wait for their bounded processing without disabling production AI review.
         for _ in range(480):
             rec = rows(
@@ -510,22 +530,7 @@ class LiveFlood:
             (BOT, GROUP, ORDINARY_ACCOUNT),
         )[0]["n"]
         assert baseline == 0, "Do not reset existing production warning counts"
-        receiver = next(
-            b for b in self.original_settings["bots"] if b["id"] == RECEIVER
-        )
-        self.semantic_original = copy.deepcopy(receiver["moderation"]["semantic"])
-        semantic = {**self.semantic_original, "enabled": False}
-        self.semantic_changed = True
-        await self.dashboard.api(
-            "POST",
-            PREFIX + "/settings",
-            {
-                "bot_id": RECEIVER,
-                "revision": receiver["revision"],
-                "policy": {"semantic": semantic},
-            },
-        )
-        self.result["content_route"] = "live_rule_fallback_not_ai_classification"
+        self.result["content_route"] = "native_rules"
         mids = []
         for n in range(4):
             self.mute_possible = True
@@ -647,23 +652,6 @@ class LiveFlood:
                     )
                 except Exception as exc:
                     cleanup_errors.append("profile:" + type(exc).__name__)
-            if self.semantic_changed:
-                try:
-                    settings = await self.dashboard.api("GET", PREFIX + "/settings")
-                    receiver = next(b for b in settings["bots"] if b["id"] == RECEIVER)
-                    semantic = copy.deepcopy(receiver["moderation"]["semantic"])
-                    semantic["enabled"] = self.semantic_original["enabled"]
-                    await self.dashboard.api(
-                        "POST",
-                        PREFIX + "/settings",
-                        {
-                            "bot_id": RECEIVER,
-                            "revision": receiver["revision"],
-                            "policy": {"semantic": semantic},
-                        },
-                    )
-                except Exception as exc:
-                    cleanup_errors.append("semantic:" + type(exc).__name__)
             if self.original_invite_rules:
                 try:
                     from astrbot.core.platform.sources.wangshangliao.storage import (

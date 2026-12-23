@@ -79,6 +79,8 @@ async def test_keyword_review_is_independent_of_chat_rate_limit(bot, state):
         "拿扶＋22406063",
         "五四三三三每天不定时爆料网红视频",
         "first\nsecond\nthird\nfourth\nfifth\nsixth\nseventh\neighth",
+        "进来观看每人送18🧧",
+        "三个8，569大海团队正在开会 进来看的送18🧧",
     ],
 )
 async def test_high_confidence_ads_use_the_fastlane_without_custom_keywords(
@@ -414,7 +416,7 @@ async def test_busy_benign_traffic_does_not_hide_a_later_ad(bot):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("switch", ["advertising", "semantic", "command", "history"])
-async def test_ingress_does_not_override_disabled_rules_or_semantic_review(bot, switch):
+async def test_ingress_ignores_retired_ai_flags_but_respects_rule_boundaries(bot, switch):
     bot.config["moderation"].update(mute_keywords=["fixture-ad"], flood_enabled=False)
     if switch == "advertising":
         bot.config["moderation"]["advertising_enabled"] = False
@@ -426,7 +428,7 @@ async def test_ingress_does_not_override_disabled_rules_or_semantic_review(bot, 
         "添加关键词 fixture-ad" if switch == "command" else "fixture-ad",
         stamp=int((time.time() - 301) * 1000) if switch == "history" else None,
     )
-    assert "_ingress_content" not in payload
+    assert ("_ingress_content" in payload) is (switch == "semantic")
 
 
 @pytest.mark.parametrize(

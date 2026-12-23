@@ -27,6 +27,8 @@ from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
 from .syntax import recognize_command
 
 CPU_BATCH_SIZE = 32
+READ_BATCH_SIZE = 512
+REDUCE_BATCH_SIZE = 256
 NORMALIZED_CACHE_BATCHES = 512
 
 
@@ -122,12 +124,13 @@ def _message_batch(rows, nim_account, lower, upper):
         if not lower <= stamp < upper:
             continue
         # Strip only a transport-verified leading bot mention.
-        encoded_text = text.encode("utf-16-le", errors="replace")
         spans = payload.get("mention_spans", [])
         if not isinstance(spans, list) or any(
             not isinstance(span, dict) for span in spans
         ):
             continue
+        encoded_text = text.encode("utf-16-le", errors="replace") if spans else b""
+        original = text
         for span in spans:
             stop = span.get("end", 0)
             if (
@@ -148,7 +151,9 @@ def _message_batch(rows, nim_account, lower, upper):
             for char in unicodedata.normalize("NFKC", text).casefold()
             if not char.isspace() and unicodedata.category(char) != "Cf"
         )
-        if recognize_command(text) or not any(char.isalnum() for char in normalized):
+        if (text != original and recognize_command(text)) or not any(
+            char.isalnum() for char in normalized
+        ):
             continue
         name = _display_name(
             payload.get("name"),
@@ -158,6 +163,13 @@ def _message_batch(rows, nim_account, lower, upper):
         digest = hashlib.sha256(normalized.encode()).digest()
         messages.append((stamp, str(mid), user, name, digest))
     return sorted(messages)
+
+
+def _normalize_batch(rows, account, nim_account, lower, upper):
+    """Keep decoded message bodies in the worker until reduced to compact tuples."""
+    return tuple(
+        _message_batch(_decode_batch(rows, account), nim_account, lower, upper)
+    )
 
 
 def _digest_batch(digest, rows):
@@ -183,7 +195,7 @@ def _reduce_batch(messages, state):
         Whether any candidates were consumed.
     """
     counts, names, last_counted, repeated, reached = state
-    rows = list(islice(messages, CPU_BATCH_SIZE))
+    rows = list(islice(messages, REDUCE_BATCH_SIZE))
     for stamp, _mid, user, name, digest in rows:
         if name:
             names[user] = name
@@ -203,6 +215,7 @@ class DailyRankings:
 
     def __init__(self):
         self.lock = asyncio.Lock()
+        self.settled_lock = asyncio.Lock()
         self.cache = {}
         self.settled_cache = OrderedDict()
         self.normalized_cache = OrderedDict()
@@ -313,7 +326,8 @@ class DailyRankings:
                 raise ProtocolError("ranking_scope")
             return result
 
-        async with self.lock:
+        # Settled whitelist scans use a distinct cache key and must not block live queries.
+        async with self.settled_lock if settled else self.lock:
             if scope() != identity:
                 raise ProtocolError("ranking_scope")
             yesterday = (
@@ -377,6 +391,9 @@ class DailyRankings:
                 async with aiosqlite.connect(
                     f"{path.resolve().as_uri()}?mode=ro", uri=True
                 ) as db:
+                    # Metadata and missing payload reads must see the same rows,
+                    # even if retention prunes a payload between those reads.
+                    await db.execute("BEGIN")
                     async with db.execute(
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     ) as cursor:
@@ -392,111 +409,110 @@ class DailyRankings:
                         async with db.execute(
                             "SELECT i.message FROM inbox i JOIN outbox o ON o.key=? || i.message "
                             "WHERE i.account=? AND i.team=? AND i.received_at>=? "
+                            "AND i.received_at<? "
                             "AND o.state IN ('accepted','verified','unknown','sending')",
                             (
                                 f"recall/{account}/{group}/",
                                 account,
                                 group,
                                 start.timestamp(),
+                                end.timestamp(),
                             ),
                         ) as cursor:
                             violations.update(row[0] for row in await cursor.fetchall())
                     source = None
+                    digest = None
+                    # A recall can arrive today for yesterday's message. Bind
+                    # invalidation to the source rows, not the recall date.
+                    source_violations = set()
+                    source_batches = []
                     if previous_day and now >= end.timestamp() + 30:
                         # Ingested payloads are immutable until retention pruning.
                         # Check every row's identity/state/pruning marker and all
                         # recall evidence before reusing yesterday's calculation.
                         digest = hashlib.sha256()
-                        async with db.execute(
-                            "SELECT rowid,message,state,pruned_at FROM inbox "
-                            "WHERE account=? AND team=? AND received_at>=? AND received_at<? "
-                            "ORDER BY rowid",
-                            (
-                                account,
-                                group,
-                                start.timestamp(),
-                                end.timestamp(),
-                            ),
-                        ) as cursor:
-                            while rows := await cursor.fetchmany(CPU_BATCH_SIZE):
-                                scanned += len(rows)
-                                if scanned > 100000:
-                                    raise ProtocolError("ranking_limit")
+                    async with db.execute(
+                        "SELECT rowid,message,state,pruned_at FROM inbox "
+                        "WHERE account=? AND team=? AND received_at>=? AND received_at<? "
+                        "ORDER BY rowid",
+                        (account, group, start.timestamp(), end.timestamp()),
+                    ) as cursor:
+                        while rows := await cursor.fetchmany(READ_BATCH_SIZE):
+                            scanned += len(rows)
+                            if scanned > 100000:
+                                raise ProtocolError("ranking_limit")
+                            batches = [
+                                tuple(rows[offset : offset + CPU_BATCH_SIZE])
+                                for offset in range(0, len(rows), CPU_BATCH_SIZE)
+                            ]
+                            source_batches.extend(batches)
+                            if digest is not None:
+                                source_violations.update(
+                                    row[1] for row in rows if row[1] in violations
+                                )
                                 await offload(_digest_batch, digest, rows)
+                    if digest is not None:
                         source = (
                             path.resolve(),
                             path.stat().st_ino,
                             digest.digest(),
-                            frozenset(violations),
+                            frozenset(source_violations),
                             identity,
                         )
                         cached_settled = self.settled_cache.get(key)
                         if cached_settled and cached_settled[0] == source:
                             ranked = cached_settled[1]
                             reused = True
-                        scanned = 0
                     if not reused:
-                        async with db.execute(
-                            "SELECT rowid,message,state,pruned_at,payload FROM inbox "
-                            "WHERE account=? AND team=? AND received_at>=? AND received_at<? "
-                            "ORDER BY rowid",
-                            (account, group, start.timestamp(), end.timestamp()),
-                        ) as cursor:
-                            while rows := await cursor.fetchmany(CPU_BATCH_SIZE):
-                                scanned += len(rows)
-                                if scanned > 100000:
-                                    raise ProtocolError("ranking_limit")
-                                source_key = (
-                                    identity,
-                                    group,
-                                    date,
-                                    tuple(tuple(row[:4]) for row in rows),
+                        cutoff = min(end.timestamp(), now - 30 if settled else now + 1)
+                        for rows in source_batches:
+                            source_key = (identity, group, date, rows)
+                            normalized = self.normalized_cache.get(source_key)
+                            if normalized is None:
+                                # Fetch only cache misses by their verified rowids.
+                                # The read transaction keeps pruning/state markers
+                                # paired with these immutable source payloads.
+                                async with db.execute(
+                                    "SELECT message,payload,state FROM inbox "
+                                    f"WHERE rowid IN ({','.join('?' for _ in rows)}) "
+                                    "ORDER BY rowid",
+                                    tuple(row[0] for row in rows),
+                                ) as cursor:
+                                    batch = await cursor.fetchall()
+                                normalized = await offload(
+                                    _normalize_batch,
+                                    batch,
+                                    account,
+                                    nim_account,
+                                    start.timestamp(),
+                                    end.timestamp(),
                                 )
-                                normalized = self.normalized_cache.get(source_key)
-                                if normalized is None:
-                                    # Inbox payloads are immutable until pruning.
-                                    # Row identity/state/pruning markers invalidate
-                                    # cached normalization without retaining text.
-                                    batch = await offload(
-                                        _decode_batch,
-                                        tuple((row[1], row[4], row[2]) for row in rows),
-                                        account,
-                                    )
-                                    normalized = tuple(
-                                        await offload(
-                                            _message_batch,
-                                            batch,
-                                            nim_account,
-                                            start.timestamp(),
-                                            end.timestamp(),
+                            normalized_updates[source_key] = normalized
+                            while len(normalized_updates) > NORMALIZED_CACHE_BATCHES:
+                                normalized_updates.popitem(last=False)
+                            # Recall evidence, managed identities and settlement
+                            # remain live even when payload decoding is reused.
+                            messages.append(
+                                [
+                                    entry
+                                    for entry in normalized
+                                    if entry[1] not in violations
+                                    and entry[0] < cutoff
+                                    and (
+                                        not is_managed_account(entry[2])
+                                        or fixture
+                                        and fixture.ranking
+                                        and rule_target(
+                                            adapter, group, entry[2], entry[1]
                                         )
                                     )
-                                normalized_updates[source_key] = normalized
-                                while (
-                                    len(normalized_updates) > NORMALIZED_CACHE_BATCHES
-                                ):
-                                    normalized_updates.popitem(last=False)
-                                cutoff = min(
-                                    end.timestamp(), now - 30 if settled else now + 1
-                                )
-                                # Recall evidence, managed identities and settlement
-                                # remain live even when payload decoding is reused.
-                                messages.append(
-                                    [
-                                        entry
-                                        for entry in normalized
-                                        if entry[1] not in violations
-                                        and entry[0] < cutoff
-                                        and (
-                                            not is_managed_account(entry[2])
-                                            or fixture
-                                            and fixture.ranking
-                                            and rule_target(
-                                                adapter, group, entry[2], entry[1]
-                                            )
-                                        )
-                                    ]
-                                )
+                                ]
+                            )
+                            # Cache hits have no DB/CPU await of their own.
+                            if len(messages) % (READ_BATCH_SIZE // CPU_BATCH_SIZE) == 0:
+                                await asyncio.sleep(0)
+                                if scope() != identity:
+                                    raise ProtocolError("ranking_scope")
                 if not reused:
                     counts, names, last_counted, repeated, reached = {}, {}, {}, {}, {}
                     state = (counts, names, last_counted, repeated, reached)

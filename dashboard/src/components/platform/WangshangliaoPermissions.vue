@@ -27,15 +27,6 @@
     <v-text-field type="number" :model-value="policy.cooldown_seconds ?? 60" @update:model-value="set('cooldown_seconds', Number($event))" :label="t('每群处罚冷却（秒）', 'Per-group penalty cooldown (seconds)')" :min="10" :max="86400" variant="outlined" />
     <v-switch :model-value="policy.automation_enabled || false" @update:model-value="set('automation_enabled', !!$event)" :label="t('自动违规处理', 'Automatic moderation')" color="primary" hide-details inset />
     <template v-if="policy.automation_enabled">
-      <v-switch :model-value="policy.semantic.enabled === true" @update:model-value="setSemantic('enabled', !!$event)" :label="t('AI 上下文语义审核', 'AI contextual moderation')" color="primary" hide-details inset />
-      <template v-if="policy.semantic.enabled">
-        <div>
-          <label class="text-body-2">{{ t('审核模型', 'Moderation model') }}</label>
-          <ProviderSelector :model-value="policy.semantic.provider_id || ''" provider-type="chat_completion" @update:model-value="setSemantic('provider_id', $event)" />
-        </div>
-        <v-text-field type="number" :model-value="policy.semantic.timeout_seconds ?? 12" @update:model-value="setSemantic('timeout_seconds', Number($event))" :label="t('AI 审核超时（秒）', 'AI timeout (seconds)')" :min="1" :max="30" variant="outlined" />
-        <v-text-field type="number" :model-value="policy.semantic.context_limit ?? 20" @update:model-value="setSemantic('context_limit', Number($event))" :label="t('同群上下文条数', 'Recent group message limit')" :min="1" :max="50" variant="outlined" />
-      </template>
       <v-combobox :model-value="policy.mute_keywords" @update:model-value="set('mute_keywords', $event)" :label="t('禁言关键词', 'Mute keywords')" multiple chips closable-chips variant="outlined" />
       <v-combobox :model-value="policy.kick_keywords" @update:model-value="set('kick_keywords', $event)" :label="t('踢出关键词', 'Removal keywords')" multiple chips closable-chips variant="outlined" />
       <v-switch :model-value="policy.recall_enabled" @update:model-value="set('recall_enabled', !!$event)" :label="t('首次违规起撤回消息', 'Recall from first violation')" color="primary" hide-details inset />
@@ -46,7 +37,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { useI18n } from '@/i18n/composables';
-import ProviderSelector from '@/components/shared/ProviderSelector.vue';
 const props = defineProps<{ modelValue: Record<string, any>; groups: Array<{ id: string; name: string }> }>();
 const emit = defineEmits(['update:modelValue']);
 const { locale } = useI18n();
@@ -55,14 +45,13 @@ const groupTargets = computed(() => (props.modelValue.proactive_send?.targets ||
 const proactiveTargets = computed(() => props.groups.map(group => ({ title: t('群 · ', 'Group · ') + group.name, value: group.id })));
 const policy = computed(() => {
   const old = props.modelValue.moderation || {};
-  return { ...old, semantic: old.semantic || {}, auto_kick: old.auto_kick || {}, card_auto: old.card_auto || {}, card_suffix: old.card_suffix || {}, enabled: old.enabled === true, permissions: Object.fromEntries(Object.entries(old.permissions || {}).filter(([key, value]) => /^\d+$/.test(key) && Array.isArray(value))), automation_enabled: old.automation_enabled === true, keywords: old.keywords || [], mute_keywords: old.mute_keywords ?? old.keywords ?? [], kick_keywords: old.kick_keywords || [], recall_enabled: old.recall_enabled === true, cooldown_seconds: old.cooldown_seconds ?? 60 };
+  return { ...old, auto_kick: old.auto_kick || {}, card_auto: old.card_auto || {}, card_suffix: old.card_suffix || {}, enabled: old.enabled === true, permissions: Object.fromEntries(Object.entries(old.permissions || {}).filter(([key, value]) => /^\d+$/.test(key) && Array.isArray(value))), automation_enabled: old.automation_enabled === true, keywords: old.keywords || [], mute_keywords: old.mute_keywords ?? old.keywords ?? [], kick_keywords: old.kick_keywords || [], recall_enabled: old.recall_enabled === true, cooldown_seconds: old.cooldown_seconds ?? 60 };
 });
 const suffixRule = (value: string) => new TextEncoder().encode(value || '').length <= 128 || t('后缀过长，最多128字节', 'Suffix must be at most 128 bytes');
 const permissionGroup = ref(props.modelValue.enabled_groups?.[0] || '');
 watch(() => [props.modelValue.id, ...(props.modelValue.enabled_groups || [])], () => { if (!(props.modelValue.enabled_groups || []).includes(permissionGroup.value)) permissionGroup.value = props.modelValue.enabled_groups?.[0] || ''; });
 const groupActions = computed<string[]>(() => { const value = policy.value.permissions[permissionGroup.value]; return Array.isArray(value) ? value : []; });
 const set = (key: string, value: any) => emit('update:modelValue', { ...props.modelValue, moderation: { ...policy.value, [key]: value } });
-const setSemantic = (key: string, value: any) => emit('update:modelValue', { ...props.modelValue, moderation: { ...policy.value, content_rules_since: policy.value.content_rules_since || Date.now() / 1000, semantic: { ...policy.value.semantic, [key]: value } } });
 const toggle = (action: string, enabled: boolean) => set('permissions', { ...policy.value.permissions, [permissionGroup.value]: enabled ? [...groupActions.value, action] : groupActions.value.filter((item: string) => item !== action) });
 const actions = computed(() => [
   { value: 'cleanup', title: t('清理封禁／注销账号（移出群聊）', 'Remove banned / cancelled accounts') },

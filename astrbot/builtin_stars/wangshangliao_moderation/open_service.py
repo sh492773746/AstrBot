@@ -4,7 +4,6 @@ import asyncio
 import copy
 import hashlib
 import json
-import os
 import shutil
 import sqlite3
 import time
@@ -12,9 +11,15 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
 
-from astrbot.core.platform.sources.wangshangliao.business import BusinessError
+from astrbot.core.platform.sources.wangshangliao.business import (
+    UNAVAILABLE_GROUP_REASONS,
+    BusinessError,
+)
+from astrbot.core.platform.sources.wangshangliao.business_http import (
+    lookup_seconds,
+    mute_lookup_window,
+)
 from astrbot.core.platform.sources.wangshangliao.database import account_guard
 from astrbot.core.platform.sources.wangshangliao.directory import member_directory
 from astrbot.core.platform.sources.wangshangliao.group_scope import scoped
@@ -25,6 +30,7 @@ from astrbot.core.platform.sources.wangshangliao.invitations import (
 from astrbot.core.platform.sources.wangshangliao.runtime_policy import (
     PolicySnapshot,
     runtime,
+    strip_private_settings,
 )
 from astrbot.core.platform.sources.wangshangliao.storage import instance_dir
 from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
@@ -33,17 +39,9 @@ from astrbot.core.utils.astrbot_path import (
     get_astrbot_plugin_data_path,
 )
 
-from .ai_plans import AIPlans
-from .command_menu import CommandMenu, Session
-from .conversation_profiles import ConversationProfiles
+from .command_menu import CommandMenu
 from .delegated_mutes import DelegatedMutes
-from .group_ai import COMMANDS as GROUP_AI_COMMANDS
-from .group_ai import DEFAULT as GROUP_AI_DEFAULT
-from .group_ai import MODE_COMMANDS as GROUP_AI_MODES
-from .group_ai import GroupAI
 from .group_management import GroupManagement
-from .knowledge import REPLIES as KNOWLEDGE_REPLIES
-from .knowledge import Knowledge
 from .lifecycle import (
     clear_shared_group_data,
     clear_working_data,
@@ -52,17 +50,21 @@ from .lifecycle import (
 from .member_blacklist import COMMANDS as BLACKLIST_COMMANDS
 from .member_blacklist import MemberBlacklist
 from .member_whitelist import MemberWhitelist
-from .native_conversations import NativeConversations
 from .observability import record_event
 from .onboarding_delivery import send_onboarding_text
 from .open_store import OpenError, OpenStore
-from .pc28 import PC28Analysis
-from .policy import GROUP_ADMIN_REQUIRED, handle, is_fresh_message, require_group_admin
+from .policy import (
+    GROUP_ADMIN_REQUIRED,
+    GROUP_COMMAND_DENIED,
+    GROUP_NON_TEXT_KINDS,
+    handle,
+    is_fresh_message,
+    require_group_admin,
+)
 from .raid_defense import RaidDefense
 from .rule_replies import COMMANDS as BUSINESS_RULE_COMMANDS
 from .rule_replies import RuleReplies
 from .syntax import (
-    KNOWLEDGE_COMMANDS,
     RETIRED_CHAT_ACTIONS,
     RETIRED_CHAT_REPLY,
     WHITELIST_COMMANDS,
@@ -102,8 +104,6 @@ RULE_COMMANDS = (
         "停用规则",
         "测试规则",
     }
-    | GROUP_AI_COMMANDS
-    | {"本群额度", "确认本群扣费"}
     | WHITELIST_COMMANDS
     | BLACKLIST_COMMANDS
 )
@@ -177,10 +177,7 @@ def recognize(text):
     return (
         command
         if command.split(" ", 1)[0]
-        in OPEN_COMMANDS
-        | RETIRED_CHAT_ACTIONS
-        | KNOWLEDGE_COMMANDS
-        | BUSINESS_RULE_COMMANDS
+        in OPEN_COMMANDS | RETIRED_CHAT_ACTIONS | BUSINESS_RULE_COMMANDS
         else ""
     )
 
@@ -233,7 +230,7 @@ class OpenManagement(GroupManagement):
         return ("wangshangliao", str(adapter.account), str(group))
 
     def superadmin(self, event):
-        """Keep total control in AstrBot; AI quota exemption grants no chat authority."""
+        """Keep total control in AstrBot, separate from native group roles."""
         return False
 
     def groups(self, event):
@@ -289,11 +286,7 @@ class OpenService:
             root or Path(get_astrbot_plugin_data_path()) / "wangshangliao_open"
         )
         self.store = OpenStore(self.root)
-        self.knowledge = Knowledge(self)
-        self.plans = AIPlans(self.store)
         self.settings = self.store.settings()
-        self.quota_admins = self.store.quota_admins()
-        self.manager_limits = self.store.manager_quotas()
         self.retired_groups = self.store.retired_groups()
         self.tenants = {}
         self.active = True
@@ -320,21 +313,11 @@ class OpenService:
         self.reconciling_groups = {}
         self.membership_receiving = {}
         self.member_evidence = {}
-        self.model_path = self.root / "model.json"
-        self.model = (
-            json.loads(self.model_path.read_text()) if self.model_path.exists() else {}
-        )
-        self.budget = self.store.budget()
         self.last_maintenance = 0
         self.capacity_paused = False
         self.disk_free_bytes = shutil.disk_usage(self.root).free
         self.rpc = None
-        self.profiles = ConversationProfiles(self)
-        self.conversations = NativeConversations(self.context)
-        self.chat_count = 0
-        self.group_ai = GroupAI(self)
         self.rule_replies = RuleReplies(self)
-        self.pc28 = PC28Analysis(self.store)
         from .component_governance import Governance
 
         self.governance = Governance(self)
@@ -381,7 +364,7 @@ class OpenService:
             )
         )
         policy = copy.deepcopy(values)
-        policy.pop("reply_private", None)
+        strip_private_settings(policy)
         policy.update(
             enabled_groups=groups,
             _open_groups={t["group_id"]: t["rules"] for t in operating},
@@ -484,15 +467,10 @@ class OpenService:
                 await asyncio.to_thread(self.store.settings),
             )
             self.retired_groups = await asyncio.to_thread(self.store.retired_groups)
-            self.budget = await asyncio.to_thread(self.store.budget)
             self.suspended_groups.update(
                 await asyncio.to_thread(self.store.membership_blocks)
             )
             self.tenants = {(t["account"], t["group_id"]): t for t in rows}
-            if self.integrated:
-                self.quota_admins = await asyncio.to_thread(self.store.quota_admins)
-            self.manager_limits = await asyncio.to_thread(self.store.manager_quotas)
-            await self.group_ai.refresh()
             self.management.assignments = {
                 ("wangshangliao", t["account"], t["group_id"]): tuple(t["managers"])
                 for t in rows
@@ -516,6 +494,8 @@ class OpenService:
                     "members",
                     "member_snapshots",
                     "group_directory_state",
+                    "member_refresh_failures",
+                    "_member_snapshot_bindings",
                 ):
                     cache = getattr(adapter, field, None)
                     if isinstance(cache, dict):
@@ -540,7 +520,6 @@ class OpenService:
                 values = {
                     "enabled_groups": groups,
                     "reply_groups": dict.fromkeys(groups, True),
-                    "ai_routes": {},
                     "proactive_send": {"enabled": True, "targets": groups},
                     "moderation": {
                         "enabled": True,
@@ -827,6 +806,8 @@ class OpenService:
                         "member_snapshots",
                         "group_directory_state",
                         "member_refresh_at",
+                        "member_refresh_failures",
+                        "_member_snapshot_bindings",
                     ):
                         cache = getattr(adapter, field, None)
                         if isinstance(cache, dict):
@@ -861,12 +842,6 @@ class OpenService:
                     group,
                     cleanup_guard,
                     platforms=self.context.get_config().get("platform", []),
-                )
-                await asyncio.to_thread(
-                    self.knowledge.store.clear_group,
-                    account,
-                    group,
-                    guard=cleanup_guard,
                 )
                 reload_policy = True
                 await asyncio.to_thread(
@@ -989,16 +964,42 @@ class OpenService:
                         guard=self.write_guard(adapter),
                     )
                 await self.refresh()
+        unavailable = set()
         for group in adapter.enabled_groups:
             entry = catalog.get(group)
             if not entry:
                 continue
             adapter.groups[group] = entry["team"]
             adapter.group_names[group] = entry["name"]
-            if group not in adapter.members:
-                await adapter.refresh_member_mapping(group)
-        if not adapter.verified_nickname and catalog:
-            await self.roster(adapter, next(iter(catalog)))
+            if group not in adapter.members or group in getattr(
+                adapter, "member_refresh_failures", {}
+            ):
+                try:
+                    await adapter.refresh_member_mapping(group, background=True)
+                except BusinessError as exc:
+                    if str(exc) != "business_rejected" or exc.number not in {-1, 1001}:
+                        raise
+                    guard()
+                    unavailable.add(group)
+                    self.capabilities.pop((account, group), None)
+                    self.member_evidence.pop((account, group), None)
+                    if exc.number == -1 and not exc.retry_after:
+                        adapter.diagnostics.emit(
+                            "member_directory",
+                            "rejected",
+                            group=group,
+                            failed=True,
+                            error=str(exc),
+                            provider_code=exc.number,
+                        )
+        if unavailable:
+            adapter.diagnostics.emit(
+                "open_discovery", "partial", action="member_directory"
+            )
+        if not adapter.verified_nickname:
+            candidate = next((g for g in catalog if g not in unavailable), None)
+            if candidate is not None:
+                await self.roster(adapter, candidate)
         if reload_policy:
             guard()
             settings = getattr(self.plugin, "business_settings", None)
@@ -1255,7 +1256,6 @@ class OpenService:
                     and time.time() - self.last_maintenance >= 60
                 ):
                     await asyncio.to_thread(self.store.prune)
-                    await asyncio.to_thread(self.plans.prune)
                     await self.raid_defense.maintain()
                     try:
                         await asyncio.to_thread(self.rule_replies.media.cleanup)
@@ -1318,7 +1318,6 @@ class OpenService:
                     refresh(), name=f"wsl-discovery/{account}"
                 )
             self.membership_wakeup.clear()
-            self.group_ai.tick()
             self.member_blacklist.tick()
             self.raid_defense.tick()
             self.welcome.tick()
@@ -1328,13 +1327,17 @@ class OpenService:
             except asyncio.TimeoutError:
                 pass
 
-    async def roster(self, adapter, group, *, paced=False):
-        """Read complete membership, retrying one transient read rejection only.
+    async def roster(
+        self, adapter, group, *, paced=False, recovery_guard=None, background=False
+    ):
+        """Read complete membership with bounded read-only recovery.
 
         Args:
             adapter: Original authenticated account and policy generation.
             group: Exact business group identity.
             paced: Use the existing automatic-membership request pacing.
+            recovery_guard: Current command authority for one extra shared read.
+            background: Respect automatic roster backoff for periodic scans.
 
         Returns:
             Complete current membership, never a cached fallback.
@@ -1357,14 +1360,14 @@ class OpenService:
         shared_refresh = getattr(adapter, "refresh_member_mapping", None)
         # Final authorization owns the HTTP lock; a waiting reader may own the
         # refresh lock. Keep its fresh read reentrant instead of reversing locks.
-        use_shared = (
-            callable(shared_refresh)
-            and not paced
-            and getattr(business, "_authorization_task", None)
-            is not asyncio.current_task()
+        authorizing = (
+            getattr(business, "_authorization_task", None) is asyncio.current_task()
         )
+        use_shared = callable(shared_refresh) and not paced and not authorizing
         for attempt in range(2):
             guard()
+            if recovery_guard is not None:
+                recovery_guard()
             if (
                 not self.active
                 or adapter.business is not business
@@ -1372,38 +1375,90 @@ class OpenService:
             ):
                 raise OpenError("operation_revoked")
             try:
-                result = (
-                    await shared_refresh(group)
-                    if use_shared
-                    else await member_directory(client, group)
-                )
+                if use_shared:
+                    result = (
+                        await shared_refresh(group, background=True)
+                        if background
+                        else await shared_refresh(group)
+                    )
+                else:
+                    result = await member_directory(client, group)
             except ProtocolError as exc:
                 diagnostic = getattr(adapter, "diagnostics", None)
-                if diagnostic is not None:
+                if diagnostic is not None and not (
+                    use_shared and isinstance(exc, BusinessError) and exc.number == 1001
+                ):
                     diagnostic.emit(
                         "member_directory",
                         "rejected",
                         group=group,
+                        action=getattr(exc, "directory_reason", "none"),
                         error=str(exc),
                         provider_code=getattr(exc, "number", None),
                         failed=True,
                         aggregate=True,
                     )
                 if (
-                    not attempt
-                    and not use_shared
+                    not authorizing
+                    and not attempt
                     and isinstance(exc, BusinessError)
                     and str(exc) == "business_rejected"
                     and exc.number == -1
                 ):
-                    # Retry only this read, before publishing any identity evidence.
-                    await asyncio.sleep(1)
-                    continue
-                if str(exc) == "business_rejected":
+                    if not use_shared:
+                        await asyncio.sleep(lookup_seconds(1))
+                        continue
+                    if recovery_guard is not None and 0 <= exc.retry_after <= 3:
+                        # Wait outside HTTP and the shared roster lock. Never
+                        # bypass its backoff or extend a long provider outage.
+                        await asyncio.sleep(
+                            lookup_seconds(max(1, exc.retry_after) + 0.05)
+                        )
+                        continue
+                if isinstance(exc, BusinessError) and str(exc) in {
+                    "business_rejected",
+                    "http_rejected",
+                }:
+                    if exc.number == 1001:
+                        self.capabilities.pop((account, group), None)
+                        self.member_evidence.pop((account, group), None)
+                        if exc.directory_reason in UNAVAILABLE_GROUP_REASONS:
+                            raise OpenError(
+                                f"member_directory_{exc.directory_reason}"
+                            ) from None
                     raise OpenError("member_directory_rejected") from None
                 raise
             break
         guard()
+        if recovery_guard is not None:
+            recovery_guard()
+        return await self.publish_roster(adapter, group, result, tenant, guard)
+
+    async def publish_roster(self, adapter, group, result, tenant, guard):
+        """Publish one fresh native directory to the matching tenant.
+
+        Args:
+            adapter: Authenticated receiver that obtained this directory.
+            group: Exact business group.
+            result: Fresh native directory, never a user-supplied roster.
+            tenant: Group generation captured before the read.
+            guard: Original account and operation revocation check.
+
+        Returns:
+            Validated rows indexed by business identity.
+
+        Raises:
+            OpenError: If the tenant or native membership cannot be proven.
+        """
+        account = str(adapter.account)
+        current = self.tenants.get((account, group))
+        if (
+            not current
+            or not current["present"]
+            or current["epoch"] != tenant["epoch"]
+            or adapter.connection_state != "online"
+        ):
+            raise OpenError("operation_revoked")
         rows = {str(m["userId"]): m for m in result["groupMemberInfo"]}
         if (
             not result["complete"]
@@ -1433,6 +1488,7 @@ class OpenService:
                 await self.suspend_group(adapter, group, retain=True)
             elif tenant.get("native_role") != role:
                 await self.refresh()
+        guard()
         self.capabilities[(account, group)] = {
             "state": (
                 "available"
@@ -1473,7 +1529,8 @@ class OpenService:
             if members is not None
             else {}
         )
-        cached_members = dict(getattr(adapter, "members", {}).get(group, {}))
+        mapping = getattr(adapter, "members", {}).get(group, {})
+        cached_members = {uid: mapping.get(uid) for uid in peers}
 
         def check():
             if event is not None and event.is_private_chat():
@@ -1515,12 +1572,17 @@ class OpenService:
                     or key in self.suspended_groups
                     or self.membership_receiving.get(key)
                     or not control
-                    and (event is None or not self.management.allowed(event, group))
+                    and (
+                        event is None
+                        or event.get_group_id() != group
+                        or not self.management.allowed(event, group)
+                    )
                 ):
                     raise OpenError("operation_revoked")
                 require_group_admin(adapter.config, group)
                 latest = self.member_evidence.get(key, {})
                 actor = event.actor_identity if event is not None else None
+                mapping = getattr(adapter, "members", {}).get(group, {})
                 if (
                     not control
                     and (
@@ -1535,13 +1597,16 @@ class OpenService:
                         str(latest.get(uid, {}).get("nimId", "")) != peer
                         for uid, peer in peers.items()
                     )
-                    or getattr(adapter, "members", {}).get(group, {}) != cached_members
-                    and any(
-                        getattr(adapter, "members", {}).get(group, {}).get(uid) != peer
-                        for uid, peer in peers.items()
+                    or any(
+                        mapping.get(uid) != old for uid, old in cached_members.items()
                     )
+                    and any(mapping.get(uid) != peer for uid, peer in peers.items())
                 ):
                     raise OpenError("membership_changed")
+                if not control and latest.get(actor.verified_uid, {}).get(
+                    "groupRole"
+                ) not in {"GROUP_ROLE_OWNER", "GROUP_ROLE_ADMIN"}:
+                    raise OpenError("command_actor_not_native_admin")
 
         return check
 
@@ -1939,11 +2004,6 @@ class OpenService:
     def admit_candidate(self, adapter, group, outer, inner):
         """Keep onboarding network IO out of the native push acknowledgement lane."""
         if self.integrated:
-            fixture = getattr(self.group_ai, "test_fixture", None)
-            if fixture is not None and fixture.observe_reply(
-                adapter, group, outer, inner
-            ):
-                return
             from .test_probe import observe_reply
 
             if observe_reply(self, adapter, group, outer, inner):
@@ -1985,13 +2045,11 @@ class OpenService:
         from astrbot.core.star.component_runtime import component_runtime
 
         await component_runtime.close("wangshangliao_moderation")
-        self.navigation.sessions.clear()
         self.member_whitelist.pending.clear()
         self.member_whitelist.chat_search.clear()
         await self.member_blacklist.close()
         await self.raid_defense.close()
         await self.welcome.close()
-        await self.group_ai.close()
         await self.rule_replies.close()
         tasks = list(self.candidate_tasks)
         for task in tasks:
@@ -2021,6 +2079,9 @@ class OpenService:
             return reserved[1]
         now = time.monotonic()
         key = identity[:2]
+        if event.get_extra("wsl_lottery_hint") is True:
+            # Reading the phrase must not consume the next entry's cooldown.
+            key = (*key, "lottery_hint")
         self.command_at = {k: v for k, v in self.command_at.items() if now - v < 60}
         admitted = (
             len(self.command_at) < 4096 and now - self.command_at.get(key, -60) >= 3
@@ -2031,7 +2092,7 @@ class OpenService:
         return admitted
 
     async def reject_reply(self, event, text):
-        """Share one cooldown for command and ordinary AI rejection feedback.
+        """Throttle repeated command rejection feedback.
 
         Args:
             event: Native caller, reusing any existing admission for this message.
@@ -2049,16 +2110,20 @@ class OpenService:
         from .activities import ADMIN_COMMANDS
 
         if action == "禁言" and self.integrated:
-            return await self.delegated_mutes.command(event, command)
+            with mute_lookup_window():
+                return await self.delegated_mutes.command(event, command)
         if action in RETIRED_CHAT_ACTIONS:
             return RETIRED_CHAT_REPLY
         if action not in OPEN_COMMANDS | (ADMIN_COMMANDS if self.integrated else set()):
-            return "无权限"
+            return GROUP_COMMAND_DENIED
         require_group_admin(event.platform.config, event.get_group_id())
+        if not self.management.allowed(event, event.get_group_id()):
+            raise OpenError("group_command_denied")
         if action in WHITELIST_COMMANDS:
             return await self.member_whitelist.command(event, command)
         if action in BLACKLIST_COMMANDS:
-            return await self.member_blacklist.command(event, command)
+            with mute_lookup_window():
+                return await self.member_blacklist.command(event, command)
         if action not in RULE_COMMANDS and action not in {"规则", "能力"}:
             result = await self.plugin.commands.run(event, command)
             return (
@@ -2079,8 +2144,6 @@ class OpenService:
         )
         if not group:
             return "请在对应群里发送命令，或在WebUI选择目标群操作。"
-        if not self.management.allowed(event, group):
-            return "无权限"
         require_group_admin(adapter.config, group)
         tenant = self.tenants[(str(adapter.account), group)]
         bind_reply = getattr(event, "bind_management_reply_guard", None)
@@ -2090,7 +2153,6 @@ class OpenService:
             "规则",
             "添加管理员",
             "移除管理员",
-            "热群状态",
             "测试规则",
         } and callable(bind_reply):
             bind_reply(self.management, (group,))
@@ -2098,7 +2160,7 @@ class OpenService:
         roster = await self.roster(adapter, group)
         actor = str(event.get_sender_id())
         if actor not in roster or actor not in tenant["managers"]:
-            return "无权限"
+            raise OpenError("group_command_denied")
         if roster[str(adapter.account)].get("groupRole") not in {
             "GROUP_ROLE_OWNER",
             "GROUP_ROLE_ADMIN",
@@ -2112,153 +2174,6 @@ class OpenService:
             adapter, event, group=group, tenant=tenant, members=roster
         )
         guard()
-        if action in GROUP_AI_COMMANDS:
-            row = self.group_ai.configs.get((str(adapter.account), group))
-            config = dict(row["config"] if row else GROUP_AI_DEFAULT)
-            if action == "热群状态":
-                readiness = (
-                    await self.group_ai.readiness(adapter, row)
-                    if row
-                    else {"ready": False, "reasons": ["尚未配置本群AI。"]}
-                )
-                return (
-                    f"群聊AI：{'开启' if config['enabled'] else '关闭'}\n"
-                    f"@热群对话：{'开启' if config['mentions'] else '关闭'}（热群人格）\n"
-                    f"普通聊天自主接话：{'开启' if config['autonomous'] else '关闭'}（热群人格）\n"
-                    f"冷场发话：{'开启' if config['idle'] else '关闭'}，"
-                    f"间隔{config['interval_minutes']}分钟，"
-                    + (
-                        f"本群每日另限{config['daily_limit']}次。\n"
-                        if config["daily_limit"]
-                        else "使用管理员共享额度。\n"
-                    )
-                    + (
-                        "全天可接话，不限制时段。\n"
-                        if config["start_hour"] == config["end_hour"]
-                        else f"北京时间{config['start_hour']:02d}:00—{config['end_hour']:02d}:00。\n"
-                    )
-                    + (
-                        "基础条件已满足，按话题与剩余额度决定是否接话。"
-                        if readiness["ready"]
-                        else "暂未发话的原因：\n" + "\n".join(readiness["reasons"])
-                    )
-                )
-            if action in GROUP_AI_MODES:
-                raise OpenError("group_ai_server_owned")
-            else:
-                config["enabled"] = action == "开启热群"
-            await asyncio.to_thread(
-                self.group_ai.configure,
-                str(adapter.account),
-                group,
-                row["version"] if row else 0,
-                tenant["version"],
-                config,
-                actor,
-                guard=guard,
-            )
-            await self.group_ai.refresh()
-            return (
-                (
-                    "本群AI设置已保存。\n"
-                    f"总开关：{'开启' if config['enabled'] else '关闭'}；"
-                    f"@热群：{'开启' if config['mentions'] else '关闭'}；"
-                    f"自主接话：{'开启' if config['autonomous'] else '关闭'}；"
-                    f"冷场发话：{'开启' if config['idle'] else '关闭'}。"
-                    + (
-                        "\n总开关当前关闭；需要使用时，请在菜单中开启「本群AI总开关」。"
-                        if not config["enabled"]
-                        and any(config[m] for m in ("mentions", "autonomous", "idle"))
-                        else "\n所有回复方式都已关闭，总开关也已关闭。"
-                        if not config["enabled"] and action in GROUP_AI_MODES
-                        else ""
-                    )
-                )
-                + (
-                    "\n公共AI预算尚未核实，暂不调用模型；设置已保存。"
-                    if config["enabled"] and not self.budget["confirmed"]
-                    else ""
-                )
-                + (
-                    "\n上次调用或发送结果待核对，仍暂停发话，请联系负责人核对。"
-                    if row and row["blocked"]
-                    else ""
-                )
-            )
-        if action in {"本群额度", "确认本群扣费"}:
-            payer = await asyncio.to_thread(
-                self.plans.payer, str(adapter.account), group
-            )
-            if action == "本群额度":
-                if (
-                    not payer
-                    or not payer["confirmed"]
-                    or payer["epoch"] != tenant["epoch"]
-                ):
-                    return "本群还没有确认额度承担人。默认由开通者确认；换人请联系机器人服务管理员。"
-                if payer["uid"] not in roster or payer["uid"] not in tenant["managers"]:
-                    return "额度承担人已不在本群或已被撤权，本群AI暂停，请联系负责人重新指定。"
-                state = await asyncio.to_thread(
-                    self.plans.snapshot, payer["principal"], payer["uid"]
-                )
-                name = roster[payer["uid"]].get("userNick") or "本群管理"
-                exempt = payer["uid"] in set(self.quota_admins) | {
-                    str(u) for u in self.context.get_config().get("admins_id", [])
-                }
-                return f"本群额度承担人：{name}\n" + self.plans.render(
-                    state, exempt=exempt
-                )
-            identity = event.actor_identity
-            identity.require_verified()
-            approved = event.get_extra("_wsl_billing_consent_stamp")
-            if approved is None:
-                stamp = self.navigation.stamp(event)
-                message = str(event.message_obj.message_id)
-                self.navigation.sessions[self.navigation.key(event)] = Session(
-                    time.monotonic() + 600,
-                    confirm="确认本群扣费",
-                    stamp=stamp,
-                    message=message,
-                    preview_message=message,
-                )
-                await asyncio.to_thread(
-                    self.store.link_principal, actor, identity.principal
-                )
-                state = await asyncio.to_thread(
-                    self.plans.snapshot, identity.principal, actor
-                )
-                return (
-                    "即将由你承担本群AI用量，与你的其他绑定群共享套餐。\n"
-                    + self.plans.render(state)
-                    + "\n回复 1 确认；0 放弃返回；取消 退出。"
-                )
-            authority = guard
-
-            def guard():
-                authority()
-                if self.navigation.stamp(event) != approved:
-                    raise OpenError("billing_changed")
-
-            guard()
-            await asyncio.to_thread(
-                self.store.link_principal, actor, identity.principal
-            )
-            state = await asyncio.to_thread(
-                self.plans.snapshot, identity.principal, actor
-            )
-            await asyncio.to_thread(
-                self.plans.bind,
-                str(adapter.account),
-                group,
-                actor,
-                identity.principal,
-                payer["version"] if payer else 0,
-                tenant["version"],
-                state["version"],
-                actor,
-                guard=guard,
-            )
-            return "已确认：本群AI使用我的共享套餐额度池。次数或费用用完将暂停本群AI，可在WebUI核对。"
         if action == "管理员列表":
             bindings = await asyncio.to_thread(
                 self.store.manager_bindings, str(adapter.account), group
@@ -2296,9 +2211,10 @@ class OpenService:
                 f"二维码图片：{'开启' if rules.get('image_qr_recall') else '关闭'}；"
                 f"含数字图片：{'开启' if rules.get('image_digits_recall') else '关闭'}\n"
                 "以上媒体限制只撤回、不累计禁言；白名单和群管理豁免。\n"
-                "广告和刷屏每轮前三次撤回警告，后续禁言1/3/10分钟；10分钟结束后重新累计，不自动踢人。\n"
-                "防刷屏：3秒5条、10秒15条，或30秒同文5条，撤回对应消息。\n"
-                "昨天有效发言前20名且至少101条自动加入白名单；"
+                "普通广告和刷屏每轮前三次撤回警告，后续禁言1/3/10分钟；10分钟结束后重新累计，不自动踢人。\n"
+                "普通刷屏：3秒5条、10秒15条，或30秒同文5条，撤回对应消息。\n"
+                "图片和表情包合计10秒5张或30秒8张，直接禁言1分钟并撤回该轮图片，不计普通警告。\n"
+                "昨天有效发言前30名且至少101条自动加入白名单；"
                 "每次有效文字聊天刷新7天保留期，连续7天无有效聊天退出。"
                 "撤回消息不计数，手动名单不变，黑名单优先。\n"
                 "添加白名单：群内真正@一名成员并发送「白名单」，无需搜索或确认。\n关键词：\n"
@@ -2542,7 +2458,7 @@ class OpenService:
             raise
 
     async def _on_event(self, event):
-        """Consume only group events, including explicit group AI admission."""
+        """Consume group commands and apply local moderation and reply rules."""
         if event.is_private_chat():
             event.set_extra("_component_claimed", True)
             event.stop_event()
@@ -2553,7 +2469,7 @@ class OpenService:
         if not is_fresh_message(payload, time.time()):
             event.stop_event()
             return
-        media = payload.get("kind") in ("image", "video", "forward", "game")
+        media = payload.get("kind") in GROUP_NON_TEXT_KINDS
         text = "" if media else event.message_str.strip()
         if is_removed_group_command(text):
             event.set_extra("_component_claimed", True)
@@ -2562,6 +2478,16 @@ class OpenService:
         if text in {"/结账", "/结账结果"}:
             text = text[1:]
         command = self.recognize_command(text)
+        video_relay = getattr(self.plugin, "video_relay", None)
+        if (
+            not media
+            and not command
+            and video_relay is not None
+            and await video_relay.trigger(event)
+        ):
+            event.set_extra("_component_claimed", True)
+            event.stop_event()
+            return
         activities = getattr(self.plugin, "activities", None)
         if (
             not command
@@ -2613,11 +2539,9 @@ class OpenService:
                     return
             event.set_extra("wsl_plain_command", True)
             event.set_extra("wsl_ranking_result", command.split(" ", 1)[0] == "排名")
-            from astrbot.core.platform.sources.wangshangliao.reply_recall import (
-                schedule_command,
-            )
+            from .activities import prepare_command_recall
 
-            await schedule_command(event)
+            await prepare_command_recall(event, command)
             if event.get_extra("wsl_test_scope"):
                 event.set_extra("wsl_command_result", True)
         try:
@@ -2638,7 +2562,7 @@ class OpenService:
                     require_group_admin(config, event.get_group_id())
                 except ProtocolError:
                     if command or menu_input:
-                        self.navigation.sessions.pop(menu_key, None)
+                        self.navigation.dismiss(event)
                         event.set_extra("wsl_keep_reply", True)
                         await event.send(event.plain_result(GROUP_ADMIN_REQUIRED))
                     return
@@ -2658,9 +2582,6 @@ class OpenService:
                     return
             if not media and await self.navigation.handle(event, text):
                 return
-            if payload.get("_ai_busy"):
-                await self.reject_reply(event, "本群AI正在处理，请稍后再试。")
-                return
             if text == "开通":
                 reply = await self.activate(event, event.get_group_id())
                 await event.send(event.plain_result(reply))
@@ -2668,10 +2589,6 @@ class OpenService:
                 event.set_extra("wsl_keep_reply", True)
                 await event.send(
                     event.plain_result(await self.rule_replies.command(event, command))
-                )
-            elif command.split(" ", 1)[0] in KNOWLEDGE_COMMANDS:
-                await event.send(
-                    event.plain_result(await self.knowledge.command(event, command))
                 )
             elif command.split(" ", 1)[0] in {
                 "结账",
@@ -2692,8 +2609,10 @@ class OpenService:
                     reply = await self.manager_command(event, command)
                 else:
                     reply = await self.plugin.commands.run(event, command)
-                    if reply is None:
-                        return
+                if reply is None:
+                    return
+                if reply == "无权限":
+                    reply = GROUP_COMMAND_DENIED
                 event.set_extra("wsl_keep_reply", True)
                 await event.send(
                     event.plain_result(redact_reply(reply))
@@ -2750,9 +2669,12 @@ class OpenService:
                 return
             if not event.is_private_chat() and not command and not menu_input:
                 if not consumed:
-                    consumed = await self.rule_replies.observe(event)
-                await self.group_ai.observe(event, consumed=consumed)
-        except (ValueError, OpenError, ProtocolError) as exc:
+                    await self.rule_replies.observe(event)
+        except (ValueError, ProtocolError, OSError, sqlite3.Error) as exc:
+            if not (command or menu_input) and isinstance(
+                exc, (OSError, sqlite3.Error)
+            ):
+                raise
             reason = str(exc)
             if reason in {"activation_cooldown", "command_cooldown"}:
                 return
@@ -2778,54 +2700,79 @@ class OpenService:
                     action=reason,
                     failed=True,
                 )
-            if event.is_private_chat() or command:
+            if command or menu_input:
                 messages = {
-                    **KNOWLEDGE_REPLIES,
                     **ACTIVATION_REPLIES,
-                    "group_ai_server_owned": "群聊和热群的模式、主题、时段及知识由服务端维护；本群授权管理只能切换已开通的AI总开关。",
-                    "group_ai_admission_required": "服务端开通、预算核验或本群承担人确认尚未完成，未开启AI。",
-                    "group_knowledge_server_owned": "群知识由服务端维护，现有资料保留；本群管理不能修改。",
                     "business_rules_changed": "本群规则或权限已变化，请重新查看并预览。",
                     "business_group_required": "请在对应群操作，或由已有后台权限的负责人在插件页面选择目标群。",
                     "business_confirmation_invalid": "规则确认已过期或不属于本对话，请重新预览。",
                     "last_manager": "不能移除最后一名管理员，请先添加接任者。",
                     "manager_native_role_required": "只能添加本群的群主或群管理员。请先在旺商聊里设置，再重新选择。",
-                    "personal_quota": "今日AI咨询额度已用完，请明天再试；固定命令不受影响。",
-                    "global_quota": "今日AI公共额度已用完；固定命令仍可使用。",
-                    "chat_cooldown": "请间隔5秒再发送问题。",
                     "command_cooldown": "请间隔3秒再发送命令。",
-                    "moderation_permission": "未执行：请先把我设为群管理员，才能禁言或撤回消息。",
-                    "delegated_mute_revoked": "未执行：禁言专属授权、群状态或成员身份已变化；请联系机器人负责人核对。",
-                    "delegated_mute_target": "未执行：请用客户端真正@一名成员发送「@成员 禁言128」，不要手打昵称或同时@多人。",
-                    "delegated_mute_departed": "未执行：该成员已不在当前完整群名单中，可能已退群；本次未提交禁言，也未修改名单。",
-                    "delegated_mute_conflict": "未执行：@成员与回复对象不是同一人；请只保留一个真实@目标重新发送。",
-                    "delegated_mute_protected": "未执行：不能处理自己、群主、管理员、机器人、有效白名单或黑名单成员；黑名单按原流程处理。",
-                    "delegated_mute_existing": "未执行：该成员已经被禁言，不覆盖已有处罚；请管理员核对当前禁言。",
-                    "member_directory_rejected": "未执行：旺商聊暂时拒绝读取本群成员名单，无法核实管理员和目标身份；不是命令格式错误。请联系机器人负责人检查成员接口，恢复后再发送命令。",
+                    "group_command_denied": GROUP_COMMAND_DENIED,
+                    "permission_denied": GROUP_COMMAND_DENIED,
+                    "command_actor_not_native_admin": "未执行：你不是本群群主或管理员。",
+                    "command_actor_unverified": "未执行：无法核实你的群成员身份。",
+                    "command_admin_revoked": "未执行：你的本群管理授权已变化。",
+                    "activity_owner_revoked": "未执行：你的本群活动授权已变化。",
+                    "schedule_owner_revoked": "未执行：你的本群定时管理授权已变化。",
+                    "operation_revoked": "未完成：群状态或权限已变化。",
+                    "database_authority_changed": "未完成：机器人配置或授权已变化。",
+                    "membership_changed": "未执行：群成员身份已变化。",
+                    "membership_unproven": "未执行：群成员名单不完整。",
+                    "group_unavailable": "未执行：本群暂不可用。",
+                    "service_busy": "机器人繁忙，请稍后再试。",
+                    "moderation_permission": "未执行：机器人没有本群操作权限。",
+                    "moderation_member_absent": "未执行：成员已不在当前群名单。",
+                    "moderation_target": "未执行：目标身份或群角色无法核实。",
+                    "action_scope_changed": "未执行：本群权限或配置已变化。",
+                    "delegated_mute_revoked": "未执行：禁言授权或成员身份已变化。",
+                    "delegated_mute_target": "未执行。请用群聊的 @ 功能选择一名成员，再输入「禁言128」。",
+                    "delegated_mute_departed": "未执行：成员已不在当前群名单。",
+                    "delegated_mute_conflict": "未执行：@成员与回复对象不一致。",
+                    "delegated_mute_self": "未执行：不能禁言自己。",
+                    "delegated_mute_target_admin": "未执行：目标当前是群主或管理员。",
+                    "delegated_mute_target_bot": "未执行：目标是机器人。",
+                    "delegated_mute_exempt": "未执行：目标白名单已变化，请核对。",
+                    "delegated_mute_protected": "未执行：无法核实目标身份。",
+                    "delegated_mute_existing": "成员已被禁言，保留原处罚。",
+                    "business_queue_timeout": "未提交：平台请求排队超时，请稍后再试。",
+                    "moderation_lookup_timeout": "未提交：成员核验超时，请稍后再试。",
+                    "mute_list_timeout": "未提交：禁言名单查询超时，请稍后再试。",
+                    "member_directory_rejected": "未执行：旺商聊群成员名单暂不可用，稍后再试。",
+                    "member_directory_group_missing": "未执行：旺商聊提示群不存在，请核对群号。",
+                    "member_directory_group_dissolved": "未执行：旺商聊提示本群已解散。",
+                    "member_pagination_incomplete": "未执行：群成员名单不完整。",
+                    "rate_limited": "旺商聊限流，请稍后再试。",
+                    "reauth_required": "机器人登录已失效，请联系负责人。",
+                    "transport": "连接异常，请在后台核对结果。",
+                    "transport_timeout": "响应超时，请在后台核对，勿重复发送。",
+                    "business_rejected": "旺商聊拒绝请求，请在后台核对。",
+                    "http_rejected": "旺商聊接口暂不可用，请在后台核对。",
                     "group_native_admin_required": GROUP_ADMIN_REQUIRED,
                     "custom_rules_invalid": "未保存。每群最多20条组合规则；名称1—24字，须填写2—5个不同的词，每词2—40字。格式：添加规则 名称/词一/词二（也可用 | 分隔）",
                     "custom_rules_redundant": "未保存。组合词不能互相包含，例如「收款」和「收款截图」只算一个条件，请换成不同的条件。",
                     "custom_rule_index": "没有这个规则序号，请发送「规则」查看最新列表。",
                     "keyword_index": "没有这个关键词序号，请发送「规则」查看最新列表。",
-                    "member_whitelist_permission": "未执行：需要同时具备本群原生群管身份和机器人管理授权；请联系机器人负责人检查本群授权。",
-                    "member_whitelist_target": "未加入：请在本群用客户端真正@一名成员并发送「白名单」；不要手打昵称，不要同时@多人，回复对象也不能与@对象冲突。",
-                    "member_whitelist_remove_target": "尚未移出：请在本群用客户端真正@一名成员发送「删白」，不要手打@或同时@多人，回复对象也不能与@对象冲突。已退群成员可发送「删白 保存的名称或精确UID」搜索，再选择并确认。",
+                    "member_whitelist_permission": "未执行：需要本群管理员身份及机器人管理授权。",
+                    "member_whitelist_target": "未加入：请真正 @ 一名成员，发送「加白」。",
+                    "member_whitelist_remove_target": "未移出：请真正 @ 一人；已离群可用「删白 名称」。",
                     "member_whitelist_query": "请输入1—64字的成员名称，仅搜索当前群。",
                     "member_whitelist_narrow": "同名或匹配成员超过20位，请输入更完整的名称缩小搜索。",
                     "member_list_conflict": "名单未修改：该成员已在本群另一份名单中，请先移除另一名单，再重新添加；不会自动删除已有记录。",
                     "member_whitelist_changed": "成员、白名单、群设置或权限已变化，请重新搜索、选择并确认。",
                     "member_whitelist_selection": "请从本次本群搜索结果中选择有效序号，不能直接输入账号添加。",
                     "member_whitelist_confirmation": "请用一条新消息确认本次白名单预览。",
-                    "blacklist_permission": "未执行：需要同时具备本群原生群管身份和机器人管理授权；请联系机器人负责人检查本群授权。",
-                    "blacklist_target": "未执行：请回复该成员原消息，或从客户端真正@一名成员，发送「黑名单」；不要手打昵称。",
-                    "blacklist_member_unavailable": "未执行：当前群成员名单中找不到该成员，可能已退群或成员资料尚未同步。本次未修改黑名单，也未提交禁言或解禁；请先核实该成员是否仍在本群。",
-                    "blacklist_identity_changed": "未执行：当前成员身份绑定不一致或不唯一，暂时无法安全确认目标。本次未修改黑名单，也未提交禁言或解禁；请联系机器人负责人核对成员资料。",
-                    "blacklist_target_conflict": "未执行：@成员与回复对象不是同一人。本次未修改黑名单，也未提交禁言或解禁；请只保留一个目标后重新操作。",
-                    "blacklist_quote": "未执行：无法核实回复的同群原消息，记录可能缺失或引用不匹配。本次未修改黑名单，也未提交禁言或解禁；请在本群真正@一名成员操作。",
-                    "blacklist_protected": "未执行：群主、管理员、机器人及身份已变化的成员不能加入黑名单。",
-                    "blacklist_changed": "群设置、名单或权限已变化；请重新查询、选择并确认。",
-                    "blacklist_version_changed": "黑名单或禁言时长已变化；请重新查询并预览确认。",
-                    "blacklist_minutes": "禁言时长须为1至41760整分钟；可发送「黑名单禁言时长 1天」重新预览。",
+                    "blacklist_permission": "未执行：需要本群管理员身份及机器人管理授权。",
+                    "blacklist_target": "未执行：请回复原消息或真正 @ 一名成员。",
+                    "blacklist_member_unavailable": "未改黑名单：成员不在当前群名单。",
+                    "blacklist_identity_changed": "未改黑名单：目标身份无法核实。",
+                    "blacklist_target_conflict": "未改黑名单：@成员与回复对象不是同一人。",
+                    "blacklist_quote": "未改黑名单：无法核实回复的同群原消息，请真正 @ 成员。",
+                    "blacklist_protected": "未拉黑：目标是受保护成员或身份已变化。",
+                    "blacklist_changed": "未改黑名单：群设置、名单或权限已变化。",
+                    "blacklist_version_changed": "名单或时长已变化，请重新预览。",
+                    "blacklist_minutes": "禁言时长须为1至41760整分钟，请在 WebUI 设置。",
                     "blacklist_query": "请输入1—64字的成员名称，仅搜索当前群。",
                     "blacklist_narrow": "匹配超过20人，请输入更完整的成员名称。",
                     "blacklist_selection": "请从本次本群搜索结果选择序号，不能直接提交账号。",
@@ -2834,84 +2781,16 @@ class OpenService:
                     "tenant_changed": "本群设置或权限已变化，请重新查看规则后再操作。",
                     "tenant_invalid": "未保存。关键词最多50个，每个1—100字且不能重复；请核对本群设置。",
                 }
-                await self.reject_reply(
-                    event,
-                    messages.get(
-                        str(exc),
-                        "这次没有完成，请检查命令后重新发送；仍不成功请联系机器人负责人。",
-                    ),
-                )
+                feedback = messages.get(reason)
+                if feedback is None:
+                    feedback = (
+                        "响应超时，请在后台核对，勿重复发送。"
+                        if isinstance(exc, TimeoutError)
+                        else "未完成，请在后台查看操作记录。"
+                    )
+                await self.reject_reply(event, feedback)
         finally:
             event.stop_event()
-
-    def configure_model(self, payload):
-        """Save only an integrated provider selection without copying credentials.
-
-        Args:
-            payload: Exact server-owned provider selection.
-
-        Raises:
-            OpenError: If independent execution is retired or selection is invalid.
-        """
-        if not self.integrated:
-            raise OpenError("isolated_mode_retired")
-        if set(payload) != {"provider_id"} or not isinstance(
-            payload["provider_id"], str
-        ):
-            raise OpenError("model_invalid")
-        value = dict(payload)
-        self.resolve_model(value)
-        temporary = self.model_path.with_suffix(".tmp")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "w") as stream:
-                json.dump(value, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-            temporary.replace(self.model_path)
-        finally:
-            temporary.unlink(missing_ok=True)
-        self.model = value
-
-    def resolve_model(self, selection=None):
-        """Resolve a server-owned provider without copying keys into the tenant store.
-
-        Args:
-            selection: Optional total-control provider selection.
-
-        Returns:
-            A detached, private single-request HTTP configuration.
-
-        Raises:
-            OpenError: If the selected provider is missing or incompatible.
-        """
-        selection = self.model if selection is None else selection
-        if not self.integrated:
-            return dict(selection)
-        provider = self.context.get_provider_by_id(selection.get("provider_id", ""))
-        if provider is None or provider.meta().type != "openai_chat_completion":
-            raise OpenError("provider_unavailable")
-        config = provider.provider_config
-        base = config.get("api_base") or "https://api.openai.com/v1"
-        parsed = urlsplit(base)
-        if (
-            not config.get("enable", True)
-            or parsed.scheme != "https"
-            or not parsed.hostname
-            or parsed.username
-            or parsed.password
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise OpenError("provider_unavailable")
-        return {
-            "base_url": base,
-            "model": provider.get_model(),
-            "api_key": provider.get_current_key(),
-        }
-
-        # Retain historical sessions and native conversations without opening
-        # or modifying any retired private-runtime database.
 
     async def account_action(self, actor, action, payload):
         """Reject legacy login dispatch without registering or saving credentials.

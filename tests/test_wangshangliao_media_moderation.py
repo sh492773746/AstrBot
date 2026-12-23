@@ -25,7 +25,7 @@ from astrbot.core.platform.sources.wangshangliao import wire
 from astrbot.core.platform.sources.wangshangliao.group_scope import group_config, scoped
 from astrbot.core.platform.sources.wangshangliao.runtime_policy import PolicySnapshot
 from tests.test_wangshangliao_content_fastlane import runtime_for
-from tests.test_wangshangliao_flood import fresh_bot, ingest
+from tests.test_wangshangliao_flood import drain_recalls, fresh_bot, ingest
 from tests.test_wangshangliao_image_intake import image_message
 from tests.test_wangshangliao_open_service import activate
 from tests.test_wangshangliao_open_service import store as store
@@ -87,6 +87,7 @@ async def test_forward_recall_has_no_warning_mute_or_nested_target(bot):
         assert payload["_ingress_content"]["category"] == "restricted_forward"
         await runtime.step()
         await asyncio.gather(*runtime.workers.values())
+        await drain_recalls(runtime)
         assert bot.calls == [("recall", "100", "22")]
         bot.execute_moderation.assert_not_awaited()
         await policy.handle(bot, "5", "100", payload)
@@ -494,14 +495,14 @@ def test_actual_worker_still_rejects_invalid_image_bytes(invalid):
     assert error == (
         "media_image_unsupported_format"
         if invalid == "format"
-        else "media_image_invalid"
+        else "media_image_dimensions_mismatch"
         if invalid == "dimensions"
-        else "media_recognizer_failed"
+        else "media_image_decode_failed"
     )
     assert not result.stderr
 
 
-def test_animated_gif_is_unchecked_not_clear():
+def test_small_animated_gif_is_checked_without_disclosing_frames():
     pytest.importorskip("cv2")
     first = Image.new("RGB", (400, 160), "white")
     second = Image.new("RGB", (400, 160), "black")
@@ -510,13 +511,13 @@ def test_animated_gif_is_unchecked_not_clear():
         buffer, "GIF", save_all=True, append_images=[second], duration=100, loop=0
     )
     result = subprocess.run(
-        [sys.executable, str(WORKER), "400", "160", "0", "1"],
+        [sys.executable, str(WORKER), "400", "160", "1", "0"],
         input=buffer.getvalue(),
         capture_output=True,
         timeout=12,
     )
-    assert result.returncode != 0
-    assert json.loads(result.stdout) == {"error": "media_image_unsupported_animation"}
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {"qr": False, "digits": False}
 
 
 @pytest.mark.asyncio

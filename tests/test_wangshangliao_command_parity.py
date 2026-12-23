@@ -265,6 +265,74 @@ async def test_other_group_manager_cannot_use_current_group_commands(setup, comm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    [
+        "规则",
+        "关闭防刷屏",
+        "关键词回复",
+        "成员列表",
+        "定时状态",
+        "抽奖设置",
+        "黑名单列表",
+        "白名单",
+    ],
+)
+async def test_group_management_requires_current_grant_and_native_role(setup, command):
+    """Deny foreign grants and stale local grants without executing a mutation."""
+    from tests.test_wangshangliao_command_menu import step
+
+    value, _, event = setup
+    adapter = event.platform
+    key = value.management.key(adapter, "5")
+    original_grant = value.management.assignments[key]
+    before = value.store.tenant("1", "5")
+    value.management.assignments[key] = ()
+    value.roster.assert_not_awaited()
+
+    reply = await step(value, event, command, native=True)
+
+    assert reply == "未执行：你没有本群管理授权。"
+    value.roster.assert_not_awaited()
+    adapter.get_moderation_members.assert_not_awaited()
+    value.management.assignments[key] = original_grant
+    for row in adapter.get_moderation_members.return_value["groupMemberInfo"]:
+        if row["userId"] == "2":
+            row["groupRole"] = "GROUP_ROLE_MEMBER"
+    # The real roster reader publishes this same snapshot before returning.
+    value.member_evidence[("1", "5")] = value.roster.return_value
+
+    reply = await step(value, event, command, native=True)
+
+    assert reply == "未执行：你不是本群群主或管理员。"
+    assert value.store.tenant("1", "5") == before
+    adapter.execute_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [("排行", "1:Member（有效发言5条）"), ("抽奖状态", "当前活动")],
+)
+async def test_public_commands_do_not_require_management_or_wait_for_ai(
+    setup, command, expected
+):
+    """Public commands bypass manager checks and AI backpressure."""
+    from tests.test_wangshangliao_command_menu import step
+
+    value, engine, event = setup
+    value.management.assignments.clear()
+    event.get_extra("wangshangliao_payload")["_ai_busy"] = True
+    engine.rankings.read = AsyncMock(return_value=expected)
+    engine.activities.command = AsyncMock(return_value=expected)
+
+    assert await step(value, event, command, native=True) == expected
+    value.roster.assert_not_awaited()
+    event.platform.get_moderation_members.assert_not_awaited()
+    event.platform.execute_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_group_directory_never_lists_other_authorized_groups(setup):
     _, engine, event = setup
     reply = await engine.run(event, "群列表")
@@ -306,7 +374,7 @@ async def test_kick_requires_fresh_same_conversation_confirmation(setup):
     assert "确认码无效" in await engine.run(event, "确认踢出 " + token)
     event.message_obj.message_id = "new-confirm"
     reply = await engine.run(event, "确认踢出 " + token)
-    assert "accepted" in reply
+    assert reply == "平台已受理踢出。"
     assert event.platform.execute_action.await_count == 1
     assert "确认码无效" in await engine.run(event, "确认踢出 " + token)
 
@@ -332,6 +400,27 @@ async def test_group_kick_cannot_outlive_its_identity_and_authorization(setup, c
         ] = "changed-peer"
     reply = await engine.run(event, "确认踢出 " + token)
     assert any(word in reply for word in ("无效", "无权限", "拒绝"))
+    event.platform.execute_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changed", "feedback"),
+    [
+        ({"groupRole": "GROUP_ROLE_MEMBER"}, "未执行：你不是本群群主或管理员。"),
+        ({"nimId": "90299"}, "未执行：无法核实你的群成员身份。"),
+    ],
+)
+async def test_kick_confirmation_checks_native_issuer_again(setup, changed, feedback):
+    """A live grant and an existing preview cannot override current native evidence."""
+    from tests.test_wangshangliao_command_menu import step
+
+    value, engine, event = setup
+    await engine.run(event, "成员列表")
+    token = (await engine.run(event, "踢出 3")).split()[-1]
+    value.roster.return_value["2"].update(changed)
+
+    assert await step(value, event, "确认踢出 " + token, native=True) == feedback
     event.platform.execute_action.assert_not_awaited()
 
 

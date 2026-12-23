@@ -34,26 +34,7 @@ BUSINESS_COMMANDS = {
 }
 # General chat actions remain retired; explicit mute-only grants are independent.
 RETIRED_CHAT_ACTIONS = frozenset({"禁言", "全员禁言", "解除全员禁言"})
-RETIRED_CHAT_REPLY = (
-    "未执行：普通手动禁言、全员禁言和解除全员禁言请直接在旺商聊App里操作。"
-    "\n仅服务端单独授权的专门汇报成员可在对应群发送「@成员 禁言128」，表示禁言128分钟；"
-    "单次1至4320分钟（最多3天），不含踢人、解禁或名单权限。"
-    "\n解除单个成员禁言：本群授权管理可发送「解禁 @成员」，请从客户端选择真正的@成员。"
-    "\n自动广告处罚、防刷屏不受影响。"
-    "\n每日定时禁言、定时解除可直接发送「定时禁言 23:00 08:00」，插件「运行与日志 → 定时管理」可查看和暂停。"
-)
-
-GROUP_KNOWLEDGE_COMMANDS = {
-    "本群知识",
-    "查看群知识",
-    "本群知识容量",
-    "本群知识范围",
-    "添加群知识",
-    "修改群知识",
-    "删除群知识",
-    "群知识引用",
-}
-KNOWLEDGE_COMMANDS = GROUP_KNOWLEDGE_COMMANDS
+RETIRED_CHAT_REPLY = "未执行：此命令已停用，请在旺商聊 App 操作。"
 
 NO_ARGUMENT = {
     *WHITELIST_COMMANDS,
@@ -75,7 +56,9 @@ NO_ARGUMENT = {
     "排行",
     "今日排行",
     "参加抽奖",
+    "抽奖口令",
     "抽奖状态",
+    "我要领奖",
     "我的邀请",
     "邀请奖励",
     "我的邀请明细",
@@ -106,22 +89,9 @@ NO_ARGUMENT = {
     "关闭广告审核",
     "开启防刷屏",
     "关闭防刷屏",
-    "热群状态",
-    "本群额度",
-    "确认本群扣费",
-    "开启热群",
-    "关闭热群",
-    "开启群聊回复",
-    "关闭群聊回复",
-    "开启自主接话",
-    "关闭自主接话",
-    "开启冷场发话",
-    "关闭冷场发话",
-    "本群知识",
-    "本群知识容量",
-    "本群知识范围",
 }
 WITH_ARGUMENT = {
+    "我要领奖",
     *WHITELIST_COMMANDS,
     *BLACKLIST_COMMANDS - {"黑名单列表"},
     "成员搜索",
@@ -154,15 +124,22 @@ WITH_ARGUMENT = {
     "启用规则",
     "停用规则",
     "测试规则",
-    "本群知识",
-    "查看群知识",
-    "添加群知识",
-    "修改群知识",
-    "删除群知识",
-    "群知识引用",
 }
 ALIASES = {
     "参与抽奖": "参加抽奖",
+    "抽奖": "抽奖口令",
+    "抽奖规则": "抽奖口令",
+    "抽奖关键词": "抽奖口令",
+    "抽奖口令是什么": "抽奖口令",
+    "报名口令": "抽奖口令",
+    "怎么抽奖": "抽奖口令",
+    "如何抽奖": "抽奖口令",
+    "怎么参加抽奖": "抽奖口令",
+    "怎么参与抽奖": "抽奖口令",
+    "如何参加抽奖": "抽奖口令",
+    "如何参与抽奖": "抽奖口令",
+    "抽奖怎么参加": "抽奖口令",
+    "抽奖怎么参与": "抽奖口令",
     "定时发言": "定时广告",
     "解除禁言": "解禁",
     "解除黑名单": "移除黑名单",
@@ -279,6 +256,11 @@ def recognize_command(text: str) -> str:
         text = text[1:]
     if text in {"参与玩家福利抽奖", "参与抽奖"}:
         return "参加抽奖"
+    question = text.rstrip("？?！!。").rstrip()
+    if ALIASES.get(question, question) == "抽奖口令" or re.fullmatch(
+        r"抽奖(?:规则)?(?:口令|关键词)(?:是(?:什么|啥)|多少)?", question
+    ):
+        return "抽奖口令"
     if text.startswith("群管") and text[2:3].isspace():
         text = text[2:].lstrip()
     if text.startswith("@"):
@@ -302,6 +284,12 @@ def recognize_command(text: str) -> str:
         return ""
     action = ALIASES.get(parts[0], parts[0])
     argument = parts[1].strip() if len(parts) == 2 else ""
+    if action == "我要领奖":
+        if not argument:
+            return action
+        return (
+            f"{action} {argument}" if re.fullmatch(r"[1-9][0-9]{0,9}", argument) else ""
+        )
     if action in BUSINESS_COMMANDS:
         return action + (" " + argument if argument else "")
     if action == "我的邀请" and re.fullmatch(r"(?:[1-9][0-9]?|100)", argument):

@@ -221,10 +221,18 @@ async def test_official_multipart_and_two_readbacks_are_fixed(transport, asset):
     client, session, factory = transport
     data = client.image_data
     digest = hashlib.sha256(data).hexdigest()
+
+    def assert_media_lock_only():
+        assert not client.lock.locked()
+        assert client.image_upload_lock.locked()
+
     session.responses = [
-        Response(json.dumps({"code": 0, "id": asset}).encode()),
-        Response(data),
-        Response(data),
+        Response(
+            json.dumps({"code": 0, "id": asset}).encode(),
+            after_read=assert_media_lock_only,
+        ),
+        Response(data, after_read=assert_media_lock_only),
+        Response(data, after_read=assert_media_lock_only),
     ]
     guard = AsyncMock()
     result = await upload.upload_verified_image(

@@ -287,6 +287,7 @@ async def control_lottery(service, actor, payload):
                         or settings["capacity"]
                         != (30 if settings["packet_mode"] == "tiered" else 2)
                         or settings["invite_gate"] != 0
+                        or settings["open_enrollment"]
                         or settings["start_at"]
                         or not 60 <= settings["duration"] <= 300
                         or not settings["contact"]

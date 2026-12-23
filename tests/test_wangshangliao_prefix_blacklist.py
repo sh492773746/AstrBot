@@ -24,6 +24,15 @@ from tests.test_wangshangliao_command_parity import setup as setup
 from tests.test_wangshangliao_member_blacklist import scope as scope
 
 pytestmark = pytest.mark.usefixtures("wsl_active_policy", "wsl_command_classifier")
+NEW_PREFIXES = (
+    "免费帮上分",
+    "免费帮你上分",
+    "免费帮忙上分",
+    "免费代上分",
+    "免费带上分",
+    "免费带你上分",
+    "帮你免费上分",
+)
 
 
 @pytest_asyncio.fixture
@@ -44,7 +53,7 @@ async def prefix_scope(scope, monkeypatch):
     policy = {
         "account": "1",
         "groups": ["5"],
-        "prefixes": ["免费上分", "免费P图上分"],
+        "prefixes": ["免费上分", "免费P图上分", *NEW_PREFIXES],
         "minutes": 10080,
         "actor": "dashboard/operator",
     }
@@ -87,6 +96,20 @@ async def prefix_scope(scope, monkeypatch):
         ("免费P图上分123", True),
         ("免费p图上分123", True),
         ("免费上分", True),
+        *((prefix, True) for prefix in NEW_PREFIXES),
+        ("免费帮上分-123", True),
+        ("加684616969帮你免费上分1000", True),
+        ("加583641032免费帮你上分1000", True),
+        ("加 ６８４６１６９６９ ＋ 帮你免费上分１０００", True),
+        ("加684616969免费Ｐ图上分", True),
+        ("加684616969免费上分是骗局吗", False),
+        ("加684616969聊聊免费上分", False),
+        ("加684616969", False),
+        ("加123帮你免费上分", False),
+        ("加6846169691123免费帮你上分", False),
+        ("有人免费帮上分", False),
+        ("免费帮忙", False),
+        ("约人上分", False),
         ("本人提到免费上分", False),
         ("普通成员", False),
         (" 免费上分", False),
@@ -106,6 +129,110 @@ async def test_only_real_display_prefix_matches(prefix_scope, name, expected):
         assert request.blacklist_intent.join_id == "prefix/" + entries[0]["id"]
     else:
         event.platform.execute_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_new_prefix_rescans_members_already_in_group(prefix_scope):
+    service, event, rows, store, path, policy = prefix_scope
+    worker, adapter = service.member_blacklist, event.platform
+    rows["3"]["groupMemberNick"] = NEW_PREFIXES[0]
+    rows["3"]["userNick"] = "Ordinary account name"
+    old_prefixes = [
+        prefix for prefix in policy["prefixes"] if prefix not in NEW_PREFIXES
+    ]
+    path.write_text(json.dumps({**policy, "prefixes": old_prefixes}), encoding="utf-8")
+    await worker.process(adapter, group="5")
+    assert ("1", "5") in worker.prefix_scans
+    assert store.read("1", "5")[1] == []
+    adapter.execute_action.assert_not_awaited()
+
+    path.write_text(json.dumps(policy), encoding="utf-8")
+    await worker.process(adapter, group="5")
+    await worker.process(adapter, group="5")
+    assert [row["member"] for row in store.read("1", "5")[1]] == ["3"]
+    adapter.execute_action.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_default_applies_to_other_managed_groups_without_changing_duration(
+    prefix_scope,
+):
+    service, event, _, store, path, policy = prefix_scope
+    path.write_text(json.dumps({**policy, "groups": "all_managed"}))
+    adapter = event.platform
+    await service.member_blacklist.process(adapter, group="6")
+    assert [entry["member"] for entry in store.read("1", "6")[1]] == ["3"]
+    assert not store.read("1", "5")[1]
+    assert store.settings("1", "6")["mute_minutes"] == 41760
+    request = adapter.execute_action.await_args.args[0]
+    assert request.minutes == 10080
+    assert request.blacklist_intent.group == "6"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["bot_no_longer_admin", "disabled_group", "inactive"]
+)
+async def test_default_does_not_read_ineligible_group(prefix_scope, change):
+    service, event, _, store, path, policy = prefix_scope
+    path.write_text(json.dumps({**policy, "groups": "all_managed"}))
+    adapter = event.platform
+    if change == "bot_no_longer_admin":
+        service.tenants[("1", "5")]["native_role"] = "GROUP_ROLE_MEMBER"
+    elif change == "disabled_group":
+        adapter.config["enabled_groups"] = ["6"]
+    else:
+        service.tenants[("1", "5")]["active"] = False
+    await service.member_blacklist.process(adapter, group="5")
+    service.roster.assert_not_awaited()
+    adapter.execute_action.assert_not_awaited()
+    assert not store.read("1", "5")[1]
+
+
+@pytest.mark.asyncio
+async def test_default_serializes_and_spaces_scans_per_account(
+    prefix_scope, monkeypatch
+):
+    service, event, rows, _, path, policy = prefix_scope
+    path.write_text(json.dumps({**policy, "groups": "all_managed"}))
+    rows["3"]["userNick"] = "Ordinary"
+    entered, release = asyncio.Event(), asyncio.Event()
+    roster = service.roster.side_effect
+    now = 100.0
+    monkeypatch.setattr(
+        prefix_blacklist, "time", SimpleNamespace(monotonic=lambda: now, time=time.time)
+    )
+
+    async def slow_roster(adapter, group, *, background=False):
+        entered.set()
+        await release.wait()
+        return await roster(adapter, group, background=background)
+
+    service.roster.side_effect = slow_roster
+    worker, adapter = service.member_blacklist, event.platform
+    task = asyncio.create_task(worker.process(adapter, group="5"))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        now += 3
+        await asyncio.wait_for(worker.process(adapter, group="6"), 1)
+        service.roster.assert_awaited_once_with(adapter, "5", background=True)
+    finally:
+        release.set()
+        await task
+    await worker.process(adapter, group="6")
+    assert service.roster.await_count == 2
+    await worker.receive(
+        adapter,
+        "5",
+        "coalesced-join",
+        {"event_at": int(time.time() * 1000), "member_peers": ["903"]},
+    )
+    now += 26
+    await worker.process(adapter, group="5")
+    assert service.roster.await_count == 2
+    now += 1
+    await worker.process(adapter, group="5")
+    assert service.roster.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -171,7 +298,7 @@ async def test_scan_is_paced_but_join_wakeup_invalidates_pacing(prefix_scope):
         "fresh-join",
         {"event_at": int(time.time() * 1000), "member_peers": ["903"]},
     )
-    assert ("1", "5") not in worker.prefix_scans
+    assert worker.prefix_scans[("1", "5")][2]
     await asyncio.gather(*worker.tasks.values())
     adapter.execute_action.assert_awaited_once()
 
@@ -189,6 +316,7 @@ async def test_failure_or_restart_never_retries_same_enrollment(prefix_scope, st
     await service.member_blacklist.process(adapter, group="5")
     service.member_blacklist.prefix_scans.clear()
     await service.member_blacklist.process(adapter, group="5")
+    prefix_blacklist.muted_member_ids.assert_awaited_once()
     adapter.execute_action.assert_awaited_once()
     assert store.read("1", "5")[1][0]["enforcement_status"] == status
 
@@ -287,20 +415,18 @@ async def test_changes_before_http_block_submission(prefix_scope, change):
 
 
 @pytest.mark.asyncio
-async def test_wrong_duration_pauses_without_changing_existing_policy(prefix_scope):
+async def test_different_duration_does_not_block_automatic_nickname_mute(prefix_scope):
     service, event, _, store, _, _ = prefix_scope
     store.configure("1", "5", 41760, actor="dashboard/operator", guard=lambda: None)
     await service.member_blacklist.process(event.platform, group="5")
-    assert store.read("1", "5")[1] == []
+    assert [entry["member"] for entry in store.read("1", "5")[1]] == ["3"]
     assert store.settings("1", "5")["mute_minutes"] == 41760
-    event.platform.execute_action.assert_not_awaited()
+    assert event.platform.execute_action.await_args.args[0].minutes == 10080
 
 
 def test_prefix_intent_is_separate_durable_and_seven_days_only(store):
     entry = store.read("1", "5")[1][0]
     args = ("1", "5", "2", "22", entry["id"], lambda: None)
-    assert store.reserve_prefix(*args) is None
-    store.configure("1", "5", 10080, actor="dashboard/operator", guard=lambda: None)
     intent = store.reserve_prefix(*args)
     assert intent.trigger == "prefix" and intent.minutes == 10080
     authorize(intent)
@@ -315,7 +441,7 @@ def test_prefix_intent_is_separate_durable_and_seven_days_only(store):
     store.done(intent, proof(intent))
     assert store.reserve_prefix(*args) is None
     joined = store.reserve("1", "5", "2", "22", "101", time.time(), lambda: None)
-    assert joined.trigger == "join" and joined.minutes == 10080
+    assert joined.trigger == "join" and joined.minutes == 41760
     authorize(joined)
 
 
@@ -324,7 +450,7 @@ async def test_prefix_intent_reaches_native_mute_with_exact_seven_days(store, na
     from astrbot.core.platform.sources.wangshangliao.actions import dispatch
 
     adapter, state = native
-    store.configure("1", "5", 10080, actor="dashboard/operator", guard=lambda: None)
+    store.configure("1", "5", 60, actor="dashboard/operator", guard=lambda: None)
     entry = store.read("1", "5")[1][0]
     intent = store.reserve_prefix("1", "5", "2", "22", entry["id"], lambda: None)
     result = await dispatch(adapter, action_request(adapter, intent))
@@ -345,8 +471,10 @@ async def test_prefix_intent_reaches_native_mute_with_exact_seven_days(store, na
         ("minutes", 41760),
         ("groups", ["5", "5"]),
         ("groups", ["05"]),
+        ("groups", "*"),
         ("prefixes", []),
         ("prefixes", ["p", "P"]),
+        ("prefixes", ["p", "Ｐ"]),
         ("prefixes", [" 免费上分"]),
         ("actor", "2"),
         ("extra", True),
@@ -364,3 +492,18 @@ def test_malformed_policy_is_never_authority(tmp_path, monkeypatch, field, value
     rule[field] = value
     (tmp_path / "blacklist_prefixes.json").write_text(json.dumps(rule))
     assert prefix_blacklist.read_prefix_rule("instance", "1", "5") is None
+
+
+def test_default_rejects_wrong_account_and_invalid_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(prefix_blacklist, "instance_dir", lambda _: tmp_path)
+    rule = {
+        "account": "1",
+        "groups": "all_managed",
+        "prefixes": ["免费上分"],
+        "minutes": 10080,
+        "actor": "dashboard/operator",
+    }
+    (tmp_path / "blacklist_prefixes.json").write_text(json.dumps(rule))
+    assert prefix_blacklist.read_prefix_rule("instance", "1", "5") == rule
+    assert prefix_blacklist.read_prefix_rule("instance", "1", "05") is None
+    assert prefix_blacklist.read_prefix_rule("instance", "2", "5") is None

@@ -3,10 +3,8 @@
 import argparse
 import asyncio
 import json
-import re
 import sqlite3
 import time
-import uuid
 from pathlib import Path
 
 import aiohttp
@@ -53,7 +51,6 @@ async def main():
         "--phase",
         action="append",
         choices=(
-            "knowledge",
             "commands",
             "ordinary-security",
             "manual",
@@ -67,7 +64,7 @@ async def main():
         ),
     )
     args = parser.parse_args()
-    phases = args.phase or ["knowledge", "commands", "ordinary-security", "schedule"]
+    phases = args.phase or ["commands", "ordinary-security", "schedule"]
     if not args.apply:
         print(json.dumps({"dry_run": True, "group": GROUP, "phases": phases}))
         return
@@ -182,80 +179,9 @@ async def main():
                     )
                     try:
                         await check.preflight()
-                        if phase not in {"knowledge", "commands"}:
+                        if phase != "commands":
                             await check.ordinary_start()
-                        if phase == "knowledge":
-                            check.ai_scope = True
-                            check.remaining = 0
-                            marker = "验收资料" + uuid.uuid4().hex[:8]
-                            for personal in (True, False):
-                                root, category = ("8", "5") if personal else ("9", "7")
-                                label = "我的知识" if personal else "本群知识"
-                                await check.command("取消", "取消")
-                                listing = await check.command(label, "知识库")
-                                require(marker not in listing, "Canary collision")
-                                for text, expected in (
-                                    ("菜单", "命令菜单"),
-                                    (root, "AI"),
-                                    (category, "知识库"),
-                                    ("2", "标题"),
-                                    (
-                                        marker + " | 本轮专用资料，校验词是青竹七号。",
-                                        "即将执行",
-                                    ),
-                                    ("1", "已保存"),
-                                ):
-                                    await check.command(text, expected)
-                                listing = await check.command(label, marker)
-                                match = re.search(
-                                    r"(?m)^(\d+)\. " + re.escape(marker) + "$", listing
-                                )
-                                require(
-                                    match is not None, "Canary not listed on first page"
-                                )
-                                number = match[1]
-                                await check.command(
-                                    ("查看我的知识 " if personal else "查看群知识 ")
-                                    + number,
-                                    "青竹七号",
-                                )
-                                for text, expected in (
-                                    ("菜单", "命令菜单"),
-                                    (root, "AI"),
-                                    (category, "知识库"),
-                                    ("3", "序号"),
-                                    (
-                                        number
-                                        + " "
-                                        + marker
-                                        + " | 校验词已改为青竹八号。",
-                                        "即将执行",
-                                    ),
-                                    ("1", "已保存"),
-                                ):
-                                    await check.command(text, expected)
-                                await check.command(
-                                    ("查看我的知识 " if personal else "查看群知识 ")
-                                    + number,
-                                    "青竹八号",
-                                )
-                                for text, expected in (
-                                    ("菜单", "命令菜单"),
-                                    (root, "AI"),
-                                    (category, "知识库"),
-                                    ("4", "序号"),
-                                    (number, "即将执行"),
-                                    ("1", "已删除"),
-                                ):
-                                    await check.command(text, expected)
-                                listing = await check.command(label, "知识库")
-                                require(marker not in listing, "Deleted canary remains")
-                                check.record(
-                                    "knowledge_crud",
-                                    personal=personal,
-                                    native_ingress=True,
-                                )
-                        elif phase == "ordinary-security":
+                        if phase == "ordinary-security":
                             await check.security()
                         elif phase == "native-extra":
                             await check.native_extra()

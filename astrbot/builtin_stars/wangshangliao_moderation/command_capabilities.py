@@ -18,18 +18,6 @@ from .syntax import (
     argument_pattern,
 )
 
-SERVER_COMMANDS = {
-    "开启群聊回复",
-    "关闭群聊回复",
-    "开启自主接话",
-    "关闭自主接话",
-    "开启冷场发话",
-    "关闭冷场发话",
-    "添加群知识",
-    "修改群知识",
-    "删除群知识",
-    "群知识引用",
-}
 RULE_COMMANDS = BUSINESS_COMMANDS
 PUBLIC_GROUP = {
     "排名",
@@ -37,7 +25,9 @@ PUBLIC_GROUP = {
     "排行",
     "今日排行",
     "参加抽奖",
+    "抽奖口令",
     "抽奖状态",
+    "我要领奖",
     "邀请奖励",
     "我的邀请",
     "我的邀请明细",
@@ -85,8 +75,6 @@ for _name in sorted(
         _role = "public"
     elif _name in PUBLIC_GROUP:
         _role, _locations = "public", ("group",)
-    elif _name in SERVER_COMMANDS:
-        _role, _locations = "server", ()
     COMMAND_SPECS[_name] = CommandSpec(
         id="wsl.command." + hashlib.sha256(_name.encode()).hexdigest()[:16],
         plugin="wangshangliao_moderation",
@@ -161,9 +149,13 @@ def command_help(location, roles=(), *, include_server=False):
         "排名、排行及别名供所有群成员查询今日有效发言前20名，不分页、不显示UID；旧页码仍返回前20名。"
     )
     lines.append(
+        "发送「抽奖」或「抽奖口令」查询本群正在报名的口令，不算报名。机器人的抽奖消息不自动撤回。"
+        "整句匹配本期报名口令时优先报名。"
+    )
+    lines.append(
         "群内命令不用先加好友；仍须本人本群授权及机器人原生群管理权限。私信功能已移除。"
     )
-    lines.append("关键词回复仅群内触发，规则命中后AI不追加回复；时间均为北京时间。")
+    lines.append("关键词回复仅群内触发；时间均为北京时间。")
     if "mute_delegate" in roles:
         lines.append(
             "禁言专属：客户端真正@一名成员发送「@成员 禁言128」或「@成员 禁言 128」，"
@@ -198,7 +190,7 @@ def command_help(location, roles=(), *, include_server=False):
             "普通手动禁言、全员禁言和解除全员禁言的聊天命令已停用，请用旺商聊App。"
             "专门汇报成员只有经服务端单独授权才可用「@成员 禁言128」；管理身份不自动包含此授权。"
             "本群授权管理可用「解禁 @成员」或「解除禁言 @成员」，必须客户端真实@；"
-            "普通用户不能自行解禁，AI不能代办。核验后同时移出本群当前黑名单；"
+            "普通用户不能自行解禁。核验后同时移出本群当前黑名单；"
             "平台未核验、名单或权限变化时分别反馈，不强行删除。"
             "自动广告处罚、防刷屏和每日定时禁言、解除仍按设置运行。"
             "「定时禁言 23:00 08:00」预览后本人「确认定时 令牌」。"
@@ -206,9 +198,7 @@ def command_help(location, roles=(), *, include_server=False):
         )
     if include_server:
         lines.append(
-            "【WebUI与服务端】规则、关键词及定时图片、活动与财务；群聊与热群的模型/人格/"
-            "工具/主题/时段/模式/群知识、发送授权及预算。"
+            "【WebUI与服务端】规则、关键词及定时图片、活动与财务、发送授权。"
             "仅已有相应后台权限者维护，不向普通群管理授予全局后台登录。"
-            "群管仅能切换已开通群AI总开关，不能代替承担人确认。"
         )
     return "\n".join(lines)

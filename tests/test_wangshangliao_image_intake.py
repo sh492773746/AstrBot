@@ -25,11 +25,11 @@ from astrbot.builtin_stars.wangshangliao_moderation.syntax import recognize_comm
 from astrbot.core.platform.sources.wangshangliao import wire
 from astrbot.core.platform.sources.wangshangliao.adapter import WangshangliaoAdapter
 from astrbot.core.platform.sources.wangshangliao.storage import Ledger
+from tests.fixtures.wsl_retired_event import chat_event
 from tests.test_wangshangliao_advertisement_images import bitmap
 from tests.test_wangshangliao_business_rules import rules as rules
 from tests.test_wangshangliao_business_rules import save_rules
 from tests.test_wangshangliao_open_rpc_guards import rpc_scope as rpc_scope
-from tests.test_wangshangliao_public_hardening import chat_event
 
 
 def image_message(**changes):
@@ -250,7 +250,6 @@ async def test_private_image_ingress_cannot_reuse_historical_selection(
         ] = {"group": "5", "expires": time.monotonic() + 300}
     rules.media.receive = AsyncMock()
     service.reject_reply = AsyncMock()
-    service.group_ai.observe = AsyncMock()
     event.message_str = ""
     event.set_extra(
         "wangshangliao_payload",
@@ -259,7 +258,7 @@ async def test_private_image_ingress_cannot_reuse_historical_selection(
     await service.on_event(event)
     rules.media.receive.assert_not_awaited()
     service.reject_reply.assert_not_awaited()
-    service.group_ai.observe.assert_not_awaited()
+    assert not hasattr(service, "group_ai")
     adapter.business.request.assert_not_awaited()
     event.send.assert_not_awaited()
     event.stop_event.assert_called_once()

@@ -146,15 +146,14 @@ async def test_plugin_entry_filters(
         platform=SimpleNamespace(account="1", config={}),
         set_extra=Mock(),
         message_obj=SimpleNamespace(message_id="stable-message"),
+        is_stopped=lambda: event.stop_event.called,
         stop_event=Mock(),
     )
     plugin = object.__new__(main.Main)
     plugin.context = SimpleNamespace(get_provider_by_id=lambda _: None)
     await plugin.moderate(event)
     assert handler.await_count == int(called)
-    assert event.stop_event.call_count == int(
-        platform == "wangshangliao" and (private or called and consumed)
-    )
+    assert event.stop_event.call_count == int(platform == "wangshangliao")
     if platform == "wangshangliao" and private:
         event.set_extra.assert_not_called()
     if called:
@@ -237,6 +236,7 @@ async def test_rule_exemption_requires_recognized_admin_command(
         get_group_id=lambda: "5",
         platform=object(),
         message_obj=SimpleNamespace(message_id="m"),
+        is_stopped=lambda: event.stop_event.called,
         stop_event=Mock(),
     )
     await main.Main.moderate(None, event)

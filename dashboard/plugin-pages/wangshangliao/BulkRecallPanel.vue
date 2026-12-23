@@ -9,7 +9,7 @@ const props = defineProps<{
   locale: string;
 }>();
 const t = (zh: string, en: string) => props.locale.startsWith("zh") ? zh : en;
-type Member = { id: string; name: string; departed?: boolean };
+type Member = { id: string; name: string; account_id?: string; departed?: boolean };
 type Message = { id: string; received_at: number; kind: string };
 type Preview = { member: string; name: string; confirmation: string; messages: Message[]; skipped: number; departed?: boolean };
 type Job = {
@@ -118,8 +118,8 @@ onMounted(() => run(read));
     </header>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <form class="search" @submit.prevent="run(search)">
-      <label>{{ t("群成员名称或 UID", "Member name or UID") }}
-        <input v-model="query" maxlength="80" required :disabled="busy || running" :aria-label="t('群成员名称或 UID', 'Member name or UID')" />
+      <label>{{ t("群成员名称、旺商号或内部 UID", "Member name, account number or UID") }}
+        <input v-model="query" maxlength="80" required :disabled="busy || running" :aria-label="t('群成员名称、旺商号或内部 UID', 'Member name, account number or UID')" />
       </label>
       <button type="submit" :disabled="busy || running || !query.trim()"><Search :size="16" />{{ t("搜索", "Search") }}</button>
     </form>
@@ -128,7 +128,7 @@ onMounted(() => run(read));
       <label>{{ t("选择成员", "Member") }}
         <select v-model="selected" :disabled="busy || running" :aria-label="t('选择成员', 'Member')" @change="pending = null">
           <option value="" disabled>{{ t("请选择", "Select") }}</option>
-          <option v-for="member in members" :key="member.id" :value="member.id">{{ member.name }} · {{ member.id }}{{ member.departed ? t(" · 已离群", " · Left group") : "" }}</option>
+          <option v-for="member in members" :key="member.id" :value="member.id">{{ member.name }}{{ member.account_id ? ` · ${t("旺商号", "Account")} ${member.account_id}` : "" }} · UID {{ member.id }}{{ member.departed ? t(" · 已离群", " · Left group") : "" }}</option>
         </select>
       </label>
       <label>{{ t("最近时间", "Lookback") }}

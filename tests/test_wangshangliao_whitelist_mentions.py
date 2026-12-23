@@ -35,13 +35,13 @@ async def test_mention_directly_adds_once_without_confirmation(whitelist, text):
     mention(event, text)
     assert recognize_command(text) == "白名单 @Target"
     reply = await step(value, event, text, native=True)
-    assert "已加入本群发言白名单" in reply
+    assert "已加入白名单：Target" in reply
     assert not value.member_whitelist.pending
     instance = event.platform.config["id"]
     assert member_exemptions.is_exempt(instance, "1", "5", "3", "903")
     assert not member_exemptions.is_exempt(instance, "1", "6", "3", "903")
     assert not member_exemptions.is_exempt(instance, "1", "5", "3", "999")
-    assert "无需重复加入" in await step(value, event, text, native=True)
+    assert "已在白名单：Target" in await step(value, event, text, native=True)
     assert member_exemptions.read_exemptions(instance, "1", "5")[0] == 1
     value.context.get_provider.assert_not_called()
     event.platform.execute_action.assert_not_awaited()
@@ -147,5 +147,5 @@ async def test_last_moment_identity_change_rolls_back_direct_add(
 async def test_old_add_command_only_explains_new_way(whitelist):
     value, event, _ = whitelist
     reply = await step(value, event, "添加白名单 Target", native=True)
-    assert "真正@" in reply and "无需搜索或确认" in reply
+    assert "真正 @ 一名成员" in reply and "加白" in reply
     assert not value.member_whitelist.pending

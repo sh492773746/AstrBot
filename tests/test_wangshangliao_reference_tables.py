@@ -104,15 +104,15 @@ def test_reference_is_group_and_webui_only_in_current_mode():
         "mute_delegate",
     }
     assert REFERENCE["mode"] == "integrated"
-    assert REFERENCE["updated"] == "2026-11-08"
+    assert REFERENCE["updated"] == "2026-12-15"
     assert all(REFERENCE["scope"])
 
 
 def test_retired_tools_and_financial_writes_have_no_chat_authority():
     rows = {row["id"]: row for row in REFERENCE["permissions"]}
     assert all("tool" not in row["access"] for row in rows.values())
+    assert "ai-tools" not in rows
     for feature in (
-        "ai-tools",
         "cleanup",
         "cards",
         "settlement",
@@ -172,10 +172,6 @@ def test_architecture_covers_group_boundaries_without_retired_private_modules():
             "commands",
             "command_capabilities",
             "delegated_mutes",
-            "group_ai",
-            "ai_plans",
-            "knowledge",
-            "knowledge_store",
             "content_rules",
             "flood",
             "media_moderation",
@@ -199,6 +195,11 @@ def test_architecture_covers_group_boundaries_without_retired_private_modules():
         assert {f"{source}/{name}.py" for name in names} <= documented
     assert not {Path(name).stem for name in documented} & {
         "owner_support",
+        "group_ai",
+        "ai_plans",
+        "knowledge",
+        "knowledge_store",
+        "result_pin",
         "service_settings",
         "friends",
         "private_menu",

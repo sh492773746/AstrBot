@@ -85,8 +85,6 @@ async def test_import_is_exact_idempotent_and_removes_core_business_fields(fixtu
             expected = copy.deepcopy(original[key])
             if key == "moderation":
                 expected.update(service.keyword_defaults)
-            elif key == "ai_routes":
-                expected = {"groups": original[key]["groups"]}
             assert adapter.config[key] == expected
     first = adapter.config["_business_revision"]
     await service.close()
@@ -103,7 +101,7 @@ def test_loading_legacy_private_settings_preserves_database_and_group_policy(fix
         key: copy.deepcopy(original[key]) for key in BUSINESS_FIELDS if key in original
     }
     values["reply_private"] = True
-    values["ai_routes"]["admin_provider_id"] = "old-private-model"
+    values["ai_routes"] = {"admin_provider_id": "old-private-model"}
     values["developer_test"]["scopes"] = [
         "private_commands",
         "group_commands",
@@ -122,8 +120,8 @@ def test_loading_legacy_private_settings_preserves_database_and_group_policy(fix
     loaded = snapshot.values()
     assert snapshot.revision == "12:7" and snapshot.payload == payload
     assert "reply_private" not in loaded
-    assert loaded["ai_routes"] == {"groups": {"34": ""}}
-    assert loaded["developer_test"]["scopes"] == ["group_commands", "group_ai"]
+    assert "ai_routes" not in loaded
+    assert loaded["developer_test"]["scopes"] == ["group_commands"]
     assert loaded["proactive_send"] == {"enabled": True, "targets": ["34"]}
     assert loaded["moderation"] == original["moderation"]
     assert service.path.read_bytes() == before
@@ -161,7 +159,7 @@ def test_private_legacy_values_do_not_affect_group_revision_or_mutate_input(fixt
     revision = business_revision(candidate)
     assert candidate == before
     candidate["reply_private"] = False
-    candidate["ai_routes"]["admin_provider_id"] = "different-old-private-model"
+    candidate["ai_routes"] = {"admin_provider_id": "different-old-private-model"}
     candidate["proactive_send"]["targets"].append("private/another")
     candidate["developer_test"]["scopes"] = ["private_commands", "private_ai"]
     # Omitted group scopes and an empty group scope list have the same meaning.

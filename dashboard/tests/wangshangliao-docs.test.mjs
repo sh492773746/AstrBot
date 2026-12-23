@@ -16,7 +16,7 @@ test('guide inventory is unique and includes current bilingual commands and evid
     }
   }
   assert.ok(guides.some(guide => guide.filename === 'wangshangliao-scripts.html'));
-  assert.ok(guides.some(guide => guide.filename === 'wangshangliao-xiaoman-persona.html'));
+  assert.ok(!guides.some(guide => guide.filename === 'wangshangliao-xiaoman-persona.html'));
 });
 
 test('every local documentation link resolves and maps to a packaged page', () => {
@@ -69,8 +69,7 @@ test('image references exist and HTML generation packages all guides', () => {
       assert.ok(!/href="[^"]+\.md(?:#[^"]*)?"/.test(html), guide.filename);
     }
     for (const name of assets.keys()) assert.ok(existsSync(join(directory, name)), name);
-    const dialogs = JSON.parse(readFileSync(join(directory, 'xiaoman-group-dialogs.json'), 'utf8'));
-    assert.ok(Array.isArray(dialogs) && dialogs.length > 0);
+    assert.equal(existsSync(join(directory, 'xiaoman-group-dialogs.json')), false);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
