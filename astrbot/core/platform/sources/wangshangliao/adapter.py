@@ -418,6 +418,7 @@ class WangshangliaoAdapter(Platform):
                         "secondary_security_phone_required",
                         "account_clearing",
                         "client_check_failed",
+                        "client_upgrade_required",
                     }:
                         raise wire.ProtocolError(label) from None
                     self.diagnostics.emit(
