@@ -20,7 +20,7 @@ from astrbot.builtin_stars.wangshangliao_moderation import (
 )
 from astrbot.core.platform.sources.wangshangliao.group_scope import scoped
 from tests.test_wangshangliao_flood import fresh_bot, ingest
-from tests.test_wangshangliao_media_moderation import WORKER, configure
+from tests.test_wangshangliao_media_moderation import WORKER, configure, worker_env
 
 bot = fresh_bot
 
@@ -69,6 +69,7 @@ def run_worker(data, *, dimensions=("0", "0"), qr=False, digits=False):
             str(int(qr)),
             str(int(digits)),
         ],
+        env=worker_env(),
         input=data,
         capture_output=True,
         timeout=12,

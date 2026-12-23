@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,11 @@ from tests.test_wangshangliao_open_service import store as store
 bot = fresh_bot
 WORKER = Path(media_moderation.__file__).with_name("media_worker.py")
 METADATA = {"asset": "123456789", "width": 400, "height": 160, "size": 200}
+
+
+def worker_env():
+    """Mirror the native worker's CPU limits when launching it directly."""
+    return {**os.environ, "OMP_THREAD_LIMIT": "1", "OPENBLAS_NUM_THREADS": "1"}
 
 
 @pytest.mark.parametrize(
@@ -381,11 +387,12 @@ def test_real_local_digit_worker(text, expected, format, dimensions):
     bitmap.save(buffer, format)
     result = subprocess.run(
         [sys.executable, str(WORKER), *dimensions, "0", "1"],
+        env=worker_env(),
         input=buffer.getvalue(),
         capture_output=True,
         timeout=12,
-        check=True,
     )
+    assert result.returncode == 0, json.loads(result.stdout).get("error")
     assert json.loads(result.stdout) == {"qr": False, "digits": expected}
     assert text.encode() not in result.stdout
 
@@ -398,6 +405,7 @@ def test_real_local_qr_worker_does_not_disclose_destination():
     _, data = cv2.imencode(".png", code)
     result = subprocess.run(
         [sys.executable, str(WORKER), "400", "400", "1", "0"],
+        env=worker_env(),
         input=data.tobytes(),
         capture_output=True,
         timeout=12,
@@ -486,6 +494,7 @@ def test_actual_worker_still_rejects_invalid_image_bytes(invalid):
             "0",
             "1",
         ],
+        env=worker_env(),
         input=b"not-an-image" if invalid == "corrupt" else buffer.getvalue(),
         capture_output=True,
         timeout=12,
@@ -512,6 +521,7 @@ def test_small_animated_gif_is_checked_without_disclosing_frames():
     )
     result = subprocess.run(
         [sys.executable, str(WORKER), "400", "160", "1", "0"],
+        env=worker_env(),
         input=buffer.getvalue(),
         capture_output=True,
         timeout=12,
