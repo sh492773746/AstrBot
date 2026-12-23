@@ -864,6 +864,158 @@ button.danger {
     transform: rotate(360deg);
   }
 }
+.group-call {
+  max-width: 760px;
+}
+.group-call-summary {
+  margin: 10px 0 18px;
+  color: var(--muted);
+}
+.group-call-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(120px, .6fr);
+  gap: 14px;
+}
+.group-call-grid label,
+.group-call-grid label > span {
+  display: grid;
+  gap: 6px;
+}
+.group-call-grid label > span {
+  color: var(--muted);
+}
+.group-call-grid select,
+.group-call-grid input {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: inherit;
+}
+.group-call-screen {
+  grid-column: 1 / -1;
+}
+.group-call-web-preview {
+  width: min(100%, 560px);
+  aspect-ratio: 16 / 9;
+  margin-top: 16px;
+  padding: 16px 20px;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: 8px;
+  overflow: hidden;
+  border: 1px solid #cbd8d2;
+  border-radius: 4px;
+  background: #edf2f0;
+  color: #18302e;
+}
+.group-call-web-preview > header,
+.group-call-web-preview-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.group-call-web-preview > header strong {
+  font-size: 13px;
+  font-weight: 650;
+}
+.group-call-web-preview > header span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #21866c;
+  font-size: 11px;
+  font-weight: 650;
+}
+.group-call-web-preview > header i {
+  width: 7px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: currentColor;
+}
+.group-call-web-preview-main {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 4px;
+  border-block: 1px solid #d8e2dd;
+}
+.group-call-web-preview-main small,
+.group-call-web-preview-main p,
+.group-call-web-preview-footer {
+  color: #64736e;
+  font-size: 11px;
+}
+.group-call-web-preview-main time {
+  color: #18302e;
+  font: 700 34px/1.15 ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+.group-call-web-preview-main p {
+  margin: 0;
+}
+.group-call-web-preview-footer {
+  font-size: 10px;
+}
+.group-call-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-height: 42px;
+  margin-top: 20px;
+  color: var(--muted);
+}
+.group-call-state strong {
+  color: inherit;
+}
+.group-call-state output {
+  color: var(--accent);
+  font: 650 16px/1.2 ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+.group-call-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.group-call-dot.live {
+  background: #21866c;
+}
+.group-call-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+.group-call-actions .quiet {
+  background: var(--muted-surface);
+}
+.group-call-dialog {
+  width: min(440px, calc(100vw - 28px));
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: inherit;
+}
+.group-call-dialog::backdrop {
+  background: rgb(15 23 28 / 48%);
+}
+.group-call-dialog h2 {
+  margin-top: 0;
+}
+.group-call-dialog > p + p {
+  margin-top: 14px;
+}
+.group-call-error {
+  color: var(--warning);
+}
 @media (max-width: 640px) {
   main {
     padding: 18px 16px;
@@ -892,6 +1044,12 @@ button.danger {
   .overview {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 18px 12px;
+  }
+  .group-call-grid {
+    grid-template-columns: 1fr;
+  }
+  .group-call-screen {
+    grid-column: auto;
   }
   .control-overview {
     grid-template-columns: repeat(2, minmax(0, 1fr));

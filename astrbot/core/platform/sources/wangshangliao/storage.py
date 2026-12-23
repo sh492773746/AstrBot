@@ -586,7 +586,7 @@ class Ledger:
         recall_state: str = "pending",
         supersede_welcome: bool = False,
     ) -> None:
-        """Persist acceptance and optional self-recall intent in one commit.
+        """Persist acceptance and optional native message routes in one commit.
 
         Args:
             key: Stable outbox operation identifier.

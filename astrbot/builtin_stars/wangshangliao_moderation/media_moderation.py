@@ -30,6 +30,8 @@ MAX_MEDIA_WORKERS = 2
 MAX_PENDING_IMAGES = 64
 MAX_ACCOUNT_PENDING_IMAGES = 32
 MAX_GROUP_PENDING_IMAGES = 16
+DOWNLOAD_SECONDS = 5.0
+DOWNLOAD_RETRY_SECONDS = 0.15
 
 
 @dataclass(frozen=True)
@@ -104,7 +106,11 @@ class MediaModeration:
             "metadata_invalid": 0,
             "unsupported_format": 0,
             "unsupported_animation": 0,
+            "animation_partial": 0,
             "dimensions_invalid": 0,
+            "dimensions_mismatch": 0,
+            "decode_failed": 0,
+            "download_retries": 0,
             "queue_full": 0,
             "expired": 0,
             "revoked": 0,
@@ -305,7 +311,11 @@ class MediaModeration:
             media_metadata_invalid=self.counts["metadata_invalid"],
             media_unsupported_format=self.counts["unsupported_format"],
             media_unsupported_animation=self.counts["unsupported_animation"],
+            media_animation_partial=self.counts["animation_partial"],
             media_dimensions_invalid=self.counts["dimensions_invalid"],
+            media_dimensions_mismatch=self.counts["dimensions_mismatch"],
+            media_decode_failed=self.counts["decode_failed"],
+            media_download_retries=self.counts["download_retries"],
             media_expired=self.counts["expired"],
             media_revoked=self.counts["revoked"],
             media_cancelled=self.counts["cancelled"],
@@ -383,14 +393,25 @@ class MediaModeration:
                 async with aiohttp.ClientSession(
                     cookie_jar=aiohttp.DummyCookieJar(),
                     trust_env=False,
-                    timeout=aiohttp.ClientTimeout(total=5),
+                    timeout=aiohttp.ClientTimeout(total=DOWNLOAD_SECONDS, connect=2),
                 ) as http:
                     async with http.get(
                         endpoints[1] + asset, allow_redirects=False, ssl=True
                     ) as response:
+                        if response.status == 429:
+                            raise ProtocolError("rate_limited")
+                        if response.status in {502, 503, 504} and not getattr(
+                            response, "headers", {}
+                        ).get("Retry-After"):
+                            raise ProtocolError("media_download_temporary")
                         if response.status != 200:
                             raise ProtocolError("media_download_failed")
-                        return await _read_bounded(response, 5 * 1024 * 1024)
+                        try:
+                            return await _read_bounded(response, 5 * 1024 * 1024)
+                        except ProtocolError as exc:
+                            if str(exc) == "guide_upload_response_limit":
+                                raise ProtocolError("media_image_limit") from None
+                            raise
 
             entry = [asyncio.create_task(fetch()), 0]
             self.downloads[key] = entry
@@ -405,6 +426,48 @@ class MediaModeration:
                 if not entry[0].done():
                     entry[0].cancel()
                 await asyncio.gather(entry[0], return_exceptions=True)
+
+    async def _download_checked(self, key, endpoints, asset, guard):
+        """Retry one transient read within the original download budget.
+
+        Args:
+            key: Account, scope and media identity for in-flight sharing.
+            endpoints: Reviewed origin pair.
+            asset: Verified native identifier.
+            guard: Per-message revocation and expiry check.
+
+        Returns:
+            Bounded image bytes for this inspection only.
+
+        Raises:
+            ProtocolError: On exhaustion, revocation or non-transient failure.
+        """
+        try:
+            async with asyncio.timeout(DOWNLOAD_SECONDS):
+                for attempt in range(2):
+                    if attempt:
+                        await asyncio.sleep(DOWNLOAD_RETRY_SECONDS)
+                        guard()
+                        self.counts["download_retries"] += 1
+                    try:
+                        return await self._download(key, endpoints, asset)
+                    except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch):
+                        raise ProtocolError("media_download_tls") from None
+                    except (TimeoutError, aiohttp.ClientConnectionError) as exc:
+                        if attempt:
+                            reason = (
+                                "media_download_timeout"
+                                if isinstance(exc, TimeoutError)
+                                else "media_download_connection"
+                            )
+                            raise ProtocolError(reason) from None
+                    except aiohttp.ClientError:
+                        raise ProtocolError("media_download_failed") from None
+                    except ProtocolError as exc:
+                        if attempt or str(exc) != "media_download_temporary":
+                            raise
+        except TimeoutError:
+            raise ProtocolError("media_download_timeout") from None
 
     async def inspect(
         self, adapter, group, mid, payload, guard, endpoints, queued_at=None
@@ -430,7 +493,7 @@ class MediaModeration:
                 phase = "download"
                 download_started = time.monotonic()
                 try:
-                    data = await self._download(
+                    data = await self._download_checked(
                         (
                             adapter.config["id"],
                             str(adapter.account),
@@ -442,6 +505,7 @@ class MediaModeration:
                         ),
                         endpoints,
                         metadata["asset"],
+                        guard,
                     )
                 finally:
                     adapter.diagnostics.observe(
@@ -510,24 +574,30 @@ class MediaModeration:
                         if reason in {
                             "media_image_unsupported_format",
                             "media_image_unsupported_animation",
+                            "media_image_animation_partial",
                         }:
                             self.counts["skipped"] += 1
                             self.counts["unchecked"] += 1
                             self.counts[
-                                "unsupported_format"
-                                if reason == "media_image_unsupported_format"
-                                else "unsupported_animation"
+                                {
+                                    "media_image_unsupported_format": "unsupported_format",
+                                    "media_image_unsupported_animation": "unsupported_animation",
+                                    "media_image_animation_partial": "animation_partial",
+                                }[reason]
                             ] += 1
                             adapter.diagnostics.emit("media_rules", reason, mid)
                             return
                         if reason in {
                             "media_image_invalid",
+                            "media_image_dimensions_mismatch",
+                            "media_image_decode_failed",
                             "media_image_limit",
                             "media_ocr_limit",
                             "media_ocr_timeout",
                             "media_ocr_failed",
                             "media_recognizer_unavailable",
                             "media_recognizer_failed",
+                            "media_recognizer_timeout",
                         }:
                             raise ProtocolError(reason)
                     if process.returncode != 0:
@@ -652,6 +722,10 @@ class MediaModeration:
                 self.counts["unchecked"] += 1
                 if reason == "media_image_invalid":
                     self.counts["dimensions_invalid"] += 1
+                elif reason == "media_image_dimensions_mismatch":
+                    self.counts["dimensions_mismatch"] += 1
+                elif reason == "media_image_decode_failed":
+                    self.counts["decode_failed"] += 1
                 if reason == "media_image_expired":
                     self.counts["expired"] += 1
                     outcome = "unchecked_expired"

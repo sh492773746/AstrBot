@@ -53,7 +53,7 @@ async def test_settled_rankings_reuse_bodies_but_recheck_late_inputs(
 
     def body_reads():
         return sum(
-            "SELECT rowid,message,state,pruned_at,payload FROM inbox" in sql
+            "SELECT message,payload,state FROM inbox" in sql
             for sql in statements
         )
 
@@ -84,7 +84,8 @@ async def test_settled_rankings_reuse_bodies_but_recheck_late_inputs(
     assert not (await ranking.snapshot(adapter, "5", previous_day=True, settled=True))[
         2
     ]
-    assert body_reads() == 4
+    # A late recall changes eligibility, not the cached message body.
+    assert body_reads() == 3
     assert (
         sum(
             "SELECT rowid,message,state,pruned_at FROM inbox" in sql
@@ -165,7 +166,7 @@ async def test_automatic_qualification_and_late_recall_stay_fresh(daily):
     await adapter.ledger.db.commit()
     await runtime.step()
     entries = automatic_whitelist.read_automatic("daily", "1", "5")
-    assert set(entries) == {str(uid) for uid in range(10, 30)}
+    assert set(entries) == {str(uid) for uid in range(10, 40)}
     assert all(entry["count"] == 101 for entry in entries.values())
     assert "41" not in entries
     await adapter.ledger.db.execute(
@@ -176,7 +177,7 @@ async def test_automatic_qualification_and_late_recall_stay_fresh(daily):
     ranking.cache.clear()
     await runtime.step()
     entries = automatic_whitelist.read_automatic("daily", "1", "5")
-    assert set(entries) == {str(uid) for uid in range(11, 31)}
+    assert set(entries) == {str(uid) for uid in range(11, 41)}
     assert all(entry["count"] == 101 for entry in entries.values())
 
 

@@ -54,7 +54,7 @@ def test_invalid_or_past_calendar_minute_is_rejected(monkeypatch, value):
         lottery_time.parse_start_at(value, future=True)
 
 
-async def scheduled(setup):
+async def scheduled(setup, *, fixed_ends=0):
     service, adapter, roster, _, _, _ = setup
     caller = await configure(setup)
     roster["9"]["groupRole"] = "GROUP_ROLE_ADMIN"
@@ -64,10 +64,76 @@ async def scheduled(setup):
     with activity_store.database(adapter) as db:
         db.execute(
             "UPDATE lottery_settings SET total_amount=300,packet_mode='ordinary',"
-            "capacity=3,winners=3"
+            "capacity=3,winners=3,fixed_ends=?",
+            (fixed_ends,),
         )
     assert "已预约抽奖" in await service.command(caller, "5", "开启抽奖", "")
     return caller
+
+
+@pytest.mark.asyncio
+async def test_calendar_deadline_is_frozen_across_restart_and_late_opening(setup):
+    service, adapter, _, _, now, _ = setup
+    await scheduled(setup, fixed_ends=1199)
+    assert latest(adapter)["ends"] == 1199
+    with activity_store.database(adapter) as db:
+        db.execute("UPDATE lottery_settings SET fixed_ends=3600")
+    restarted = GroupActivities(service.context)
+    now[0] = 1085
+    await restarted.tick(adapter)
+    assert latest(adapter)["ends"] == 1199
+    assert "08:19:59" in adapter.send_reply_text.await_args.args[2]
+    now[0] = 1198
+    await restarted.tick(adapter)
+    assert latest(adapter)["status"] == "open"
+    now[0] = 1199
+    await restarted.tick(adapter)
+    assert latest(adapter)["status"] == "finished"
+
+
+@pytest.mark.asyncio
+async def test_missed_calendar_deadline_does_not_open(setup):
+    service, adapter, _, _, now, _ = setup
+    await scheduled(setup, fixed_ends=1084)
+    now[0] = 1085
+    await service.tick(adapter)
+    assert latest(adapter)["status"] == "schedule_blocked"
+    adapter.send_reply_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fixed_deadline_round_trip_preservation_and_validation(page_app, headers):
+    params = {"bot_id": "fixture", "group_id": "5"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=page_app[0]), base_url="http://fixture", headers=headers
+    ) as client:
+        endpoint = PREFIX + "/activities"
+        original = (await client.get(endpoint, params=params)).json()["data"]
+        target = datetime.now(lottery_time.BEIJING) + timedelta(days=2)
+        stamp = target.strftime("%Y-%m-%dT23:59:59")
+        lottery = {**original["lottery"], "draw_at": stamp, "draft_only": True,
+                   "prize": "Calendar test", "contact": "Admin"}
+        body = {**params, "revision": original["revision"], "lottery": lottery}
+        saved = await client.post(endpoint, json=body)
+        assert saved.status_code == 200, saved.text
+        data = saved.json()["data"]
+        assert data["lottery"]["draw_at"] == stamp and not data["current_lottery"]
+        body["revision"] = data["revision"]
+        lottery.pop("draw_at")
+        lottery["remarks"] = "legacy client"
+        data = (await client.post(endpoint, json=body)).json()["data"]
+        assert data["lottery"]["draw_at"] == stamp
+        body["revision"] = data["revision"]
+        for invalid in (None, False, "2026-02-30T12:00:00", "2001-01-01T00:00:00", stamp + "Z",
+                        (target + timedelta(days=8)).strftime("%Y-%m-%dT23:59:59")):
+            lottery["draw_at"] = invalid
+            assert (await client.post(endpoint, json=body)).status_code == 400
+        lottery["draw_at"] = stamp
+        lottery["start_at"] = (target + timedelta(days=1)).strftime("%Y-%m-%dT00:00")
+        assert (await client.post(endpoint, json=body)).status_code == 400
+        lottery.update(start_at="", draw_at="")
+        data = (await client.post(endpoint, json=body)).json()["data"]
+        assert data["lottery"]["draw_at"] == ""
 
 
 @pytest.mark.asyncio
@@ -91,6 +157,38 @@ async def test_scheduled_freeze_prevents_early_enrollment_draw_or_duplicate_star
     assert "活动已开启" in await service.command(caller, "5", "抽奖倒计时", "2")
     await service.tick(adapter)
     assert latest(adapter) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["scheduled", "open"])
+async def test_previous_unsettled_round_does_not_block_publication_or_draw(setup, stage):
+    service, adapter, _, _, now, _ = setup
+    await scheduled(setup)
+    current = latest(adapter)["id"]
+    if stage == "open":
+        now[0] = 1080
+        await service.tick(adapter)
+        assert latest(adapter)["status"] == "open"
+        adapter.send_reply_text.reset_mock()
+    with activity_store.database(adapter) as db:
+        db.execute(
+            "INSERT INTO lotteries(rowid,id,account,group_id,prize,status,results) "
+            "VALUES(0,'prior',?,'5','prior','finished',?)",
+            (adapter.account, json.dumps([{"uid": "2", "peer": "902", "name": "Winner"}])),
+        )
+        db.execute("INSERT INTO lottery_claim_rounds VALUES('prior',900,'verified')")
+    restarted = GroupActivities(service.context)
+    if stage == "scheduled":
+        now[0] = 1081
+        await restarted.tick(adapter)
+        assert latest(adapter)["status"] == "open"
+    else:
+        now[0] = 1141
+        await restarted.draw(adapter, current)
+        assert latest(adapter)["status"] == "finished"
+    adapter.send_reply_text.assert_awaited_once()
+    with activity_store.database(adapter) as db:
+        assert db.execute("SELECT count(*) FROM lottery_claim_archives").fetchone()[0] == 0
 
 
 @pytest.mark.asyncio
@@ -338,6 +436,8 @@ async def test_compiled_schedule_form_uses_beijing_without_browser_offset(
                     await section.get_by_label("领奖联系人", exact=True).fill(
                         "测试管理员"
                     )
+                    await section.get_by_label("红包类型", exact=True).select_option("lucky")
+                    await section.get_by_label("开奖后自动结算（小时）", exact=True).fill("12")
                     await section.get_by_label("总金额（元）", exact=True).fill("3")
                     await section.get_by_label("参加人数", exact=True).fill("3")
                     value = (
@@ -345,11 +445,17 @@ async def test_compiled_schedule_form_uses_beijing_without_browser_offset(
                         + timedelta(hours=width / 320)
                     ).strftime("%Y-%m-%dT%H:%M")
                     await start.fill(value)
+                    draw_date = section.get_by_label("开奖日期（北京时间）", exact=True)
+                    clock = section.get_by_label("开奖时刻（时:分:秒）", exact=True)
+                    day = (datetime.now(lottery_time.BEIJING) + timedelta(days=2)).date().isoformat()
+                    await draw_date.fill(day)
+                    await clock.fill("23:59:59")
+                    await expect(section.locator(".lottery-deadline")).to_contain_text(day + " 23:59:59")
                     await section.get_by_role(
-                        "button", name="保存抽奖参数", exact=True
+                        "button", name="保存草稿", exact=True
                     ).click()
                     await expect(page.get_by_role("status")).to_contain_text(
-                        "活动参数已保存"
+                        "草稿已保存"
                     )
                     await expect(start).to_have_value(value)
                     readback = (
@@ -359,6 +465,15 @@ async def test_compiled_schedule_form_uses_beijing_without_browser_offset(
                         )
                     ).json()["data"]
                     assert readback["lottery"]["start_at"] == value
+                    assert readback["lottery"]["draw_at"] == day + "T23:59:59"
+                    await section.get_by_role("button", name="预约发布", exact=True).click()
+                    dialog = page.get_by_role("dialog", name="确认预约抽奖")
+                    await expect(dialog).to_contain_text("开奖（北京时间）：" + day + " 23:59:59")
+                    await dialog.get_by_role("button", name="返回", exact=True).click()
+                    await section.get_by_role("button", name="刷新活动状态", exact=True).click()
+                    await expect(draw_date).to_have_value(day)
+                    await expect(clock).to_have_value("23:59:59")
+                    assert readback["lottery"]["settlement_hours"] == 12
                     await page.screenshot(
                         path=str(output / f"lottery-schedule-{width}.png"),
                         full_page=True,

@@ -180,91 +180,6 @@ async def test_tenant_mute_filter_requires_a_real_boolean(rpc_scope, flag):
 
 
 @pytest.mark.asyncio
-async def test_billing_rpc_derives_identity_and_requires_self_consent(rpc_scope):
-    value, _, _ = rpc_scope
-    rpc = OpenRPC(value)
-    value.plans.configure(1, "客服", "测试客服", "1000", "offline")
-    state = value.plans.snapshot("nim/1001", "1")
-    tenant = value.store.tenant("99", "5")
-    payload = {
-        "account": "99",
-        "group_id": "5",
-        "tenant_version": tenant["version"],
-        "uid": "1",
-        "version": state["version"],
-        "tier": "plus",
-        "received_cny": "134",
-    }
-    preview = await rpc.dispatch(
-        OpenCall(action="plan_preview", actor="dashboard/offline", payload=payload)
-    )
-    assert preview["principal"] == "nim/1001"
-    assert not value.plans.status()["subscriptions"]
-    await rpc.dispatch(
-        OpenCall(
-            action="plan_grant",
-            actor="dashboard/offline",
-            payload={**payload, "confirmation": preview["confirmation"]},
-        )
-    )
-    assert value.plans.snapshot("nim/1001", "1")["daily"] == 2000
-    await rpc.dispatch(
-        OpenCall(
-            action="payer_nominate",
-            actor="dashboard/offline",
-            payload={
-                "account": "99",
-                "group_id": "5",
-                "tenant_version": tenant["version"],
-                "uid": "1",
-                "version": 0,
-                "pool_version": value.plans.snapshot("nim/1001", "1")["version"],
-            },
-        )
-    )
-    assert not value.plans.payer("99", "5")["confirmed"]
-    with pytest.raises(OpenError, match="billing_payer"):
-        value.plans.group_pool("99", "5")
-    with pytest.raises(OpenError, match="billing_grant_invalid"):
-        await rpc.dispatch(
-            OpenCall(
-                action="plan_preview",
-                actor="dashboard/offline",
-                payload={**payload, "principal": "nim/forged"},
-            )
-        )
-
-
-@pytest.mark.asyncio
-async def test_billing_rpc_rejects_nonmanager_and_stale_tenant(rpc_scope):
-    value, _, _ = rpc_scope
-    value.plans.configure(1, "客服", "测试客服", "1000", "offline")
-    payload = {
-        "account": "99",
-        "group_id": "5",
-        "tenant_version": value.store.tenant("99", "5")["version"],
-        "uid": "2",
-        "version": 0,
-        "tier": "pro",
-        "received_cny": "335",
-    }
-    rpc = OpenRPC(value)
-    with pytest.raises(OpenError, match="manager_required"):
-        await rpc.dispatch(
-            OpenCall(action="plan_preview", actor="dashboard/offline", payload=payload)
-        )
-    with pytest.raises(OpenError, match="tenant_changed"):
-        await rpc.dispatch(
-            OpenCall(
-                action="plan_preview",
-                actor="dashboard/offline",
-                payload={**payload, "uid": "1", "tenant_version": -1},
-            )
-        )
-    assert not value.plans.status()["subscriptions"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("action", "phase", "revocation"),
     [
@@ -452,7 +367,7 @@ async def test_total_control_can_recover_while_tenant_and_service_are_paused(
     value.store.change(
         "99", "5", current["version"], "dashboard/root", paused=True, control=True
     )
-    value.store.configure(value.settings["version"], True, 20, 100000, "dashboard/root")
+    value.store.configure(value.settings["version"], True, "dashboard/root")
     await value.refresh()
     payload = tenant_payload(value)
     if action == "tenant":

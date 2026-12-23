@@ -422,7 +422,7 @@ async def test_unadmitted_managed_bursts_remain_protected(
         bot.members[GROUP][SENDER] = harness.third.nim_account
     elif condition == "wrong_scope":
         bot.test_window = harness.Window(
-            bot, harness.sender, [GROUP], ["group_ai"], [MARKER], 60, 10
+            bot, harness.sender, [GROUP], ["group_commands"], [MARKER], 60, 10
         )
     elif condition == "third_account":
         sender, peer = THIRD, harness.third.nim_account

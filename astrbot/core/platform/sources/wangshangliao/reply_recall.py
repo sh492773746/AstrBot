@@ -176,7 +176,7 @@ async def _command_evidence(adapter, account, group, sender, mid, client, stamp,
 
 
 async def recall_due(adapter) -> None:
-    """Recall a bounded batch of commands and accepted replies after twelve seconds.
+    """Recall a bounded batch of commands and accepted replies at their deadlines.
 
     Args:
         adapter: Account-bound native adapter owning the message ledger.

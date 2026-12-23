@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>画面校验 · 测试群 1459282</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #121414; color: #fafafa; font: 600 18px system-ui,sans-serif; }
+    main { min-height: 100vh; min-height: 100dvh; display: grid; grid-template-rows: auto 1fr auto;
+      gap: 24px; padding: 40px; position: relative; }
+    header,footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    header span,footer { color: #ced1d1; font-size: 16px; font-weight: 500; }
+    section { display: grid; align-content: center; justify-items: center; gap: 24px; }
+    time { font: 700 152px/1.1 ui-monospace,Menlo,monospace; font-variant-numeric: tabular-nums; }
+    canvas { width: 100%; height: 90px; display: block; }
+    i { position: absolute; width: 18px; height: 18px; border: solid white; }
+    i:nth-of-type(1) { top: 10px; left: 10px; border-width: 3px 0 0 3px; }
+    i:nth-of-type(2) { top: 10px; right: 10px; border-width: 3px 3px 0 0; }
+    i:nth-of-type(3) { bottom: 10px; left: 10px; border-width: 0 0 3px 3px; }
+    i:nth-of-type(4) { bottom: 10px; right: 10px; border-width: 0 3px 3px 0; }
+    @media (max-width: 860px) { time { font-size: 92px; } }
+    @media (max-width: 560px) {
+      main { padding: 32px 22px; } time { font-size: 54px; }
+      header { font-size: 15px; } header span,footer { font-size: 13px; }
+    }
+    @media (max-width: 340px) { time { font-size: 46px; } }
+    @media (max-height: 450px) {
+      main { padding: 26px; gap: 10px; } section { gap: 12px; }
+      time { font-size: 46px; } canvas { height: 48px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <i></i><i></i><i></i><i></i>
+    <header>旺商聊 · 画面校验 <span>测试群 1459282</span></header>
+    <section>
+      <time>--:--:--</time>
+      <canvas width="1400" height="90" aria-label="七色色条和十秒循环标尺"></canvas>
+    </section>
+    <footer><span>北京时间</span><span id="resolution"></span></footer>
+  </main>
+  <script>
+    const clock = document.querySelector("time");
+    const resolution = document.querySelector("#resolution");
+    const format = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai", hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit"
+    });
+    const ctx = document.querySelector("canvas").getContext("2d");
+    ["#f7f7f7", "#f5df40", "#4ce6e6", "#41dc76", "#e563dd", "#ff534f", "#526aff"].forEach((color, i) => {
+      ctx.fillStyle = color;
+      ctx.fillRect(i * 200, 0, 200, 55);
+    });
+    function render() {
+      const now = Date.now();
+      const text = format.format(now);
+      if (clock.textContent !== text) clock.textContent = text;
+      ctx.clearRect(0, 55, 1400, 35);
+      ctx.fillStyle = "#a2a7a7";
+      for (let i = 0; i <= 50; i++) ctx.fillRect(i * 27.9, 65, 5, i % 5 ? 8 : 20);
+      ctx.fillStyle = "#f5df40";
+      ctx.fillRect(Math.round(now % 10000 * 0.138), 61, 20, 29);
+    }
+    function resize() { resolution.textContent = `窗口 ${innerWidth} × ${innerHeight}`; }
+    window.addEventListener("resize", resize);
+    resize();
+    render();
+    setInterval(render, 100);
+  </script>
+</body>
+</html>

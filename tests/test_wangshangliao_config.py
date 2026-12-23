@@ -50,7 +50,7 @@ async def test_legacy_save_preserves_new_policy_and_explicit_disable_wins(
         legacy["moderation"].pop(field)
     legacy.pop("ai_routes")
     if explicit_disable:
-        legacy["moderation"].update(semantic={"enabled": False}, auto_kick={"5": False})
+        legacy["moderation"].update(auto_kick={"5": False})
     if pause_moderation:
         legacy["moderation"]["enabled"] = False
     monkeypatch.setattr(
@@ -71,16 +71,14 @@ async def test_legacy_save_preserves_new_policy_and_explicit_disable_wins(
         service, legacy, "fixture-owner", current
     )
     policy = service.config["platform"][0]["moderation"]
-    assert policy["semantic"]["enabled"] is not explicit_disable
+    assert "semantic" not in policy
     assert policy["auto_kick"]["5"] is not explicit_disable
     assert policy["content_rules_since"] == 1700000000
     assert policy["enabled"] is not pause_moderation
     assert policy["card_auto"] == {"5": True}
     assert policy["card_suffix"] == {"5": "·群员"}
     assert policy["permissions"] == current["moderation"]["permissions"]
-    assert service.config["platform"][0]["ai_routes"] == {
-        "groups": current["ai_routes"]["groups"]
-    }
+    assert "ai_routes" not in service.config["platform"][0]
     assert current == original
 
 

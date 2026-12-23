@@ -9,6 +9,34 @@ import time
 import unicodedata
 from collections import OrderedDict, deque
 
+IMAGE_KINDS = frozenset({"image", "sticker"})
+IMAGE_LIMITS = ((30, 8), (10, 5))
+
+
+def _image_burst(images, received_at, stamp):
+    """Select the widest qualifying window on both trusted clocks.
+
+    Args:
+        images: Image and sticker tuples (received, sent, message).
+        received_at: Receive time of the triggering image.
+        stamp: Platform time of the triggering image.
+
+    Returns:
+        Window in seconds and the matching message IDs, or zero and no IDs.
+    """
+    for seconds, minimum in IMAGE_LIMITS:
+        if len(images) < minimum:
+            continue
+        selected = [
+            mid
+            for seen, sent, mid in images
+            if received_at - seconds <= seen <= received_at
+            and stamp - seconds <= sent <= stamp
+        ]
+        if len(selected) >= minimum:
+            return seconds, selected
+    return 0, []
+
 
 class FloodWindows:
     """Count trusted, newly received messages without blocking the event loop."""
@@ -66,8 +94,11 @@ class FloodWindows:
             c for c in normalized if not c.isspace() and unicodedata.category(c) != "Cf"
         )
         digest = hashlib.sha256(normalized.encode()).hexdigest() if normalized else ""
-        if not any(item[2] == str(message) for item in window):
-            window.append((received_at, stamp, str(message), digest))
+        is_image = payload.get("kind") in IMAGE_KINDS
+        if any(item[2] == str(message) for item in window):
+            self.windows[key] = window
+            return {"category": "", "received_at": received_at, "live": False}
+        window.append((received_at, stamp, str(message), digest, is_image))
         self.windows[key] = window
         while len(self.windows) > self.max_members:
             self.windows.popitem(last=False)
@@ -75,33 +106,37 @@ class FloodWindows:
         # history cannot turn an old burst into a current one.
         recent = [
             mid
-            for seen, sent, mid, _ in window
+            for seen, sent, mid, _, _ in window
             if received_at - 10 <= seen <= received_at and stamp - 10 <= sent <= stamp
         ]
         rapid = [
             mid
-            for seen, sent, mid, _ in window
+            for seen, sent, mid, _, _ in window
             if received_at - 3 <= seen <= received_at and stamp - 3 <= sent <= stamp
         ]
         matching = [
             mid
-            for seen, sent, mid, value in window
+            for seen, sent, mid, value, _ in window
             if received_at - 30 <= seen <= received_at
             and stamp - 30 <= sent <= stamp
             and value == digest
             and bool(digest)
         ]
+        image_window, images = 0, []
+        if is_image:
+            image_window, images = _image_burst(
+                [item[:3] for item in window if item[4]], received_at, stamp
+            )
         count, repeated = len(recent), len(matching)
         messages = list(
             dict.fromkeys(
                 (recent if count >= 15 else rapid if len(rapid) >= 5 else [])
                 + (matching if repeated >= 5 else [])
+                + images
             )
         )
         evidence = {
-            "category": "message_flood"
-            if len(rapid) >= 5 or count >= 15 or repeated >= 5
-            else "",
+            "category": "message_flood" if messages else "",
             "received_at": received_at,
             "live": True,
             "count": count,
@@ -113,6 +148,8 @@ class FloodWindows:
             "sender": sender,
             "message": str(message),
         }
+        if is_image:
+            evidence["image_window"] = image_window
         if scope:
             evidence["test_window"] = scope
         return evidence
@@ -392,7 +429,7 @@ class FloodRuntime:
                 and evidence.get("revision") == revision
                 and not (
                     label == "_ingress_flood"
-                    and payload.get("_ingress_raid", {}).get("observing")
+                    and payload.get("_ingress_raid", {}).get("category") == "raid_flood"
                 )
             ):
                 return True
@@ -467,6 +504,43 @@ class FloodRuntime:
         self.wakeup.set()
         return True
 
+    def _start_ready_rules(self, identity, *, before_scan=False):
+        """Dispatch admitted rules without waiting for another inbox read.
+
+        Args:
+            identity: The enabled adapter's instance and account.
+            before_scan: Leave one slot for urgent rules found by the inbox scan.
+
+        Returns:
+            Number of occupied rule slots for this account.
+        """
+        running = sum(key[:2] == identity for key in self.workers)
+        limit = self.slots - int(before_scan and self.slots > 1)
+        for key in list(self.pending):
+            if running >= limit:
+                break
+            if key[:2] != identity or key in self.workers:
+                continue
+            item = self.pending[key].popleft()
+            if not self.pending[key]:
+                del self.pending[key]
+            else:
+                self.pending.move_to_end(key)
+            self.workers[key] = asyncio.create_task(self.execute(key, *item))
+
+            def completed(_, message_key=(*identity, key[2], item[1])):
+                self.assigned.discard(message_key)
+                # Completion is routing evidence, not a sanction receipt.
+                self.finished[message_key] = time.monotonic()
+                self.finished.move_to_end(message_key)
+                while len(self.finished) > 4096:
+                    self.finished.popitem(last=False)
+                self.wakeup.set()
+
+            self.workers[key].add_done_callback(completed)
+            running += 1
+        return running
+
     async def step(self):
         """Scan bounded committed inbox rows and start at most four tasks per bot."""
         while self.finished:
@@ -540,6 +614,7 @@ class FloodRuntime:
                         adapter, adapter.account, store, ledger.path
                     )
                 )
+            self._start_ready_rules(identity, before_scan=True)
             # Adapter shutdown shares this lock and detaches the connection first.
             async with ledger.ingress_lock:
                 if (
@@ -591,7 +666,7 @@ class FloodRuntime:
                     raid.get("category") == "raid_flood"
                     and raid.get("received_at", 0) >= time.time() - 30
                     or flood.get("category") == "message_flood"
-                    and not raid.get("observing")
+                    and raid.get("category") != "raid_flood"
                     and flood.get("received_at", 0) >= time.time() - 30
                     or content.get("category")
                     and content.get("received_at", 0) >= self.started_at
@@ -627,31 +702,7 @@ class FloodRuntime:
                 self.assigned.add(message_key)
                 if raid.get("category") == "raid_flood":
                     self.pending.move_to_end(key, last=False)
-            running = sum(k[:2] == identity for k in self.workers)
-            for key in list(self.pending):
-                if running >= self.slots:
-                    break
-                if key[:2] != identity or key in self.workers:
-                    continue
-                item = self.pending[key].popleft()
-                if not self.pending[key]:
-                    del self.pending[key]
-                else:
-                    self.pending.move_to_end(key)
-                self.workers[key] = asyncio.create_task(self.execute(key, *item))
-
-                def completed(_, message_key=(*identity, key[2], item[1])):
-                    self.assigned.discard(message_key)
-                    # Task completion is not a sanction receipt. Keep only
-                    # bounded routing keys to avoid re-enqueueing its inbox row.
-                    self.finished[message_key] = time.monotonic()
-                    self.finished.move_to_end(message_key)
-                    while len(self.finished) > 4096:
-                        self.finished.popitem(last=False)
-                    self.wakeup.set()
-
-                self.workers[key].add_done_callback(completed)
-                running += 1
+            running = self._start_ready_rules(identity)
             queued = [
                 item
                 for key, items in self.pending.items()
@@ -1106,9 +1157,11 @@ async def enforce(adapter, group, mid, payload, *, store, guard, recall_queue=No
             f"WHERE account=? AND team=? AND message IN ({marks})",
             (account, group, *messages),
         ) as cursor:
-            rows = {
-                row[0]: (json.loads(row[1]), row[2]) for row in await cursor.fetchall()
-            }
+            encoded_rows = await cursor.fetchall()
+        rows = await asyncio.to_thread(
+            lambda records: {row[0]: (json.loads(row[1]), row[2]) for row in records},
+            encoded_rows,
+        )
         guard()
         trigger = rows.get(mid)
         if trigger is None or trigger[0].get("_ingress_flood") != evidence:
@@ -1133,10 +1186,11 @@ async def enforce(adapter, group, mid, payload, *, store, guard, recall_queue=No
                 raise ProtocolError("flood_evidence_unverified")
         # Recount only disjoint, authenticated candidates for the next warning.
         # Overlapping old recalls must not turn one extra message into a new burst.
-        stamp = float(payload["recall_route"]["time"])
+        stamp = float(trigger[0]["recall_route"]["time"])
         if stamp > 100000000000:
             stamp /= 1000
         rapid, recent, matching = [], [], []
+        image_rows = []
         normalized = (
             "".join(
                 c
@@ -1154,6 +1208,8 @@ async def enforce(adapter, group, mid, payload, *, store, guard, recall_queue=No
                 sent /= 1000
             if not candidate.get("_ingress_flood", {}).get("live"):
                 continue
+            if candidate.get("kind") in IMAGE_KINDS and seen - 10 <= sent <= seen + 2:
+                image_rows.append((seen, sent, message))
             if received_at - 3 <= seen <= received_at and stamp - 3 <= sent <= stamp:
                 rapid.append(message)
             if received_at - 10 <= seen <= received_at and stamp - 10 <= sent <= stamp:
@@ -1172,14 +1228,28 @@ async def enforce(adapter, group, mid, payload, *, store, guard, recall_queue=No
                 )
             ):
                 matching.append(message)
-        operation = (
-            "flood/"
-            + hashlib.sha256(
-                json.dumps(
-                    [account, group, sender, peer, revision, mid], separators=(",", ":")
-                ).encode()
-            ).hexdigest()
-        )
+        image_window = evidence.get("image_window", 0)
+        if image_window:
+            seconds, images = _image_burst(image_rows, received_at, stamp)
+            ordinary = {
+                message
+                for threshold, ids in ((5, rapid), (15, recent), (5, matching))
+                if len(ids) >= threshold
+                for message in ids
+            }
+            if (
+                seconds != image_window
+                or mid not in images
+                or set(messages) != ordinary.union(images)
+                or trigger[0].get("kind") != payload.get("kind")
+                or trigger[0].get("recall_route") != payload.get("recall_route")
+            ):
+                raise ProtocolError("flood_evidence_unverified")
+        operation = ("flood/image/" if image_window else "flood/") + hashlib.sha256(
+            json.dumps(
+                [account, group, sender, peer, revision, mid], separators=(",", ":")
+            ).encode()
+        ).hexdigest()
         operation, mute_status, pending = await asyncio.to_thread(
             store.reserve_flood,
             operation,
@@ -1199,7 +1269,21 @@ async def enforce(adapter, group, mid, payload, *, store, guard, recall_queue=No
         if mute_status is None:
             mute_status = "unknown"
             try:
-                if adapter.config["moderation"].get("progressive_mute"):
+                if image_window:
+                    from .numeric_moderation import enforce_one_minute
+
+                    progression = await enforce_one_minute(
+                        adapter,
+                        group,
+                        mid,
+                        payload,
+                        {"userId": sender, "nimId": peer},
+                        guard,
+                        category="message_flood",
+                        operation=operation,
+                    )
+                    progression["recall_status"] = "none"
+                elif adapter.config["moderation"].get("progressive_mute"):
                     progression = await progress(
                         adapter,
                         group,

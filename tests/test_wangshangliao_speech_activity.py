@@ -318,6 +318,46 @@ async def test_real_native_ledger_schema(activity):
 
 
 @pytest.mark.asyncio
+async def test_speech_search_uses_only_scoped_current_account_ids(
+    page_app, headers, monkeypatch
+):
+    app, page, _, _, root = page_app
+    monkeypatch.setattr(speech_activity, "instance_dir", lambda _: root)
+    adapter = page.context.platform_manager.platform_insts[0]
+    adapter.members = {"5": {"10": "9010"}, "6": {"11": "9011"}}
+    row = {"userId": 10, "nimId": "9010", "accountId": "001234", "userNick": "成员"}
+    directory = {"complete": True, "groupMemberInfo": [row]}
+    adapter.member_snapshots = {"5": ("1", 0, directory)}
+    page.plugin = SimpleNamespace(speech_activity=SpeechActivity(page.context))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture"
+    ) as client:
+        async def read(**params):
+            response = await client.get(
+                f"{PREFIX}/speech-activity",
+                params={"bot_id": "fixture", "group_id": "5", **params},
+                headers=headers,
+            )
+            assert response.status_code == 200
+            return response.json()["data"]
+
+        expected = {"id": "10", "name": "成员", "account_id": "001234"}
+        assert (await read(query="001234"))["members"] == [expected]
+        assert (await read(member_id="10"))["selected_member"] == expected
+        assert (await read(member_id="001234"))["selected_member"] is None
+        row["nimId"] = "0000"
+        assert not (await read(query="001234"))["members"]
+        row["nimId"] = "9010"
+        directory["complete"] = False
+        assert not (await read(query="001234"))["members"]
+        directory["complete"] = True
+        adapter.member_snapshots = {"5": ("99", 0, directory)}
+        assert not (await read(query="001234"))["members"]
+        adapter.member_snapshots = {"6": ("1", 0, directory)}
+        assert not (await read(query="001234"))["members"]
+
+
+@pytest.mark.asyncio
 async def test_dashboard_auth_scope_and_exact_directory_member(
     page_app,
     headers,

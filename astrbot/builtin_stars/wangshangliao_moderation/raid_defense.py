@@ -505,6 +505,7 @@ class RaidDefense:
                 }
             else:
                 roster = await self.service.roster(adapter, group)
+                directory = {"complete": True, "groupMemberInfo": list(roster.values())}
             if (
                 roster.get(uid, {}).get("groupRole") != "GROUP_ROLE_MEMBER"
                 or str(roster.get(uid, {}).get("nimId", "")) != intent.peer
@@ -512,7 +513,11 @@ class RaidDefense:
                 raise ProtocolError("raid_protected")
             await authorize()
             if uid in await muted_member_ids(
-                adapter, group, authorize=guard, expected_member=(uid, intent.peer)
+                adapter,
+                group,
+                authorize=guard,
+                expected_member=(uid, intent.peer),
+                directory=directory,
             ):
                 status = "skipped"
             else:

@@ -10,9 +10,11 @@ def test_readonly_page_inventory_covers_all_integrated_tabs_once():
         Path(__file__).resolve().parents[1]
         / "dashboard/plugin-pages/wangshangliao/App.vue"
     ).read_text()
-    assert len(readonly.PAGE_SECTIONS) == 5
+    assert len(readonly.PAGE_SECTIONS) == 4
     views = [view for tabs in readonly.PAGE_SECTIONS.values() for view in tabs]
-    assert len(views) == len(set(views)) == 20
+    assert len(views) == len(set(views)) == 18
+    assert "group-call" in views
+    assert not {"group-ai", "plans", "model"}.intersection(views)
     for section in readonly.PAGE_SECTIONS:
         assert f'{{ id: "{section}", name:' in source
     for view in views:

@@ -81,8 +81,6 @@ class Governance:
             ("control", "write", 30),
             ("scheduled", "write", 30),
             ("activities", "send", 30),
-            ("group_ai", "model", 45),
-            ("pc28", "read", 10),
         ):
             components.register(
                 CapabilitySpec(
@@ -151,7 +149,7 @@ class Governance:
             scope = event.get_extra("wsl_test_scope")
             if not scope or event.get_sender_id() != window.sender.account:
                 return False
-            if scope not in {"group_ai", "group_commands", "group_rules"}:
+            if scope not in {"group_commands", "group_rules"}:
                 return False
         if not group:
             return False

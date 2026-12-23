@@ -133,7 +133,7 @@ onBeforeUnmount(reset);
     <div class="filters">
       <label>白名单成员<select v-model="selected" aria-label="白名单成员" :disabled="Boolean(disabled)">
         <option value="">全部白名单成员</option>
-        <option v-for="member in members" :key="member.id" :value="member.id">{{ member.name || member.id }} · {{ member.id }}</option>
+        <option v-for="member in members" :key="member.id" :value="member.id">{{ member.name || member.id }}{{ member.account_id ? ` · 旺商号 ${member.account_id}` : '' }} · UID {{ member.id }}</option>
       </select></label>
       <label>日期<select v-model="period" aria-label="历史对话日期" :disabled="Boolean(disabled)">
         <option value="recent">今日和昨日</option><option value="today">今日</option><option value="yesterday">昨日</option>

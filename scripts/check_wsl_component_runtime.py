@@ -76,7 +76,6 @@ async def check(output):
                 for row in live["groups"]
                 if row["group_id"] == GROUP
             ],
-            "budget_confirmed": bool(live.get("ai_budget", {}).get("confirmed")),
             "config_sha256": digest,
             "pid_before": pid_before,
             "native_sends": 0,
@@ -108,8 +107,8 @@ async def check(output):
                 return {
                     "entries": [
                         {
-                            "capability": "wsl.group_ai",
-                            "scope": ["provider", "offline-fixture"],
+                            "capability": "wsl.page.business_rules",
+                            "scope": ["group", "offline-fixture"],
                             "reference": "offline",
                             "state": "open",
                             "version": 3,
@@ -272,8 +271,6 @@ async def check(output):
                     "syntax",
                     "open_service",
                     "open_rpc",
-                    "group_ai",
-                    "pc28",
                     "rule_replies",
                     "schedules",
                     "activities",

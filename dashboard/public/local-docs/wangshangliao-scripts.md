@@ -10,15 +10,15 @@
 `check_wsl_component_runtime.py`只保留群运行／规则检查，不再模拟客服页面。
 `check_wsl_tree_menu_live.py`仍被群验收脚本作为共享辅助类导入，暂未删除；
 其私信／数字菜单流程已失效，**不作为可运行入口**，也不要运行其导入者的旧私信阶段。
-群图文、群AI和后台账本仍保留；离线测试只使用临时数据和合成传输。
+群图文和后台账本仍保留；群 AI 已移除。离线测试只使用临时数据和合成传输。
 本次没有运行实群脚本、修改生产数据、构建、部署或进行手机验收。
 下文有明确日期的发布和验收结论属于历史记录，不代表本次结果。
 
 English: four private-only runners were removed from source on November 7, 2026.
 The old tree-menu module remains solely because shared live scripts import its
 helper; its private/menu workflow is not a current runnable check. Do not replay
-legacy private phases through those importers. Group media, group AI and Dashboard
-accounting remain. This cleanup does not change production data or establish
+legacy private phases through those importers. Group media and Dashboard
+accounting remain, but group AI has been removed. This cleanup does not change production data or establish
 deployment, live execution or phone acceptance.
 
 ## 防袭群隔离性能检查（2026-10-31）
@@ -86,17 +86,15 @@ their initial baseline rather than clearing the counter.
 | 隔离财务页面 | `tests/test_wangshangliao_settlement_page.py` | 插件结账使用临时账本、合成后台身份及真实本地API；旧独立站4个页面脚本已移除，不等于生产付款验收 |
 | 线上读取＋合成编辑 | [check_wangshangliao_page.py](check_wangshangliao_page.py)、[check_wsl_cards_browser.py](check_wsl_cards_browser.py) | 使用真实部署页面／读取，拦截设置写入；不是纯离线，也不证明真实改名片 |
 | 好友入口移除检查 | [check_wsl_friend_removal.py](check_wsl_friend_removal.py) | 访问真实后台并探测已移除路由；`--reload`重载插件，`--docs`写截图；不是好友删除或纯合成测试 |
-| 只读性能／本地负载 | [benchmark_wsl_database.py](benchmark_wsl_database.py)、[check_wsl_open_load.py](check_wsl_open_load.py) | 前者临时合成库；后者默认真实库只读，可`--database`指定快照；`--integrated`使用群AI慢桩和群消息，私信只确认接收；`--finance`已退役并在访问数据前拒绝；当前绝对报告显式加`--absolute-query-report` |
+| 只读性能／本地负载 | [benchmark_wsl_database.py](benchmark_wsl_database.py)、[check_wsl_open_load.py](check_wsl_open_load.py) | 前者临时合成库；后者默认真实库只读，可用 `--database` 指定快照；`--integrated` 使用合成群消息，私信不进入业务处理 |
 | 固定测试实验室 | [wsl_test_lab.py](wsl_test_lab.py) | 邀请、移除及平台角色等测试能力；预览确认、对象白名单，不用于正式群；预览也访问平台并保存测试日志 |
 | 旧群离线归零 | [reset_wsl_test_group.py](reset_wsl_test_group.py) | 默认预览；`--apply`只处理已授权1459282，双服务停止、备份／摘要确认；不是全新群证明 |
 | 历史群验收工具 | [check_wsl_pair_live.py](check_wsl_pair_live.py)、[check_wsl_pair_rejoin_live.py](check_wsl_pair_rejoin_live.py) | 仍依赖旧私信辅助类，不能作为当前整套验收直接运行；群处罚／成员流程需另审查现行阶段与恢复边界 |
 | 历史三账号工具 | [check_wsl_three_live.py](check_wsl_three_live.py) | 保留群阶段源码，但旧私信、数字菜单及个人知识流程不再适用，`finance`阶段已移除；不通过此工具恢复退役入口，群阶段须另获授权并复核 |
 | 历史协作验收 | [check_wsl_cooperative_live.py](check_wsl_cooperative_live.py) | 包含已退役私信客服／帮助流程，不是当前推荐入口；不通过旧发送授权恢复私信功能 |
 | 三账号引用矩阵 | [check_wsl_quotes_live.py](check_wsl_quotes_live.py) | 默认计划，`--preflight`核验当前配置绑定，`--apply`发送9条固定群消息、各由另外两账号见证；无需为见证账号开通群服务或提权，不证明组件试点已加载 |
-| 独立收费测试 | [check_wsl_model_cost.py](check_wsl_model_cost.py) | 固定最多4次模型调用；只在单独授权后运行，不打开公共AI门禁 |
-| 知识检索模型测试 | [check_wsl_knowledge_model.py](check_wsl_knowledge_model.py) `--apply` | 独立测试库检索、当前咨询／热群人格各一次真实调用；不传正式知识，不等于公共AI聊天门禁通过 |
-| 语义模型专项 | [check_wangshangliao_semantic.py](check_wangshangliao_semantic.py) | 六个合成场景使用真实配置模型，可能计费，无`--apply`门禁；不执行平台处罚，但不是离线回归 |
-| 后台复核 | [check_wsl_readonly_retest.py](check_wsl_readonly_retest.py) | 默认真实读取及20个群管理页面检查；`--private`入口已删除；`--platform`访问认证平台，不能笼统称零写入 |
+| Mac 客户端只读检查 | [wwtalk-mac-readonly.js](wwtalk-mac-readonly.js)、[操作说明](wwtalk-mac-readonly-guide.txt) | 限测试群 1459282，需操作者确认群号；仅核对两个临时标记与同一行昵称，不发送消息、不执行管理操作 |
+| 后台复核 | [check_wsl_readonly_retest.py](check_wsl_readonly_retest.py) | 默认真实读取及 18 个页面检查，包含群通话；`--platform` 访问认证平台，不能笼统称零写入 |
 | 旧结账日志检查 | `check_wsl_cashier_logging.py`（已移除） | 不再重启独立结账进程；日志由插件入口统一记录 |
 
 English: prefer the entries above. Offline/rendering checks do not prove upstream
@@ -266,9 +264,7 @@ October19; the prior long-card unknown remains recorded and is never replayed.
   1459282执行；1／3／10分钟均自然等待，窗口分段且每段不超过300秒。
   到期回读延迟与未知结果单独记录；只读确认旧处罚结束后可用
   `--resume-directory`沿用原账本续验排名，不重发处罚、不重置违规计数。
-- 历史私聊／页面：[check_wsl_ai_dialogue_live.py](check_wsl_ai_dialogue_live.py)、
-  [check_wsl_migration_dialogue.py](check_wsl_migration_dialogue.py)、
-  [check_wsl_live_page.py](check_wsl_live_page.py)、
+- 历史页面：[check_wsl_live_page.py](check_wsl_live_page.py)、
   [check_wsl_integrated_page.py](check_wsl_integrated_page.py)、
   `check_wsl_cashier_browser.py`。
   旧私信、菜单及AI管理轮次仅保留历史证据，私信业务已移除，不能据此重新运行或开放工具。
@@ -280,8 +276,10 @@ October19; the prior long-card unknown remains recorded and is never replayed.
   涉及真实查询时遵守平台冷却；脚本断言通过不代替手机或财务人工核对。
 - 历史内部库：[wsl_test_membership.py](wsl_test_membership.py)仍有回归引用，
   允许旧普通邀请者的构造路径不是当前生产准入成功案例，不独立运行，也不替代TestLab。
-- 历史灰度观察：[check_wsl_shared_soak.py](check_wsl_shared_soak.py)仍要求旧AI预算未确认，
-  不列入当前推荐流程；先核对适用性，不为通过断言改变生产预算或开关。
+- 历史灰度观察：[check_wsl_shared_soak.py](check_wsl_shared_soak.py)不列入当前推荐流程；
+  先核对适用性，不为通过断言改变生产开关。
+- 群通话：[查询测试房间](check_wsl_test_call.py)的命令行入口只读。
+  [主持测试通话](start_wsl_test_call.py)会实际创建通话，不属于只读检查或默认验收。
 - 历史开通替代测试：[check_wsl_test_activation_live.py](check_wsl_test_activation_live.py)
   默认只列计划；固定旧双账号及实例，不适用当前三账号。保留离线回归依赖，
   不为通过它停用现用账号或恢复旧绑定；其`--apply`原流程会停止接入器并真实发送`开通`。
@@ -361,7 +359,7 @@ or service was changed or restarted for this cleanup.
 [run_wsl_open.py](run_wsl_open.py)、[deploy_wsl_open.py](deploy_wsl_open.py)及
 [services/astrbot-open.service](../services/astrbot-open.service)
 仅保留明确拒绝启动的兼容保护；不能恢复独立进程或旧Socket网络回退。
-`ai_config.py`只返回旧AI管理已停用，不保留自然语言写入实现；
+`ai_config.py`已移除，不保留自然语言写入实现；
 财务结账Socket不在此停用范围。
 
 已移除`merge_wsl_open.py`、`check_wsl_automatic_cards_live.py`、
@@ -395,24 +393,19 @@ No extra native login, role grant, group enablement, AI call or financial write
 is performed. Evidence stays under the private `/opt/backups` directory.
 Phone rendering must still be separately confirmed.
 
-## AI Page Deployment Regression
+## Read-only Mac Verification
 
-[dashboard/tests/wangshangliaoAI.browser.py](../dashboard/tests/wangshangliaoAI.browser.py)
-checks the source fixture by default.
-Use `--built-page astrbot/builtin_stars/wangshangliao_moderation/pages/management/index.html`
-from the project root to test the actual compiled application and embedded styles
-against the same write-denying bridge at390/1440px. Source-only tests cannot prove
-the deployed page includes new controls. This caught an outdated page on October19;
-build into a separate temporary output, verify it, back up the existing HTML and
-replace only `index.html`. Do not erase packaged guides with a default clean build.
-No production API, model request or configuration save is used by this regression.
+Use [the Mac probe](wwtalk-mac-readonly.js) with the official client in the
+foreground and the operator-confirmed test group 1459282. See the
+[operator guide](wwtalk-mac-readonly-guide.txt). The two markers must arrive
+after the baseline scan. A nickname match is not proof of a platform UID.
 
 ## 离线验证索引 / Offline Verification Index
 
 Python回归同时收集`tests/test_wangshangliao_*.py`和`tests/test_wsl_*.py`；
 近期六类`test_wsl_audit_*_20261019.py`及保留的`test_wsl_distributed_*`不能漏测；
 专属旧好友／私信测试已移除，混合文件仍保留群功能覆盖。
-`tests/conftest.py`隔离WSL指标／模型统计及会话偏好，但不是所有路径或网络的沙箱。
+`tests/conftest.py`隔离 WSL 指标及会话偏好，但不是所有路径或网络的沙箱。
 登录截图仍有`data/temp`硬编码，部分独立浏览器工具也默认写此目录或旧固定备份目录；
 在隔离检出目录运行，并显式选择本轮截图和产物输出，不复用生产数据目录。
 `check_wsl_cashier_agent_only.py`固定写`/opt/backups/wsl-agent-only-20261013`，
@@ -422,7 +415,7 @@ Python回归同时收集`tests/test_wangshangliao_*.py`和`tests/test_wsl_*.py`�
 
 [前端文档测试](../dashboard/tests/wangshangliao-docs.test.mjs)校验链接打包及临时HTML；
 [后台审计测试](../dashboard/tests/wslAuditDashboard20261019.test.mjs)校验切换范围、
-失败读和迟到响应；AI配置及预算还有独立Node测试。它们不会调用生产接口，
+失败读和迟到响应。这些离线测试不会调用生产接口，
 不能证明编译产物已更新、手机客户端显示或供应商扣费。
 上述脚本代码链接对应当前`*wsl*`／`*wangshangliao*` Python文件；
 三账号专项还包括[隔离名片](check_wsl_three_card_live.py)，
@@ -430,19 +423,10 @@ Python回归同时收集`tests/test_wangshangliao_*.py`和`tests/test_wsl_*.py`�
 源码链接用于仓库审阅；离线HTML不打包Python、测试或service源码，
 Node文档测试只保证Markdown文档链接可映射，不能据此声称所有源码链接均可离线打开。
 
-## Real AI Dialogue Experiments
+## Retired AI Dialogue Experiments
 
-The private administrator-guidance runner
-`check_wsl_guidance_dialogue_live.py` has been removed with the private-only
-workflow. Existing dated evidence is historical; do not recreate private trials,
-send grants or menu tests as a replacement.
+`check_wsl_model_cost.py` 等旧模型计费及对话工具已删除，不打开公共AI门禁，
+不再属于日常回归或上线验收。历史记录不代表仍可执行。
 
-[check_wsl_warm_dialogue_model.py](check_wsl_warm_dialogue_model.py) uses the current
-bound warm-group configuration and persona with real supplier/PC28 requests, but
-isolated authority, SQLite metering and simulated delivery. It cannot prove native
-group rendering or grant readiness. The existing minute cooldown stays enabled;
-at most sixteen model requests are made per run. `--cases` selects bounded cases,
-including normal chat/history, authority refusal, all five PC28 query types,
-risk questions, autonomous participation/silence, idle and disabled mentions.
-Inspect semantic answers, tool results, settlement and safety fallbacks rather
-than treating a zero exit code as unconditional acceptance.
+The dialogue runners were removed with the AI and private workflows. Dated
+evidence is historical and must not be used to re-enable these operations.

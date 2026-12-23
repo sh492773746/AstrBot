@@ -1,5 +1,172 @@
 # Wangshangliao Rules And AI Ownership
 
+## Video Readback And Future Rounds (November 19, 2026, Beijing Time)
+
+Native video/thumbnail reads after upload retry the same file at most three
+times for 404, 408, 425, 429 and selected 5xx responses, with one/two-second
+delays. Uploads are never retried, redirects remain disabled, and size/hash
+equality and renewed authority are still required.
+Only a current result explicitly proving that group-message sending has not
+started, matching the durable job identity/version/result and completed local
+cleanup, may advance to a different future item at the original interval.
+The uncertain upload and its duplicate fence remain unchanged, without replay.
+Started or ambiguous sends, revoked authority and incomplete cleanup still pause.
+Missing group routes after reload wait for discovery without claiming a round;
+routes and authority are checked again before sending.
+Diagnostics retain only the file part and HTTP status, never URLs, bodies or
+tokens. See dated maintenance for loading and new receipts; provider acceptance
+does not establish mobile playback acceptance.
+
+## Eight-Ball Emoji Sanction (November 16, 2026, Beijing Time)
+
+New message bodies containing the eight-ball emoji receive a fixed one-minute
+mute followed by independent recall in active, advertising-enabled groups.
+The rule includes reported and quoted body text, but not validated native
+mention labels, nicknames, IDs or other ball emoji. No ordinary warnings are
+consumed or reset, and no blacklist entry is added. Existing native mutes are
+neither shortened nor extended. Administrator, bot and valid-whitelist protections,
+original ingress evidence, live authority and historical fences remain.
+Detection uses the fixed-sanction fastlane without waiting for OCR or AI.
+Unknown submissions are never retried. See content rules and dated maintenance
+for the exact character, loading and verification evidence.
+
+## Meeting/View-Reward Solicitation (November 15, 2026)
+
+A bounded combination of a meeting announcement, invitation to view and a
+per-person cash/red-envelope offer now classifies as ordinary high-confidence
+advertising. Whitespace, full-width digits and zero-width characters normalize.
+The November 19 extension recognizes bounded clause separators and invitations
+such as "come watch and get 18" or "viewers may claim 18", without requiring
+the original explicit "per person" wording, a fixed team name or account number.
+Isolated meeting notices, reward discussions, reports and quotations do not
+trigger this combination. Enabled advertising groups use the deterministic rule
+without overwriting their saved keyword lists.
+The existing three accepted recall warnings followed by the 1/3/10-minute mute
+cycle remains; eligible mutes precede independent cleanup. No new blacklisting
+or immediate long-term sanction is introduced. Existing administrator, bot and
+valid-whitelist protection, live authority and no historical replay remain.
+See content rules and dated maintenance for boundaries and loading evidence.
+
+## Bounded Video Compression (November 15, 2026, Beijing Time)
+
+CMS inputs are bounded at 256 MiB. Final uploads retain the group's configured
+limit and the 112 MiB platform ceiling; the twenty-minute duration limit remains.
+Small files are remuxed without transcoding. Oversized files may undergo one
+H.264/AAC transcode, with one low-priority, single-threaded compression process,
+a 180-second deadline, no upscaling, a 640-pixel maximum edge and at most 30 fps.
+The bitrate budget reserves mux overhead. No content is truncated to fit.
+Output size, codecs, audio presence, dimensions and full duration are rechecked.
+As of November 23, 2026, frames are capped at the lower of the source rate and
+30 fps before scaling, with the ultrafast encoder preset. CPU, size, duration
+and the 180-second compression deadline are unchanged; a tighter initial encoder
+buffer limits startup bitrate bursts.
+A busy compressor ends the round. A timed-out candidate receives a fifteen-minute
+cooldown and selection can continue within the existing 420-second round and
+candidate-count budgets. A source round that has not uploaded anything and fails
+on duration, size, format, manifest validity, compression timeout or exhausted
+preparation budget resumes its durable selection cursor after sixty seconds,
+only with a matching current failed/cleaned job and no asset or publication.
+A scan without eligible candidates also resumes after sixty seconds only when
+its current durable cursor progress is verified; generic CMS unavailability
+without that evidence retains the original interval.
+Busy compression, other media
+validation failures and source HTTP failures retain the original interval.
+Successful publication still waits the full configured interval, without queuing
+transcodes or running them in the group-message event loop.
+
+Obsolete final-size-only candidate cooldowns may be reconsidered for compression;
+new source-cap and compressed-size failures retain distinct bounded cooldowns.
+Accepted or uncertain publications remain deduplicated, never automatically retried.
+Followers reuse the same native asset instead of downloading or transcoding again.
+Live authority, per-group receipts and temporary-file cleanup remain mandatory.
+No new title, category-name, cover or frame filtering is added.
+See dated maintenance for actual loading and delivery evidence; provider acceptance
+does not establish mobile playback acceptance.
+
+## Buffered Violations And Recall Queues (November 15, 2026, Beijing Time)
+
+An accepted fixed numeric mute covers original same-scope messages already
+received before that acceptance. Those buffered messages require cleanup only,
+not repeated mute-list queries or another mute. The bounded hint retains at most
+256 entries for 60 seconds, bound to account, group, member, peer and generation.
+Rejected and unknown results never establish coverage. New messages received
+after acceptance still require live native mute state. A manual unmute is not
+undone because of older buffered messages. Coverage grants no action authority
+and does not claim either a new successful mute or a currently active mute.
+Every actual recall retains its existing native authorization checks.
+
+Recall-only video/forward rules use the existing bounded 256-item cleanup lane
+without holding the same-member sanction worker. Full queues retain synchronous
+fallback, cancellation and unknown evidence remain distinct, and unknowns are
+never retried. Ordinary warning counts still require successful recalls.
+See dated maintenance for isolated comparisons and actual loading evidence;
+simulated provider latency is not a production response-time guarantee.
+
+## Video Source Failure Isolation (November 15, 2026, Beijing Time)
+
+Before upload or submission, rejected source HTTP requests, invalid gateway
+responses and bounded media failures share the same candidate-skip classification.
+A regular preview examines at most twenty candidates. Durable scans may inspect
+up to 100 manifest candidates within five pages; attempts other than explicit
+manifest size/duration rejections retain the twenty-attempt budget. Declared
+oversize and over-twenty-minute media are skipped before download, without
+replacing final local probing. As of November 23, an unsubmitted source round
+failing on duration, source/final size, format, manifest validity, compression
+timeout or exhausted preparation budget resumes selection after sixty seconds,
+only with a matching current failed/cleaned job and no asset or publication.
+It retains the same durable cursor,
+cooldowns, five-page/100-record/20-costly-attempt bounds and 420-second deadline.
+An empty scan requires additional current durable cursor evidence for the shorter
+wait; stale or missing scan progress cannot authorize it.
+No concurrent scan backlog is introduced. Other failures retain their original
+interval/review policy; successful sends still wait the full configured interval.
+Selection failure no longer consumes a full publication interval.
+When the automatic cursor is beyond page one, each round refreshes the head
+before resuming the saved tail page and offset. Head checks never overwrite
+tail progress, and publications, unknown results and active cooldowns remain
+deduplicated. The head reserves at most twenty candidates and two costly attempts,
+sharing the original five-page, 100-record, twenty-costly-attempt and 420-second
+budgets with the tail. Head availability is not proof of usable media or delivery.
+Previously sent videos are not recycled; saved category IDs and resource limits
+remain unchanged.
+Valid oversized manifests no longer fall through to a public error page and
+become misleading manifest errors. Rejected range/tail HTTP responses are
+skippable source failures; malformed 206 range evidence still blocks processing.
+An oversized object total in the first range response stops further downloads;
+every subsequent range must declare the same object total.
+Redirect, public-address, byte-range, size, duration, format and live-authority
+checks remain unchanged. Returned failures after upload/submission normally pause
+for review, even when their error name also describes a skippable candidate.
+Only the narrowly verified pre-message readback case above, added November 19,
+may advance to a different future item.
+Historical unknown receipts remain unknown and are never replayed.
+HTTP failure logs contain only the status, not signed URLs or response bodies.
+See dated maintenance for actual loading, recovery and receipt evidence.
+
+## Coverage And Latency Fixes (November 15, 2026, Beijing Time)
+
+Newcomer observation no longer disables ordinary flood rules when no raid rule
+matches. Actual raid triggers retain priority without duplicate warnings or mutes.
+New automatic-whitelist grants use yesterday's first thirty ranks with at least
+101 eligible texts, without backfilling rank31. Public group rankings still show
+only twenty members. Existing deduplication and seven-day retention are unchanged.
+Numeric checks exclude only validated native UTF-16 mention labels, not typed
+mentions or malformed spans; ordinary body digits remain subject to the rule.
+
+Fixed numeric mutes omit a redundant preliminary roster read. Recent accepted
+receipts supply at most256 in-memory query hints lasting60 seconds, never cached
+authority. New follow-ups received after acceptance still read native mute state
+and target roles; earlier buffered messages use the cleanup-only coverage above.
+Unmute, identity changes, promotion and revocation cannot reuse stale permission.
+Unknown submissions are not retried and historical messages are not reprocessed.
+
+GIF, WebP and APNG inspection decodes at most12 frames/32 million total pixels,
+recognizing up to three changed views within a shared six-second budget and the
+existing outer timeout. The5MiB and16-million-pixel per-frame limits remain.
+Nonzero native dimensions must match; damaged, partial, timed-out or over-budget
+inspection is explicitly unchecked, never cached as clear. Flood counting does
+not wait for OCR. See dated maintenance for loading and observation evidence.
+
 ## Six Consecutive Digits (November 14, 2026)
 
 New message text containing six or more consecutive digits in an active,
@@ -224,20 +391,25 @@ New live automatic sanctions and phone rendering require separate evidence.
 
 ## Operator Nickname-prefix Blacklisting (November 3, 2026)
 
-Private per-instance `blacklist_prefixes.json` explicitly scopes the receiving bot,
-groups and literal display-name prefixes, with a fixed seven-day/10,080-minute mute.
-Only current complete native rosters establish names and identities; ASCII P/p
-is case-insensitive. Message bodies and inferred cross-account identities do not
-qualify. Scan existing members, wake on trusted joins, and reconcile every sixty
-seconds through the existing bounded group workers, with at most twenty new
-submissions per scan. No image download, OCR, AI, kicking or global mute is involved.
+Private per-instance `blacklist_prefixes.json` scopes the receiving bot and explicit
+display-name phrases. `groups` accepts an explicit list or `all_managed` for all
+current and future activated groups where that bot is a native admin or owner.
+Only current complete native rosters establish names and identities. Match the
+configured nickname prefix directly or after the `加` ("add") marker and a
+6-to-12-digit contact number. Full-width characters and letter case are normalized;
+chat text and inferred links between accounts do not qualify.
+Scan existing members, coalesce trusted joins, and reconcile periodically. In
+all-managed mode, run one scan per account at a time with at least three seconds
+between starts. The same group's normal and join-driven intervals are 120 and
+30 seconds respectively. At most twenty new sanctions are submitted per scan.
+No image download, OCR, AI, kicking or global mute is involved.
 Owners, admins and robots remain protected; manual whitelist conflicts are
 reported without silently deleting exemptions. Enrollment and sanctions retain
 separate audits. A prefix intent is distinct from real join rounds or administrator
 commands, once per enrollment; unknown outcomes are not retried and existing
-native mutes are neither shortened nor renewed. Later genuine rejoins retain the
-existing blacklist authorization flow. New prefix sanctions pause if the group's
-existing blacklist duration is no longer10,080 minutes; no policy is overwritten.
+native mutes are neither shortened nor renewed. The initial nickname mute is
+fixed to seven days (10,080 minutes); later genuine rejoins retain the group's
+existing blacklist authorization and duration.
 Removing an entry while retaining a matching nickname can cause re-enrollment
 while the rule remains enabled. Disabling the private rule neither removes
 existing entries nor unmutes members or deletes audits. Chat and AI cannot edit
@@ -250,9 +422,25 @@ one real-mentioned ordinary member in a specific bot/group: `@MEMBER 禁言128`
 means128 minutes, with an explicit1..4320 whole-minute limit (three days).
 `@MEMBER 禁言4320` requests three days; longer requests are rejected.
 Ordinary automatic mute limits are unchanged. Reports or manager
-roles do not implicitly grant this capability. Kicking, unmuting, lists, rules,
-finance and Dashboard authority are never delegated. Self, owners, admins, bots,
-valid exemptions, blacklisted targets and existing mutes remain protected.
+roles do not implicitly grant this capability. Kicking, unmuting, general list
+management, rules, finance and Dashboard authority are never delegated.
+Self, owners, admins, bots and existing native mutes remain protected, with specific denial messages.
+As of November 21, 2026, a valid delegated mute revokes the target's manual or
+currently effective automatic speech exemption in this exact bot/group at the
+final submission fence. It then submits the requested duration and, only after
+acceptance, queues the preceding thirty-minute recall. The existing explicit-removal
+tombstone prevents immediate renewal from the same old automatic qualification.
+Other members and groups are untouched; standalone exemption or blacklist management
+is not granted. Revocation, pause or promotion while waiting prevents removal.
+Removal is audited once. A later rejected or unknown mute is reported separately,
+without automatic whitelist restoration or retry. A subsequent administrator
+readdition stops unsubmitted recalls instead of being removed again.
+As of November 20, 2026, blacklist enrollment alone does not prove an active mute:
+a fresh authorized command may mute a currently unmuted ordinary blacklisted member
+for its explicit duration, still at most three days. Enrollment, rejoin duration
+and blacklist authority are unchanged; there is no automatic renewal or longer-mute
+delegation. Existing native mutes are never replaced. Accepted delegated mutes
+retain the independent, rate-limited recall of this group's preceding thirty minutes.
 Final submission rechecks current grants and complete native membership; unknown
 outcomes are not retried. Implementation does not establish deployment or phone acceptance.
 
@@ -275,11 +463,11 @@ or five identical texts/thirty seconds; supported media count toward rate limits
 Submit a qualifying mute after authority/intent checks, then independently recall,
 with required notices last. Unknown/rejected mutes are not retried; recall checks
 its own authority, and notification failure cannot erase an accepted mute.
-New automatic-whitelist eligibility uses yesterday's Beijing top twenty with at
-least101 eligible texts, without backfilling rank21. Keep thirty-second settling/
+New automatic-whitelist eligibility uses yesterday's Beijing top thirty with at
+least101 eligible texts, without backfilling rank31. Keep thirty-second settling/
 refresh, one count/member/thirty seconds and five-minute repeated-text suppression.
 Each eligible text renews seven days of existing eligibility; seven inactive days
-expire it. Retained plus new members may exceed twenty. Manual lists and blacklist
+expire it. Retained plus new members may exceed thirty. Manual lists and blacklist
 priority remain unchanged, with all native role/identity protections intact.
 
 Images use WebUI upload only: one per keyword rule, up to three per scheduled plan,
@@ -451,11 +639,11 @@ Search by name or UID, then select an exact scoped member to view their daily
 count, first/last activity and hourly distribution. Cached complete directories
 include members with no activity; recently departed speakers remain searchable
 within the two retained dates. The activity top 30 is **not** the automatic
-whitelist ranking. New eligibility requires yesterday's top twenty and at least
+whitelist ranking. New eligibility requires yesterday's top thirty and at least
 101 eligible texts, with 30-second spacing and five-minute duplicate suppression.
 Existing automatic eligibility survives day changes; each eligible text refreshes
 a seven-day inactivity period. Seven idle days remove the automatic grant.
-Retained plus new members may exceed twenty. Only activity timestamps are retained
+Retained plus new members may exceed thirty. Only activity timestamps are retained
 for seven days, not chat bodies. Manual grants remain unchanged; explicit removal
 blocks historical readdition, and blacklists take priority. Check maintenance
 evidence separately for deployment status.

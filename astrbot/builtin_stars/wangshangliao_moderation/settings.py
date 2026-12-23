@@ -68,18 +68,6 @@ def validate_settings(values: dict) -> None:
         for g, v in replies.items()
     ):
         raise ValueError("reply_groups_invalid")
-    routes = values.get("ai_routes", {})
-    if (
-        not isinstance(routes, dict)
-        or set(routes) - {"groups"}
-        or not isinstance(routes.get("groups", {}), dict)
-        or len(routes.get("groups", {})) > 100
-        or any(
-            not isinstance(g, str) or not isinstance(v, str) or len(v) > 256
-            for g, v in routes.get("groups", {}).items()
-        )
-    ):
-        raise ValueError("ai_routes_invalid")
     moderation = values.get("moderation", {})
     validate_policy(moderation)
     if moderation.get("enabled") and any(
@@ -117,7 +105,6 @@ def validate_settings(values: dict) -> None:
             or s
             not in {
                 "group_commands",
-                "group_ai",
                 "group_rules",
             }
             for s in draft.get("scopes", [])
@@ -246,11 +233,6 @@ class BusinessSettings:
 
         if (
             policy.get("advertising_enabled") is not False
-            and (
-                not policy.get("semantic", {}).get("enabled")
-                or content_category(payload, policy)
-                in {"blacklist_keyword", "consecutive_digits"}
-            )
             or policy.get("video_whitelist_only") is True
             and payload.get("kind") == "video"
             or policy.get("recall_forward") is True
@@ -432,7 +414,6 @@ class BusinessSettings:
                 values.setdefault("enabled_groups", [])
                 strip_private_settings(values)
                 values.setdefault("reply_groups", {})
-                values.setdefault("ai_routes", {})
                 values.setdefault("proactive_send", {"enabled": False, "targets": []})
                 values.setdefault("moderation", {})
                 if isinstance(values["moderation"], dict):
@@ -604,7 +585,7 @@ class BusinessSettings:
         instance, account = str(config["id"]), str(config["account_id"])
         values = {k: copy.deepcopy(config[k]) for k in BUSINESS_FIELDS if k in config}
         try:
-            if "reply_private" in config:
+            if "reply_private" in config or "ai_routes" in config:
                 raise ValueError("business_settings_fields")
             validate_settings(values)
             async with self.lock:

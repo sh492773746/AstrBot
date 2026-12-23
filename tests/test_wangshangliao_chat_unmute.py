@@ -116,7 +116,7 @@ async def test_removed_unmute_number_menu_never_opens_a_selection(setup, private
         assert not recognize_integrated(text)
         assert not value.navigation.accepts(event, text)
         assert await step(value, event, text, native=True) == ""
-    assert not value.navigation.sessions
+    assert not hasattr(value.navigation, "sessions")
     assert not engine.selections
     event.platform.nim.get_team_muted_members.assert_not_awaited()
     event.platform.get_moderation_members.assert_not_awaited()
@@ -157,7 +157,7 @@ async def test_unmute_rejects_ordinary_users_and_cross_group_managers(setup, pri
         event.get_group_id = lambda: ""
         event.eligible = True
     reply = await step(value, event, "解禁 3", native=True)
-    assert reply == ("" if private else "无权限")
+    assert reply == ("" if private else "未执行：你没有本群管理授权。")
     event.platform.execute_action.assert_not_awaited()
 
 
@@ -211,6 +211,8 @@ async def test_unmute_revocation_during_member_lookup_prevents_submission(setup)
 async def test_unmute_transports_the_guard_and_ai_still_cannot_execute(setup):
     value, engine, event = setup
     assert "1. Target" in await step(value, event, "禁言名单", native=True)
+    event.platform.get_moderation_members.assert_awaited_once_with("5")
+    event.platform.business.request.assert_not_awaited()
 
     async def revoke_before_submit(request, *, authorize):
         assert request.action == "unmute"
@@ -223,10 +225,8 @@ async def test_unmute_transports_the_guard_and_ai_still_cannot_execute(setup):
 
     event.platform.execute_action.side_effect = revoke_before_submit
     assert "解禁已受理" not in await step(value, event, "解禁 1", native=True)
-    assert await engine.execute(event, "解禁", "3", ai=True) == {
-        "status": "rejected",
-        "reason": "ai_management_retired",
-    }
+    with pytest.raises(TypeError, match="unexpected keyword argument 'ai'"):
+        await engine.execute(event, "解禁", "3", ai=True)
     event.platform.execute_action.assert_awaited_once()
 
 
@@ -243,21 +243,23 @@ async def test_unmute_unknown_receipt_is_not_reported_as_success_or_retried(setu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("response", ["empty", "incomplete", "error"])
+@pytest.mark.parametrize("response", ["empty", "incomplete", "error", "timeout"])
 async def test_empty_or_failed_mute_queries_do_not_create_an_actionable_selection(
     setup, response
 ):
-    value, _, event = setup
+    value, engine, event = setup
     query = event.platform.nim.get_team_muted_members
     if response == "empty":
         query.return_value = set()
     elif response == "incomplete":
         query.return_value = {"904"}
+    elif response == "timeout":
+        query.side_effect = TimeoutError
     else:
         query.side_effect = ProtocolError("http_timeout")
     reply = await step(value, event, "禁言名单", native=True)
     assert ("没有可解禁" if response == "empty" else "无法获取") in reply
-    assert not value.navigation.sessions
+    assert not any(item.get("all_members") for item in engine.selections.values())
     assert "禁言名单编号无效" in await step(value, event, "解禁 1", native=True)
     event.platform.execute_action.assert_not_awaited()
 

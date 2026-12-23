@@ -4,12 +4,10 @@ import asyncio
 import json
 import os
 import time
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from astrbot.builtin_stars.wangshangliao_moderation.concurrency import AIRuntime
 from astrbot.builtin_stars.wangshangliao_moderation.flood import FloodWindows
 from astrbot.core.platform.sources.wangshangliao import adapter as native
 from astrbot.core.platform.sources.wangshangliao.storage import Ledger
@@ -182,38 +180,6 @@ async def test_complete_member_snapshots_coalesce_without_weakening_force(
 
 
 @pytest.mark.asyncio
-async def test_customer_limit_session_serialization_and_revocation():
-    runtime = AIRuntime()
-    platform = SimpleNamespace(
-        account="1",
-        config={"id": "bot", "_business_active": True, "_business_epoch": 1},
-    )
-
-    def event(session):
-        return SimpleNamespace(
-            platform=platform,
-            unified_msg_origin=session,
-            policy_epoch=1,
-            processing_completion=asyncio.get_running_loop().create_future(),
-        )
-
-    first, same, other, third = (event(s) for s in ("a", "a", "b", "c"))
-    assert await runtime.customer(first)
-    waiting = asyncio.create_task(runtime.customer(same))
-    assert await runtime.customer(other)
-    blocked = asyncio.create_task(runtime.customer(third))
-    await asyncio.sleep(0)
-    assert not waiting.done() and not blocked.done()
-    platform.config["_business_epoch"] = 2
-    first.processing_completion.set_result(None)
-    other.processing_completion.set_result(None)
-    assert not await waiting
-    assert not await blocked
-    assert not runtime.sessions
-    assert runtime.customers[("bot", "1")]._value == 2
-
-
-@pytest.mark.asyncio
 async def test_same_member_order_other_member_progress(tmp_path, wsl_active_policy):
     bot = native.WangshangliaoAdapter(
         {"id": "lanes", "account_id": "1", "enabled_groups": ["5"]}, {}, asyncio.Queue()
@@ -280,58 +246,6 @@ async def test_review_database_lock_does_not_block_event_loop(tmp_path):
         assert not writing.done()
         blocker.rollback()
     assert await writing
-
-
-@pytest.mark.asyncio
-async def test_review_concurrency_is_four_and_timeout_falls_back(monkeypatch):
-    from astrbot.builtin_stars.wangshangliao_moderation import semantic
-
-    platform = SimpleNamespace(config={}, diagnostics=SimpleNamespace(emit=Mock()))
-    release, full = asyncio.Event(), asyncio.Event()
-    active = peak = 0
-
-    async def review(_, event):
-        nonlocal active, peak
-        active += 1
-        peak = max(peak, active)
-        if active == 4:
-            full.set()
-        try:
-            await release.wait()
-            return {"decision": "allow"}
-        finally:
-            active -= 1
-
-    monkeypatch.setattr(semantic, "_assess", review)
-    event = SimpleNamespace(
-        platform=platform,
-        get_group_id=lambda: "5",
-        message_obj=SimpleNamespace(message_id="m"),
-    )
-    tasks = [asyncio.create_task(semantic.assess(None, event)) for _ in range(8)]
-    try:
-        await asyncio.wait_for(full.wait(), 1)
-        assert peak == 4
-        await asyncio.sleep(0)
-        assert sum(task.done() for task in tasks) == 4
-        release.set()
-        results = await asyncio.gather(*tasks)
-        assert sum(r["decision"] == "allow" for r in results) == 4
-        assert (
-            sum(
-                r["decision"] == "fallback" and r["reason"] == "review_busy"
-                for r in results
-            )
-            == 4
-        )
-        release.clear()
-        platform.config = {"moderation": {"semantic": {"timeout_seconds": 0.01}}}
-        assert (await semantic.assess(None, event))["decision"] == "fallback"
-        assert platform._review_slots._value == 4
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio

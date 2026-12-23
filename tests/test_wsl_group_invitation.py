@@ -1,4 +1,4 @@
-"""Manual group invitation acceptance remains exact, durable and independent of login."""
+"""Manual group membership actions remain exact, durable and independent of login."""
 
 import copy
 import sqlite3
@@ -140,3 +140,101 @@ async def test_wrong_account_or_confirmation_never_mutates(
         await worker.accept("2633333", "124")
     upstream.assert_not_awaited()
     assert not (tmp_path / "attempts.sqlite3").exists()
+
+
+@pytest.fixture
+def application(invitation, tmp_path, monkeypatch):
+    group = {
+        "account": invitation["groupAccount"],
+        "id": invitation["groupId"],
+        "name": invitation["groupName"],
+        "relation": "CONVERSATION_RELATION_STRANGER_GROUP",
+    }
+    client = SimpleNamespace(fields=[0, 0, 0, int(scope.ACCOUNT)], request=AsyncMock())
+    worker = scope.ManualInvitation(client, "999", tmp_path)
+    worker.pace = AsyncMock()
+    worker.membership = AsyncMock(return_value=None)
+    worker.read = AsyncMock(return_value={"list": []})
+    search = AsyncMock(return_value={"items": [group]})
+    submit = AsyncMock()
+
+    async def exchange(client, route, params, *, authorize, submission=None):
+        authorize()
+        if route == scope.SEARCH:
+            return await search(params)
+        assert route == scope.APPLY
+        submission["started"] = True
+        return await submit(params)
+
+    monkeypatch.setattr(scope, "_exchange_business", exchange)
+    return worker, group, search, submit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("receipt", "joined", "state"),
+    [
+        ("MEMBER_STATE_APPLIED", False, "pending_review"),
+        ("MEMBER_STATE_GOOD", False, "approved_unverified"),
+        ("MEMBER_STATE_GOOD", True, "verified"),
+        (None, False, "accepted_unconfirmed"),
+    ],
+)
+async def test_application_receipt_and_membership_are_separate(
+    application, invitation, tmp_path, receipt, joined, state
+):
+    worker, group, search, submit = application
+    if joined:
+        worker.membership.side_effect = [None, invitation]
+    submit.return_value = {"state": receipt}
+    assert (await worker.apply(group["account"], str(group["id"])))["state"] == state
+    search.assert_awaited_once_with(
+        {"key": group["account"], "qrcodeId": "0", "type": "CONVERSATION_TYPE_SEARCH"},
+    )
+    submit.assert_awaited_once_with(
+        {"groupId": group["id"], "remark": group["name"], "enterGroupMode": "GROUP_ID"},
+    )
+    assert worker.membership.await_count == 2
+    with sqlite3.connect(tmp_path / "attempts.sqlite3") as db:
+        assert db.execute("SELECT state FROM attempts").fetchone() == (state,)
+
+
+@pytest.mark.asyncio
+async def test_application_pending_or_ambiguous_target_cannot_submit(
+    application, invitation, tmp_path
+):
+    worker, group, search, submit = application
+    worker.read.return_value = {
+        "list": [
+            {**invitation, "state": "MEMBER_STATE_APPLIED", "groupApplyType": "APPLY"}
+        ]
+    }
+    assert (await worker.apply(group["account"], str(group["id"])))["state"] == (
+        "pending_review"
+    )
+    search.return_value = {"items": [{**group, "account": str(group["id"])}]}
+    assert (await worker.apply(group["account"], str(group["id"])))["state"] == (
+        "not_found"
+    )
+    search.return_value = {"items": [group, {**group, "id": 123}]}
+    with pytest.raises(ProtocolError, match="search_ambiguous"):
+        await worker.apply(group["account"], str(group["id"]))
+    worker.read.return_value = {"list": []}
+    search.return_value = {"items": [group]}
+    with pytest.raises(ProtocolError, match="target_changed"):
+        await worker.apply(group["account"], "123")
+    submit.assert_not_awaited()
+    assert not (tmp_path / "attempts.sqlite3").exists()
+
+
+@pytest.mark.asyncio
+async def test_unknown_application_does_not_replay(application, tmp_path):
+    worker, group, _, submit = application
+    submit.side_effect = BusinessError("transport_timeout")
+    with pytest.raises(BusinessError, match="transport_timeout"):
+        await worker.apply(group["account"], str(group["id"]))
+    with pytest.raises(ProtocolError, match="no_replay"):
+        await worker.apply(group["account"], str(group["id"]))
+    submit.assert_awaited_once()
+    with sqlite3.connect(tmp_path / "attempts.sqlite3") as db:
+        assert db.execute("SELECT state FROM attempts").fetchone() == ("unknown",)

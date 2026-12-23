@@ -4,14 +4,10 @@ import { Settings2 } from "@lucide/vue";
 const props = defineProps<{ bridge: { apiPost: Function }; locale: string }>();
 const emit = defineEmits<{ navigate: [tab: string] }>();
 const all = ref(false);
-const common = new Set(["开通", "规则", "排名", "白名单", "黑名单", "禁言名单", "解禁", "踢出", "参加抽奖", "抽奖状态", "我的邀请", "我的邀请明细", "确认本群扣费"]);
-const place = ref("group");
+const common = new Set(["开通", "规则", "排名", "白名单", "黑名单", "禁言名单", "解禁", "踢出", "参加抽奖", "抽奖状态", "我的邀请", "我的邀请明细"]);
 const rows = ref<any[]>([]);
 const error = ref("");
 const english = computed(() => props.locale.startsWith("en"));
-const places = computed(() => english.value
-  ? { group: "Group commands", server: "Server-only settings" }
-  : { group: "群内规则命令", server: "服务端专属设置" });
 const roles = computed<Record<string, string>>(() => english.value ? {
   public: "Everyone", group_manager: "Authorized group manager",
   finance: "Independent finance role", server: "Server",
@@ -19,19 +15,18 @@ const roles = computed<Record<string, string>>(() => english.value ? {
   public: "所有人", group_manager: "本群授权管理",
   finance: "独立财务角色", server: "服务端",
 });
-const commands = computed(() => rows.value.filter(row => (all.value || common.has(row.command)) && (place.value === "server"
-  ? row.role === "server" : row.role !== "server" && row.locations.includes(place.value))));
+const commands = computed(() => rows.value.filter(row => (all.value || common.has(row.command)) && row.locations.includes("group")));
 const settings = computed(() => english.value ? [
-  ["open", "Activation"], ["rules", "Moderation & Auto Replies"], ["group-ai", "Group AI"],
+  ["open", "Activation"], ["rules", "Moderation & Auto Replies"],
   ["activities", "Player Lottery"], ["invite-rewards", "Invitation Rewards"], ["cashback", "Settlement"],
 ] : [
-  ["open", "开通"], ["rules", "规则、关键词回复、定时广告"], ["group-ai", "群聊与热群"],
+  ["open", "开通"], ["rules", "规则、关键词回复、定时广告"],
   ["activities", "玩家福利抽奖"], ["invite-rewards", "邀请奖励"], ["cashback", "邀请记账／结账"],
 ]);
 onMounted(async () => {
   try {
     const data = await props.bridge.apiPost("open-service", { action: "command_capabilities", payload: {} });
-    rows.value = data.commands.filter((row: any) => row.locations.includes("group"));
+    rows.value = data.commands.filter((row: any) => row.role !== "server" && row.locations.includes("group"));
   } catch (e: any) { error.value = e?.message || "命令目录暂不可用"; }
 });
 </script>
@@ -40,10 +35,6 @@ onMounted(async () => {
     <div class="setting-links">
       <button v-for="[id, name] in settings" :key="id" type="button" @click="emit('navigate', id)"><Settings2 :size="15" />{{ name }}</button>
     </div>
-    <nav role="tablist" :aria-label="english ? 'Command location' : '命令执行位置'">
-      <button v-for="(name, id) in places" :key="id" type="button" role="tab"
-        :aria-selected="place === id" @click="place = id">{{ name }}</button>
-    </nav>
     <p v-if="error" role="alert">{{ error }}</p>
     <label class="all-commands"><input v-model="all" type="checkbox" />{{ english ? "All compatible commands" : "全部兼容命令" }}</label>
     <div class="help-table">
@@ -55,9 +46,6 @@ onMounted(async () => {
         </tr></tbody>
       </table>
     </div>
-    <p v-if="place === 'server'">{{ english
-      ? "Group AI models, personas, topic, hours and knowledge; plans, financial grants and budgets."
-      : "群AI模型、人格、主题、时段、模式及群知识；套餐、财务授权及预算。" }}</p>
   </section>
 </template>
 <style scoped>

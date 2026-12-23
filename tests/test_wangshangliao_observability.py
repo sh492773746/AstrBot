@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
 
@@ -39,7 +39,6 @@ def logs(monkeypatch):
 
 
 def event(*, admin=True, private=True):
-    extras = {}
     return SimpleNamespace(
         platform=SimpleNamespace(config={"id": "wangshangliao_test"}),
         get_platform_name=lambda: "wangshangliao",
@@ -50,11 +49,7 @@ def event(*, admin=True, private=True):
         unified_msg_origin="private-session-secret",
         message_obj=SimpleNamespace(message_id="private-message-secret"),
         message_str="credential=secret-body",
-        get_extra=lambda key, default=None: extras.get(key, default),
-        set_extra=lambda key, value: extras.__setitem__(key, value),
-        stop_event=Mock(),
-        send=AsyncMock(),
-        plain_result=lambda text: MessageChain([Plain(text)]),
+        get_extra=lambda _: None,
     )
 
 
@@ -279,34 +274,25 @@ def test_known_receive_failures_keep_distinct_safe_codes(logs, code):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "private,admin", [(True, True), (True, False), (False, True), (False, False)]
+    "private,admin", [(True, False), (False, True), (False, False)]
 )
-async def test_private_retirement_and_group_permission_rejection_are_content_free(
+async def test_permission_rejection_is_logged_without_changing_result(
     logs, private, admin
 ):
-    plugin = object.__new__(Main)
-    plugin.commands = SimpleNamespace(run=AsyncMock(return_value="无权限"))
-    e = event(admin=admin, private=private)
-    assert not hasattr(plugin, "private_management")
-    await plugin.moderation_command(e, "黑名单列表")
-    if private:
-        e.stop_event.assert_called_once_with()
-        plugin.commands.run.assert_not_awaited()
-        e.send.assert_not_awaited()
-        assert logs == []
-        return
-    plugin.commands.run.assert_awaited_once_with(e, "黑名单列表")
-    assert "无权限" in e.send.await_args.args[0].get_plain_text()
-    permission_logs = [
-        (level, text)
-        for level, text in logs
-        if "stage=command outcome=permission_denied " in text
-    ]
-    assert len(permission_logs) == 1
-    level, text = permission_logs[0]
+    @trace_management
+    async def denied(self, event, action, value):
+        return json.dumps(
+            {"status": "rejected", "reason": "authorization_or_identity_invalid"}
+        )
+
+    result = await denied(
+        None, event(admin=admin, private=private), "config_preview", "secret proposal"
+    )
+    assert json.loads(result)["reason"] == "authorization_or_identity_invalid"
+    level, text = logs[-1]
     assert level == logging.INFO
-    assert "outcome=permission_denied" in text and "error=permission_denied" in text
-    assert all("secret-body" not in entry for _, entry in logs)
+    assert "outcome=rejected" in text and "error=permission_denied" in text
+    assert "secret proposal" not in text
 
 
 @pytest.mark.asyncio
@@ -371,37 +357,38 @@ async def test_cancellation_is_preserved(logs):
     assert "outcome=cancelled" in logs[-1][1]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "private,admin",
-    [
-        (True, True),
-        (True, False),
-        (False, True),
-        (False, False),
-    ],
-)
-async def test_only_group_ai_request_route_is_logged(logs, private, admin):
-    plugin = object.__new__(Main)
-    tools = SimpleNamespace(tools=["wsl_private_management"])
-    tools.get_tool = Mock(return_value=True)
-    tools.remove_tool = Mock()
-    request = SimpleNamespace(func_tool=tools, contexts=[], system_prompt="")
-    e = event(admin=admin, private=private)
-    await plugin.plain_text_request(e, request)
-    if private:
-        e.stop_event.assert_called_once_with()
-        assert request.system_prompt == ""
-        assert logs == []
-    else:
-        e.stop_event.assert_not_called()
-        assert any(
-            "stage=ai_route outcome=dialogue_only" in text
-            and "route=customer_group " in text
-            for _, text in logs
+def test_retired_private_and_ai_hooks_are_absent():
+    assert not hasattr(Main, "private_management")
+    assert not hasattr(Main, "plain_text_request")
+
+
+@pytest.mark.parametrize("reason", ["group_missing", "group_dissolved", "unspecified"])
+def test_roster_refusals_are_scoped_without_provider_text(logs, reason):
+    from astrbot.core.platform.sources.wangshangliao.business_http import (
+        _directory_reason,
+    )
+
+    message = {"group_missing": "群不存在", "group_dissolved": "群已解散"}.get(
+        reason, ""
+    )
+    diagnostic = diagnostics.Diagnostics("fixture")
+    for group in ("sensitive-group-a", "sensitive-group-b"):
+        diagnostic.emit(
+            "member_directory",
+            "rejected",
+            group=group,
+            route="get_group_members",
+            action=_directory_reason(message + " private payload"),
+            error="business_rejected",
+            provider_code=1001,
+            failed=True,
+            aggregate=False,
         )
-    assert request.func_tool.tools == []
-    assert tools.tools == ["wsl_private_management"]
+        text = logs[-1][1]
+        assert f"group={diagnostics.reference(group)} " in text
+        assert f"action={reason} " in text and "provider_code=1001 " in text
+        assert group not in text and "private payload" not in text
+    assert len(logs) == 2
 
 
 def test_structured_diagnostics_reach_astrbot_log_broker(monkeypatch):
@@ -409,14 +396,13 @@ def test_structured_diagnostics_reach_astrbot_log_broker(monkeypatch):
     logger = logging.Logger("wsl_diagnostics_fixture")
     logger.addHandler(LogQueueHandler(broker))
     monkeypatch.setattr(diagnostics, "logger", logger)
-    diagnostics.Diagnostics("fixture").emit("ai_route", "customer_only")
+    diagnostics.Diagnostics("fixture").emit("member_directory", "recovered")
     entry = broker.log_cache[-1]
     assert entry["level"] == "INFO"
-    assert "Wangshangliao instance=fixture stage=ai_route" in entry["data"]
+    assert "Wangshangliao instance=fixture stage=member_directory" in entry["data"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("private", [True, False])
 @pytest.mark.parametrize(
     "case,expected",
     [
@@ -425,16 +411,18 @@ def test_structured_diagnostics_reach_astrbot_log_broker(monkeypatch):
         ("managed", "managed_account_blocked"),
         ("cancelled", "cancelled"),
         ("empty", "empty_reply"),
+        ("private", "private_messages_retired"),
     ],
 )
-async def test_reply_gate_logs_without_sending(
-    logs, monkeypatch, case, expected, private
-):
+async def test_reply_gate_logs_without_sending(logs, monkeypatch, case, expected):
+    from unittest.mock import AsyncMock
+
     monkeypatch.setattr(
         "astrbot.core.platform.sources.wangshangliao.event.is_managed_account",
         lambda _: case == "managed",
     )
     message = AstrBotMessage()
+    private = case == "private"
     message.type = MessageType.FRIEND_MESSAGE if private else MessageType.GROUP_MESSAGE
     message.self_id = "1"
     message.session_id = "1/private/2/peer" if private else "1/5"
@@ -444,12 +432,7 @@ async def test_reply_gate_logs_without_sending(
     message.message_str = "secret body"
     message.message = [Plain(message.message_str)]
     adapter = SimpleNamespace(
-        account="1",
-        config={
-            "id": "fixture",
-            "reply_private": case != "disabled",
-            "reply_groups": {"5": case != "disabled"},
-        },
+        config={"id": "fixture", "reply_groups": {"5": case != "disabled"}},
         meta=lambda: PlatformMetadata("wangshangliao", "test", id="test"),
         send_reply_text=AsyncMock(),
     )
@@ -458,12 +441,7 @@ async def test_reply_gate_logs_without_sending(
         e.processing_completion.cancel()
     await e.send(MessageChain([] if case == "empty" else [Plain("private response")]))
     adapter.send_reply_text.assert_not_awaited()
-    assert (
-        f"outcome={'private_messages_retired' if private else expected} " in logs[-1][1]
-    )
-    if private:
-        assert e.is_stopped()
-    assert e.get_extra("_wsl_native_reply_result") == "not_sent"
+    assert f"outcome={expected} " in logs[-1][1]
     assert "private-message-secret" not in logs[-1][1]
     assert "private response" not in logs[-1][1]
     e.processing_completion.cancel()

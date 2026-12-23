@@ -2,16 +2,14 @@
 
 import asyncio
 import json
-import threading
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
 from astrbot.api.message_components import Plain
-from astrbot.builtin_stars.wangshangliao_moderation.group_ai import DEFAULT
 from astrbot.builtin_stars.wangshangliao_moderation.open_service import (
     ActivationContext,
     OpenService,
@@ -27,15 +25,11 @@ from astrbot.core.platform.sources.wangshangliao import wire
 from astrbot.core.platform.sources.wangshangliao.event import WangshangliaoEvent
 from astrbot.core.platform.sources.wangshangliao.identity import ActorIdentity
 from astrbot.core.platform.sources.wangshangliao.storage import Ledger
-from tests.fixtures.wsl_native_conversations import conversation_manager
-from tests.test_wangshangliao_group_ai import fake_http, model_scope
-from tests.test_wangshangliao_open_rpc_guards import rpc_scope as rpc_scope
 
 
 @pytest.fixture
 def public(tmp_path, monkeypatch):
     context = SimpleNamespace(
-        conversation_manager=conversation_manager(),
         platform_manager=SimpleNamespace(platform_insts=[]),
         get_config=lambda *args: {"admins_id": ["1"]},
     )
@@ -63,6 +57,7 @@ def public(tmp_path, monkeypatch):
         group_catalog={"5": {"team": "1005"}},
         members={},
         business=SimpleNamespace(request=AsyncMock()),
+        refresh_member_mapping=AsyncMock(),
         send_reply_text=AsyncMock(),
         onboarding_reply=delivery,
         meta=lambda: PlatformMetadata("wangshangliao", "fixture", id="fixture"),
@@ -77,35 +72,8 @@ def public(tmp_path, monkeypatch):
         },
     ]
     adapter.business.request.return_value = {"groupMemberInfo": rows}
+    adapter.refresh_member_mapping.return_value = {"complete": True, "groupMemberInfo": rows}
     return service, adapter, rows
-
-
-def chat_event(adapter, message="offline"):
-    """Build an offline private transport envelope for retirement checks.
-
-    Args:
-        adapter: Authenticated synthetic account.
-        message: Unique native message identifier.
-
-    Returns:
-        Private event with a transport-bound sender and persistent extra fields.
-    """
-    extras = {"_wsl_native_reply_result": "accepted"}
-    return SimpleNamespace(
-        platform=adapter,
-        actor_identity=ActorIdentity("99", "1", "1001"),
-        get_sender_id=lambda: "1",
-        get_group_id=lambda: "",
-        is_private_chat=lambda: True,
-        unified_msg_origin=f"{adapter.config['id']}:FriendMessage:99/private/1001",
-        message_obj=SimpleNamespace(message_id=message),
-        message_str="hello",
-        get_extra=extras.get,
-        set_extra=lambda key, val: extras.update({key: val}),
-        send=AsyncMock(),
-        plain_result=lambda text: text,
-        stop_event=Mock(),
-    )
 
 
 def invitation(*, identity="123", stamp=None, kind="INVITATION"):
@@ -122,38 +90,10 @@ def invitation(*, identity="123", stamp=None, kind="INVITATION"):
     }
 
 
-@pytest.mark.asyncio
-async def test_unmatched_private_uid_never_gets_manager_authority(public, monkeypatch):
-    service, adapter, _ = public
-    await service.refresh()
-    event = chat_event(adapter)
-    event.actor_identity = ActorIdentity("99", "1", "1999")
-    assert not hasattr(service, "verify_actor")
-    blocked = Mock(side_effect=AssertionError("Retired private event attempted IO"))
-    with monkeypatch.context() as guard:
-        guard.setattr(service.store, "connect", blocked)
-        guard.setattr(service, "roster", blocked)
-        await service.on_event(event)
-    blocked.assert_not_called()
-    assert event.actor_identity.verified_uid == ""
-    assert not service.management.groups(event)
-    event.stop_event.assert_called_once()
-    event.send.assert_not_awaited()
-    adapter.business.request.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_retired_private_identity_preserves_sender_without_verification(public):
-    service, adapter, _ = public
-    await service.refresh()
-    event = chat_event(adapter)
-    await service.on_event(event)
-    with pytest.raises(wire.ProtocolError, match="private_identity_unverified"):
-        event.actor_identity.require_verified()
-    assert event.actor_identity.principal == "nim/1001"
-    event.send.assert_not_awaited()
-    event.stop_event.assert_called_once()
-    adapter.business.request.assert_not_awaited()
+def test_no_private_management_or_chat_runtime(public):
+    service, _, _ = public
+    for name in ("verify_actor", "chat_generations", "chat_tasks", "conversations", "chat", "end_chat", "plans", "model", "group_ai"):
+        assert not hasattr(service, name)
 
 
 @pytest.mark.asyncio
@@ -181,11 +121,8 @@ async def test_real_candidate_path_activates_without_framework_methods(public):
     )
     assert service.store.tenant("99", "5")["managers"] == ["1"]
     adapter.onboarding_reply.assert_awaited_once()
-    call = adapter.onboarding_reply.call_args
-    assert call.args[:3] == (adapter, "5", "1005")
-    assert not call.kwargs
-    assert "本群已开通" in call.args[4]
-    call.args[5]()
+    assert adapter.onboarding_reply.call_args.args[1:3] == ("5", "1005")
+    assert "本群已开通" in adapter.onboarding_reply.call_args.args[4]
     adapter.send_reply_text.assert_not_awaited()
 
 
@@ -382,149 +319,6 @@ def test_restart_preserves_pending_trusted_claim_but_not_unknown_history(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_budget_default_denies_http_and_does_not_reserve(rpc_scope, monkeypatch):
-    service, adapter, _ = rpc_scope
-    tenant = service.store.tenant("99", "5")
-    service.group_ai.configure(
-        "99",
-        "5",
-        0,
-        tenant["version"],
-        {**DEFAULT, "enabled": True},
-        "dashboard/test",
-        guard=lambda: None,
-        control=True,
-    )
-    await service.group_ai.refresh()
-    service.resolve_model = Mock(
-        side_effect=AssertionError("Closed budget resolved model")
-    )
-    requests = fake_http(monkeypatch)
-    await service.group_ai.run(
-        adapter,
-        service.group_ai.configs[("99", "5")],
-        "mention/no-budget/2/1002",
-        "hello",
-    )
-    assert not requests
-    assert service.store.usage()["used"] == 0
-    service.resolve_model.assert_not_called()
-    assert not service.context.conversation_manager.db.rows
-    with service.store.connect() as db:
-        assert db.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
-        assert db.execute("SELECT COUNT(*) FROM ai_charges").fetchone()[0] == 0
-
-
-@pytest.mark.asyncio
-async def test_invalid_model_does_not_consume_quota(rpc_scope, monkeypatch):
-    service, adapter, _ = rpc_scope
-    row = await model_scope(service, adapter)
-    service.context.get_provider_by_id = lambda _: None
-    requests = fake_http(monkeypatch)
-    await service.group_ai.run(adapter, row, "mention/missing-model/2/1002", "hello")
-    assert not requests
-    adapter.send_text.assert_not_awaited()
-    assert service.store.usage()["used"] == 0
-    with service.store.connect() as db:
-        assert db.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
-
-
-@pytest.mark.asyncio
-async def test_model_credential_change_requires_new_hard_budget(rpc_scope, monkeypatch):
-    service, adapter, _ = rpc_scope
-    row = await model_scope(service, adapter)
-    old = service.resolve_model()
-    service.resolve_model = lambda selection=None: {**old, "api_key": "new"}
-    requests = fake_http(monkeypatch)
-    await service.group_ai.run(adapter, row, "mention/changed-key/2/1002", "hello")
-    assert not requests
-    adapter.send_text.assert_not_awaited()
-    assert service.store.usage()["used"] == 0
-    with service.store.connect() as db:
-        assert db.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
-
-
-@pytest.mark.asyncio
-async def test_group_close_cancels_inflight_and_revokes_late_delivery(
-    rpc_scope, monkeypatch
-):
-    service, adapter, _ = rpc_scope
-    row = await model_scope(service, adapter)
-    waiting, release = asyncio.Event(), asyncio.Event()
-    requests = fake_http(monkeypatch, barrier=(waiting, release))
-    native = service.context.conversation_manager
-    origin = (
-        "rpc-offline:GroupMessage:99/5/wsl-ai/99/group/"
-        + service.profiles.resolve("group", "99", "5")["fingerprint"]
-        + "/mention/2/1002"
-    )
-    cid = await native.new_conversation(
-        origin, content=[{"role": "user", "content": "existing group context"}]
-    )
-    service.group_ai.launch(adapter, row, "mention/cancelled-model/2/1002", "hello")
-    tasks = list(service.group_ai.tasks.values())
-    try:
-        await asyncio.wait_for(waiting.wait(), 3)
-        await service.group_ai.close()
-    finally:
-        release.set()
-        await service.group_ai.close()
-        await asyncio.gather(*tasks, return_exceptions=True)
-    assert len(requests) == 1 and len(tasks) == 1
-    assert tasks[0].cancelled()
-    assert not service.group_ai.tasks and service.chat_count == 0
-    adapter.send_text.assert_not_awaited()
-    assert json.loads((await native.get_conversation(origin, cid)).history) == [
-        {"role": "user", "content": "existing group context"}
-    ]
-    dialogue = await service.conversations.load(origin, "test", "", fresh=True)
-    assert dialogue.history == [] and dialogue.cid is None
-    with service.store.connect() as db:
-        assert db.execute("SELECT state FROM calls").fetchone()[0] == "unknown"
-
-
-@pytest.mark.asyncio
-async def test_cancelled_durable_reservation_releases_unsent_quota(
-    rpc_scope, monkeypatch
-):
-    service, adapter, _ = rpc_scope
-    row = await model_scope(service, adapter)
-    requests = fake_http(monkeypatch)
-    entered, release = asyncio.Event(), threading.Event()
-    loop, reserve = asyncio.get_running_loop(), service.group_ai.reserve
-
-    def delayed(*args, **kwargs):
-        result = reserve(*args, **kwargs)
-        loop.call_soon_threadsafe(entered.set)
-        assert release.wait(5)
-        return result
-
-    monkeypatch.setattr(service.group_ai, "reserve", delayed)
-    service.group_ai.launch(
-        adapter, row, "mention/cancelled-reservation/2/1002", "hello"
-    )
-    task = next(iter(service.group_ai.tasks.values()))
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        task.cancel()
-        release.set()
-        await asyncio.gather(task, return_exceptions=True)
-        assert task.cancelled()
-        assert service.store.usage()["used"] == 0
-        assert service.chat_count == 0 and not service.group_ai.tasks
-        assert not requests and not service.context.conversation_manager.db.rows
-        adapter.send_text.assert_not_awaited()
-        with service.store.connect() as db:
-            assert db.execute("SELECT state FROM calls").fetchone()[0] == "not_sent"
-            assert (
-                db.execute("SELECT state FROM ai_charges").fetchone()[0] == "not_sent"
-            )
-    finally:
-        release.set()
-        await asyncio.gather(task, return_exceptions=True)
-
-
-@pytest.mark.asyncio
 async def test_group_overflow_holds_automatic_review_durably(tmp_path):
     ledger = Ledger(tmp_path / "bounded.sqlite3")
     await ledger.open()
@@ -566,39 +360,23 @@ async def test_group_overflow_holds_automatic_review_durably(tmp_path):
         await ledger.close()
 
 
-def test_transport_alias_does_not_reset_daily_quota(tmp_path, monkeypatch):
-    anchor = datetime(2026, 10, 17, 4, tzinfo=timezone.utc).timestamp()
-    monkeypatch.setattr(time, "time", lambda: anchor)
+def test_new_store_has_no_model_or_plan_ledger(tmp_path):
     store = OpenStore(tmp_path)
-    now = time.time()
-    for index in range(20):
-        store.reserve("1", str(index), now=now - 200 + 6 * index)
-    store.link_principal("1", "nim/1001")
-    with pytest.raises(OpenError, match="personal_quota"):
-        store.reserve("nim/1001", "extra", now=now)
-    with pytest.raises(OpenError, match="private_identity_unverified"):
-        store.link_principal("2", "nim/1001")
-
-
-def test_retention_preserves_uncertain_calls_and_onboarding_independent(tmp_path):
-    store = OpenStore(tmp_path)
-    old = time.time() - 91 * 86400
-    store.reserve("1", "uncertain", now=old)
-    store.finish("uncertain", "unknown")
-    store.reserve("2", "finished", now=old)
-    store.finish("finished", "completed")
     store.prune()
     with store.connect() as db:
-        assert [r[0] for r in db.execute("SELECT request FROM calls")] == ["uncertain"]
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "tenants" in tables
+    assert tables.isdisjoint({"calls", "ai_charges", "group_ai", "ai_profiles", "ai_budget", "subscriptions"})
+    assert not any(name.startswith(("ai_", "billing_", "plan_")) for name in tables)
 
 
 @pytest.mark.asyncio
-async def test_private_backlog_is_dropped_despite_claimed_uid_rotation(tmp_path):
+async def test_private_backlog_does_not_reach_group_inbox(tmp_path):
     ledger = Ledger(tmp_path / "inbox.sqlite3")
     await ledger.open()
     try:
         for index in range(20):
-            assert not await ledger.ingest(
+            await ledger.ingest(
                 "99",
                 f"private/{index + 1}/MTAwMQ==",
                 str(index),
@@ -611,30 +389,24 @@ async def test_private_backlog_is_dropped_despite_claimed_uid_rotation(tmp_path)
         async with ledger.db.execute(
             "SELECT state,COUNT(*) FROM inbox GROUP BY state"
         ) as cursor:
-            assert await cursor.fetchall() == []
-        assert not ledger.review_groups
+            assert not await cursor.fetchall()
     finally:
         await ledger.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("length", [5, 16384, 16385])
-async def test_private_text_is_never_stored_without_widening_decoder(tmp_path, length):
+async def test_private_text_limit_drops_body_without_widening_decoder(tmp_path):
     ledger = Ledger(tmp_path / "inbox.sqlite3")
     await ledger.open()
     try:
-        observer = Mock()
-        assert not await ledger.ingest(
+        await ledger.ingest(
             "99",
             "private/1/MTAwMQ==",
             "huge",
-            {"text": "x" * length, "sender": "1", "transport_peer": "1001"},
-            observe=observer,
+            {"text": "x" * 16385, "sender": "1", "transport_peer": "1001"},
         )
         async with ledger.db.execute("SELECT state,payload FROM inbox") as cursor:
             assert await cursor.fetchone() is None
-        observer.assert_not_called()
-        assert not ledger.review_groups
         assert wire.LIMIT == 1024 * 1024
     finally:
         await ledger.close()
@@ -696,9 +468,6 @@ async def test_public_event_never_enters_framework_command_filters(monkeypatch):
     )
     event.actor_identity = ActorIdentity("99", "1", "1001", "1")
     monkeypatch.setattr(runtime, "open_service", object())
-    registry = Mock()
-    assert not await event.prepare_waking_check({"admins_id": ["1"]}, registry)
-    assert not registry.mock_calls
-    assert event.is_stopped()
-    assert event.role == "member" and not event.is_admin()
+    assert not await event.prepare_waking_check({"admins_id": ["1"]}, None)
+    assert event.is_stopped() and not event.is_admin()
     assert event.get_extra("_context_only") is True

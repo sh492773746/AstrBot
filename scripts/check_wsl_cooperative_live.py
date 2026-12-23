@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 import jwt
 
-from astrbot.core.platform.sources.wangshangliao.storage import Vault, instance_dir
+from astrbot.core.platform.sources.wangshangliao.storage import instance_dir
 from scripts import check_wsl_tree_menu_live as menus
 from scripts.check_wsl_pair_live import (
     GROUP,
@@ -62,7 +62,6 @@ async def main():
                     "private_commands": [text for text, _ in private_commands],
                     "group_commands": ["菜单", "客服设置"],
                     "new_roles_or_send_grants": False,
-                    "model_calls": 0,
                 },
                 ensure_ascii=False,
             )
@@ -105,11 +104,6 @@ async def main():
         ["systemctl", "show", "astrbot.service", "--property=MainPID,NRestarts"],
         text=True,
     )
-    store = ROOT / "data/plugin_data/wangshangliao_open/open-service.sqlite3"
-    calls_before = {r["request"] for r in read_rows(store, "SELECT request FROM calls")}
-    charges_before = {
-        r["request"] for r in read_rows(store, "SELECT request FROM ai_charges")
-    }
     token = jwt.encode(
         {"username": config["dashboard"]["username"], "exp": int(time.time()) + 600},
         config["dashboard"]["jwt_secret"],
@@ -147,7 +141,6 @@ async def main():
             "reply_private",
             "reply_groups",
             "moderation",
-            "ai_routes",
             "proactive_send",
             "developer_test",
             "revision",
@@ -317,23 +310,6 @@ async def main():
                 ],
                 text=True,
             )
-            calls_after = {
-                r["request"] for r in read_rows(store, "SELECT request FROM calls")
-            }
-            charges_after = {
-                r["request"] for r in read_rows(store, "SELECT request FROM ai_charges")
-            }
-            report["new_model_call_records"] = len(calls_after - calls_before)
-            report["new_charge_records"] = len(charges_after - charges_before)
-            peer = str(Vault(instances[PEER]).load()["nim_id"])
-            report["private_scoped_model_calls"] = sum(
-                hashlib.sha256(
-                    f"{OWNER}/nim/{peer}/{r['incoming']}".encode()
-                ).hexdigest()
-                in calls_after
-                for r in helper.results
-                if r.get("incoming")
-            )
             report["windows_closed"] = True
             for instance in instances.values():
                 status = await helper.api(
@@ -352,9 +328,8 @@ async def main():
                     "process_unchanged",
                     "windows_closed",
                 )
-            )
-            and report["private_scoped_model_calls"] == 0,
-            "Protected state or no-AI command invariant failed",
+            ),
+            "Protected state or window invariant failed",
         )
     print(json.dumps({"report": str(target), **report}, ensure_ascii=False))
 

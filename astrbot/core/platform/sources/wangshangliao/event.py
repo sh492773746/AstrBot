@@ -140,7 +140,9 @@ class WangshangliaoEvent(AstrMessageEvent):
         )
         self.eligible = eligible and allowed
         self.processing_completion = asyncio.get_running_loop().create_future()
-        self.set_extra("_context_only", not self.eligible)
+        self.set_extra("_context_only", True)
+        # AstrBot's argument is `disable`: this adapter is native commands only.
+        self.should_call_llm(True)
         self.reply_index = 0
 
     def is_admin(self) -> bool:
@@ -170,19 +172,8 @@ class WangshangliaoEvent(AstrMessageEvent):
         """
         return False
 
-    def get_ai_conversation_origin(self, context) -> str:
-        """Separate role histories without changing the native reply address.
-
-        Args:
-            context: Framework context providing the current authorization.
-
-        Returns:
-            Persistent conversation key scoped to account, session and role.
-        """
-        return f"{self.unified_msg_origin}/wsl-ai/{self.platform.account}/customer"
-
     def authorize_ai_tool(self, tool, context) -> bool:
-        """Allow only scoped knowledge in the legacy group consultation route.
+        """Deny framework tools on the native moderation channel.
 
         Args:
             tool: Actual tool object, not a model-supplied tool name.
@@ -191,30 +182,13 @@ class WangshangliaoEvent(AstrMessageEvent):
         Returns:
             Whether the concrete tool may run for the current event.
         """
-        if self.is_private_chat():
-            return False
-        from .runtime_policy import runtime
-
-        if runtime.open_service is not None:
-            return False
-        from astrbot.core.tools.knowledge_base_tools import KnowledgeBaseQueryTool
-
-        config = self.platform.config
-        if config.get("_business_active") is False or self.policy_epoch != config.get(
-            "_business_epoch"
-        ):
-            return False
-        return (
-            type(tool) is KnowledgeBaseQueryTool
-            and tool.name == "astr_kb_search"
-            and not tool.is_background_task
-        )
+        return False
 
     def uses_independent_rate_limit(self) -> bool:
         """Keep the public dispatcher out of framework-wide chat stall queues.
 
-        Its own AI concurrency/budgets, command cooldowns and moderation limits
-        remain authoritative. Legacy adapters retain the shared chat limiter.
+        Command cooldowns and moderation limits remain authoritative.
+        Legacy adapters retain the shared chat limiter.
         """
         from .runtime_policy import runtime
 
@@ -355,11 +329,20 @@ class WangshangliaoEvent(AstrMessageEvent):
                     raise ProtocolError("management_reply_scope_changed")
 
             guards.append(check_managed_control)
-        auto_recall = self.get_extra("wsl_plain_command") is True
-        ranking_reply = command_reply and self.get_extra("wsl_ranking_result") is True
-        public_named_reply = ranking_reply or (
-            command_reply and self.get_extra("wsl_lottery_entry_result") is True
+        auto_recall = (
+            self.get_extra("wsl_plain_command") is True
+            and self.get_extra("wsl_lottery_reply") is not True
         )
+        ranking_reply = command_reply and self.get_extra("wsl_ranking_result") is True
+        entry = self.get_extra("wsl_lottery_entry_result")
+        signup = (
+            command_reply
+            and isinstance(entry, tuple)
+            and len(entry) == 4
+            and self.reply_index == 0
+        )
+        lottery_hint = command_reply and self.get_extra("wsl_lottery_hint") is True
+        public_named_reply = ranking_reply or signup or lottery_hint
         if (
             not allowed
             or (not self.eligible and not command_reply)
@@ -367,7 +350,6 @@ class WangshangliaoEvent(AstrMessageEvent):
                 is_managed_account(self.get_sender_id())
                 and not self.get_extra("wsl_command_result")
                 and not managed_control
-                and self.get_extra("wsl_test_scope") != "group_ai"
             )
             or self.processing_completion.cancelled()
         ):
@@ -394,7 +376,24 @@ class WangshangliaoEvent(AstrMessageEvent):
         if not message.chain:
             self._log_reply("empty_reply")
             return
-        if not public_named_reply:
+        if signup:
+            uid, verified_peer, _, count = entry
+            # A signup receipt belongs to this event, never an inherited quote.
+            reply_to = None
+            if (
+                uid == str(self.get_sender_id())
+                and self.platform.members.get(self.get_group_id(), {}).get(uid)
+                == verified_peer
+                and verified_peer.isascii()
+                and verified_peer.isdigit()
+                and 0 < int(verified_peer) < 1 << 32
+            ):
+                reply_to = str(self.message_obj.message_id)
+            reply = self.get_extra("wsl_lottery_entry_reply")
+            if not isinstance(reply, str) or not redact_reply(reply).strip():
+                reply = f"参与成功！当前已参与{count}人"
+            message = MessageChain([Plain(reply)])
+        elif not public_named_reply:
             message = MessageChain(
                 [At(qq=self.get_sender_id(), name=self.get_sender_name())]
                 + [part for part in message.chain if not isinstance(part, At)]
@@ -433,10 +432,7 @@ class WangshangliaoEvent(AstrMessageEvent):
         target = self.get_group_id()
         window = None
         if (
-            (
-                self.get_extra("wsl_command_result")
-                or self.get_extra("wsl_test_scope") == "group_ai"
-            )
+            self.get_extra("wsl_command_result")
             and is_managed_account(self.get_sender_id())
             and not managed_control
         ):
@@ -464,7 +460,7 @@ class WangshangliaoEvent(AstrMessageEvent):
             authorization["mentions"] = people
         elif self.get_extra("wsl_command_result"):
             authorization["test_mid"] = self.message_obj.message_id
-        if auto_recall:
+        if auto_recall and not (signup or lottery_hint):
             authorization["auto_recall"] = True
         receipt = await self.platform.send_reply_text(
             target, key, text, **authorization

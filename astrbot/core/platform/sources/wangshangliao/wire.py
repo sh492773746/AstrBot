@@ -20,8 +20,14 @@ from google.protobuf import (
 from google.protobuf.message import DecodeError
 
 LIMIT = 1024 * 1024
+NIM_BATCH_LIMIT = 8 * LIMIT
+NIM_BATCH_ROUTES = frozenset({(4, 4), (4, 9), (8, 4), (7, 15)})
 INVITATION_LOG_LIMIT = 3 * LIMIT
 MEMBER_DIRECTORY_LIMIT = 3 * LIMIT
+
+# Verified client CMessage.MessageFormat values routed as non-text group content.
+GROUP_NON_TEXT_FORMATS = {1: "image", 2: "voice", 3: "video", 9: "forward", 39: "game"}
+GROUP_NON_TEXT_KINDS = tuple(GROUP_NON_TEXT_FORMATS.values())
 
 
 class ProtocolError(ValueError):
@@ -114,10 +120,13 @@ def properties(fields: list[tuple[int, bytes]]) -> bytes:
     return out
 
 
-def read_properties(data: bytes, offset: int = 0) -> tuple[dict[int, bytes], int]:
-    """Decode bounded properties, rejecting ambiguous duplicate fields."""
-    if len(data) > LIMIT:
+def read_properties(
+    data: bytes, offset: int = 0, *, batch: bool = False
+) -> tuple[dict[int, bytes], int]:
+    """Decode one bounded property record, including within a larger batch."""
+    if len(data) > (NIM_BATCH_LIMIT if batch else LIMIT):
         raise ProtocolError("property_limit")
+    start = offset
     count, offset = read_varint(data, offset)
     if count > 128:
         raise ProtocolError("property_limit")
@@ -127,6 +136,8 @@ def read_properties(data: bytes, offset: int = 0) -> tuple[dict[int, bytes], int
         size, offset = read_varint(data, offset)
         if key in fields or offset + size > len(data):
             raise ProtocolError("property_shape")
+        if offset + size - start > LIMIT:
+            raise ProtocolError("property_limit")
         fields[key] = data[offset : offset + size]
         offset += size
     return fields, offset
@@ -138,13 +149,15 @@ def packet(service: int, command: int, serial: int, body: bytes = b"") -> bytes:
 
 
 def read_packet(data: bytes) -> tuple[int, int, int, int, bytes]:
-    """Parse one binary WebSocket message with optional response code."""
-    if len(data) > LIMIT:
+    """Parse a bounded frame, reserving larger frames for known batch routes."""
+    if len(data) > NIM_BATCH_LIMIT:
         raise ProtocolError("frame_limit")
     _, offset = read_varint(data, 0)
     if len(data) < offset + 5:
         raise ProtocolError("frame_truncated")
     service, command, serial, tag = struct.unpack_from("<BBHB", data, offset)
+    if len(data) > LIMIT and (service, command) not in NIM_BATCH_ROUTES:
+        raise ProtocolError("frame_limit")
     offset += 5
     code = 200
     if tag & 2:

@@ -335,7 +335,7 @@ async def test_private_rule_routes_are_blocked_even_with_a_forged_group_selectio
             assert event.is_stopped()
         with pytest.raises(OpenError, match="private_messages_retired"):
             await value.manager_command(event, "添加规则 收款招募 | 收款截图 | 加我")
-        assert not value.navigation.sessions
+        assert not hasattr(value.navigation, "sessions")
         assert {group: value.store.tenant("1", group) for group in ("5", "6")} == before
         value.roster.assert_not_awaited()
         event.platform.get_moderation_members.assert_not_awaited()
@@ -362,7 +362,7 @@ async def test_group_rule_editor_ignores_forged_cross_group_selection(setup):
     reply = await step(
         value, event, "添加规则 越权测试 | 自定义甲 | 自定义乙", native=True
     )
-    assert "无权限" in reply
+    assert "没有本群管理授权" in reply
     assert "custom_rules" not in value.store.tenant("1", "6")["rules"]
 
 
@@ -380,7 +380,7 @@ async def test_removed_rule_number_menu_never_creates_a_draft_or_changes_rules(
         assert not recognize(text)
         assert not value.navigation.accepts(event, text)
         assert await step(value, event, text, native=True) == ""
-    assert not value.navigation.sessions
+    assert not hasattr(value.navigation, "sessions")
     assert {group: value.store.tenant("1", group) for group in ("5", "6")} == before
     value.roster.assert_not_awaited()
     event.platform.execute_action.assert_not_awaited()

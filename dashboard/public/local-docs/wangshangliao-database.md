@@ -1,8 +1,37 @@
 # 旺商聊数据库与性能维护
 
-更新：2026-11-01（北京时间）。本文记录实现、候选修复、升级边界和可重复验收步骤，
+更新：2026-11-16（北京时间）。本文记录实现、候选修复、升级边界和可重复验收步骤，
 具体加载状态以维护记录为准。
 配合[维护与发布](wangshangliao-maintenance.md)、[日志与排障](wangshangliao-diagnostics.md)使用。
+
+## 重复扫描与压缩CPU预算（2026-11-16）
+
+排行每次以512条元数据分页，保留原32条标准化缓存批次及512批容量。
+缓存命中不再从SQLite搬运正文；未命中才按原行号读取，
+同一只读事务保证行状态、裁剪标记与补读正文一致。
+昨日来源摘要、晚到消息、撤回与违规记录仍核对；10秒结果缓存、
+30秒结算窗口、昨日前30且有效文字超过100条及7天不活跃规则不变。
+计数归并按256条在工作线程处理，不把整个日数据放到消息循环计算，
+也不新增聊天正文持久化。跨群锁及缓存容量不扩大。
+
+刷屏撤回在`BEGIN IMMEDIATE`内一次查找已有消息主键，只插入新认领，
+保留原顺序、群隔离及原来已受理／拒绝／未知的回执，不重试未知；
+重叠窗口解码移到工作线程，每次实际撤回仍走原生核权。
+本地252个重叠窗口／256条消息对照，插入尝试32886→256，
+事务总耗时约300→199毫秒。这是本地数据库对照，不是生产网络延迟。
+
+Linux且有`taskset`及可读CPU亲和性时，压缩子进程和全部继承线程
+限制在一个允许的逻辑核，保留`nice 10`及原线程数；其他平台回退原限制。
+该约束不改变主服务CPU／内存配额、180秒压缩时限、媒体大小或安全验证，
+也不保证每个来源都能在时限内压缩完成。实际加载状态见维护记录。
+
+English: rankings read bounded metadata first and load only missing immutable
+payload batches within one read transaction. Recall, pruning, source and authority
+checks remain live; cache capacity and qualification rules do not expand.
+Flood reservations insert only newly owned recalls under the original writer
+transaction. Linux compression affinity limits all child threads to one allowed
+logical CPU when supported, retaining nice priority, timeouts and validation.
+Offline timings are not production peak-load acceptance.
 
 ## 审核去重清理候选修复（尚未部署）
 

@@ -8,8 +8,8 @@ from unittest.mock import Mock
 import pytest
 import pytest_asyncio
 
-from astrbot.builtin_stars.wangshangliao_moderation.concurrency import AIRuntime
 from astrbot.core.event_bus import EventBus
+from astrbot.core.platform.sources.wangshangliao.business import BusinessClient
 from astrbot.core.platform.sources.wangshangliao.progression_store import (
     ProgressionStore,
 )
@@ -139,29 +139,24 @@ async def test_platform_failure_does_not_cancel_unrelated_events(
 
 
 @pytest.mark.asyncio
-async def test_saturated_wsl_customer_slots_leave_other_accounts_and_platforms_free(
+async def test_busy_wsl_directory_leaves_other_accounts_and_platforms_free(
     shared_bus,
 ):
     bus, submit = shared_bus
-    runtime = AIRuntime()
     release, saturated = asyncio.Event(), asyncio.Event()
     admitted = []
     bots = {
-        name: SimpleNamespace(
-            account=name,
-            config={"id": name, "_business_active": True, "_business_epoch": 1},
-        )
+        name: BusinessClient(SimpleNamespace(metadata=[0] * 9), Mock())
         for name in ("first", "second")
     }
 
     async def execute(event):
         if event.platform_name == "wangshangliao":
-            assert await runtime.customer(event)
-            admitted.append(event.unified_msg_origin)
-            if event.platform.account == "first":
-                if len(admitted) == 2:
+            async with event.platform.directory_gate:
+                admitted.append(event.unified_msg_origin)
+                if event.platform is bots["first"]:
                     saturated.set()
-                await release.wait()
+                    await release.wait()
 
     bus.pipeline_scheduler_mapping.update(
         dict.fromkeys(PLATFORMS, SimpleNamespace(execute=execute))
@@ -179,15 +174,16 @@ async def test_saturated_wsl_customer_slots_leave_other_accounts_and_platforms_f
     await asyncio.wait_for(
         asyncio.gather(*(event.processing_completion for event in probes)), 2
     )
-    assert first[2].unified_msg_origin not in admitted
+    assert len(admitted) == 2
+    assert probes[0].unified_msg_origin in admitted
     assert all(not event.processing_completion.done() for event in first)
     release.set()
     await asyncio.wait_for(
         asyncio.gather(*(event.processing_completion for event in first)), 2
     )
     await asyncio.sleep(0)
-    assert not runtime.sessions
-    assert all(semaphore._value == 2 for semaphore in runtime.customers.values())
+    assert len(admitted) == 4
+    assert all(not bot.directory_gate.locked() for bot in bots.values())
 
 
 @pytest.mark.asyncio

@@ -168,14 +168,15 @@ async def test_unsigned_ingress_archives_groups_and_retires_private_without_insp
         ]
         assert adapter.receive_health["decode_failures"] == 0
         assert adapter.receive_health["decoded_messages"] == 0
-        assert adapter.receive_health["plaintext_notices"] == (2 if notice else 0)
-        assert adapter.receive_health["unverified_messages"] == (0 if notice else 2)
+        # A duplicate is acknowledged but counted only on initial ingestion.
+        assert adapter.receive_health["plaintext_notices"] == int(notice)
+        assert adapter.receive_health["unverified_messages"] == int(not notice)
         assert not adapter.dispatch_wakeup.is_set()
         assert adapter._event_queue.empty()
         assert adapter.ledger.review_groups == set()
         observe.assert_not_called()
         label = str(format_id) if format_id <= 40 else "other"
-        assert adapter.get_stats()["receive_health"]["unverified_formats"] == {label: 2}
+        assert adapter.get_stats()["receive_health"]["unverified_formats"] == {label: 1}
     finally:
         await adapter.ledger.close()
 
@@ -263,8 +264,8 @@ async def test_unverified_archive_failure_never_acknowledges(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("format_id", [2, 6, 7, 8, 65536, -1])
-async def test_authenticated_nonchat_format_keeps_type_only_evidence(
+@pytest.mark.parametrize("format_id", [2, 6, 7, 8, 14, 65536, -1])
+async def test_authenticated_nontext_formats_never_dispatch_while_suspended(
     tmp_path, monkeypatch, format_id
 ):
     adapter = WangshangliaoAdapter(
@@ -315,13 +316,18 @@ async def test_authenticated_nonchat_format_keeps_type_only_evidence(
             "SELECT payload,state FROM inbox"
         ) as cursor:
             payload, state = await cursor.fetchone()
-        notice = format_id in {7, 8}
-        assert state == ("application_notice" if notice else "unsupported")
-        assert json.loads(payload) == {
-            "format": format_id if 0 <= format_id <= 65535 else -1,
-            "reason": "application_notice" if notice else "unsupported_format",
-        }
-        assert adapter.receive_health["unsupported_formats"] == int(not notice)
+        notice = format_id in {7, 8, 14}
+        if format_id == 2:
+            assert state == "business_suspended"
+            assert json.loads(payload)["kind"] == "voice"
+            assert json.loads(payload)["text"] == ""
+        else:
+            assert state == ("application_notice" if notice else "unsupported")
+            assert json.loads(payload) == {
+                "format": format_id if 0 <= format_id <= 65535 else -1,
+                "reason": "application_notice" if notice else "unsupported_format",
+            }
+        assert adapter.receive_health["unsupported_formats"] == int(state == "unsupported")
         assert adapter.receive_health["decoded_messages"] == 1
         assert not adapter.dispatch_wakeup.is_set()
         observe.assert_not_called()

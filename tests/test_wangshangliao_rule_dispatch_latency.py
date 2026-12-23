@@ -10,8 +10,47 @@ import pytest
 
 from tests.test_wangshangliao_content_fastlane import runtime_for
 from tests.test_wangshangliao_flood import fresh_bot, ingest
+from tests.test_wangshangliao_rule_handoff import bind_roster
 
 bot = fresh_bot
+
+
+@pytest.mark.asyncio
+async def test_admitted_rule_runs_while_the_inbox_scanner_waits(bot):
+    bot.config["moderation"].update(mute_keywords=["fixture-ad"], flood_enabled=False)
+    bind_roster(bot)
+    runtime = runtime_for(bot, slots=1)
+    dispatched, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def execute(key, adapter, mid, payload, epoch):
+        calls.append(mid)
+        dispatched.set()
+        await release.wait()
+
+    runtime.execute = execute
+    first = await ingest(bot, "100", "fixture-ad")
+    second = await ingest(bot, "101", "fixture-ad")
+    step = None
+    try:
+        assert await runtime.handoff(bot, "5", "100", first)
+        assert await runtime.handoff(bot, "5", "101", second)
+        async with bot.ledger.ingress_lock:
+            step = asyncio.create_task(runtime.step())
+            await asyncio.wait_for(dispatched.wait(), 0.25)
+            assert not step.done()
+            assert calls == ["100"]
+        await step
+        release.set()
+        await asyncio.gather(*runtime.workers.values())
+        await runtime.step()
+        await asyncio.gather(*runtime.workers.values())
+        assert calls == ["100", "101"]
+    finally:
+        release.set()
+        if step is not None:
+            await asyncio.gather(step, return_exceptions=True)
+        await runtime.close()
 
 
 @pytest.mark.asyncio

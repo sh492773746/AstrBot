@@ -28,9 +28,54 @@ from astrbot.core.platform.sources.wangshangliao.business import (
     Deployment,
 )
 from astrbot.core.platform.sources.wangshangliao.event import mentioned
-from astrbot.core.platform.sources.wangshangliao.nim import NimClient
+from astrbot.core.platform.sources.wangshangliao.nim import NimClient, messages
 from astrbot.core.platform.sources.wangshangliao.registration import RegistrationManager
 from astrbot.core.platform.sources.wangshangliao.storage import Ledger, Vault
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected"), [(1009, "nim_frame_too_large"), (1006, "nim_socket_error")]
+)
+async def test_socket_error_fails_pending_sync_without_logging_payload(code, expected):
+    async def packets():
+        yield SimpleNamespace(
+            type=aiohttp.WSMsgType.ERROR,
+            data=SimpleNamespace(code=code, message="private details"),
+        )
+
+    client = NimClient(None)
+    client.socket = packets()
+    waiter = asyncio.get_running_loop().create_future()
+    client.pending[(5, 1, 1)] = waiter
+    await client.receive()
+    assert client.closed.is_set()
+    with pytest.raises(wire.ProtocolError) as exc:
+        await waiter
+    assert str(exc.value) == expected
+
+
+@pytest.mark.parametrize("route", [(4, 4), (4, 9), (8, 4)])
+def test_large_sync_batch_keeps_order_and_per_message_limits(route):
+    records = [
+        wire.properties(
+            [(0, b"1"), (1, b"team"), (2, b"sender"), (7, b"123"),
+             (8, b"100"), (9, b"x" * 560000), (12, mid)]
+        )
+        for mid in (b"57", b"58")
+    ]
+    body = wire.varint(len(records)) + b"".join(records)
+    assert len(body) > wire.LIMIT
+    rows, boundary = messages(wire.read_packet(wire.packet(*route, 1, body)))
+    assert [row[12] for row in rows] == ["57", "58"] and boundary is None
+    oversized = wire.varint(1) + wire.varint(1) + wire.varint(9)
+    oversized += wire.varint(wire.LIMIT) + bytes(wire.LIMIT)
+    with pytest.raises(wire.ProtocolError, match="property_limit"):
+        messages(wire.read_packet(wire.packet(*route, 1, oversized)))
+    with pytest.raises(wire.ProtocolError, match="frame_limit"):
+        wire.read_packet(wire.packet(8, 3, 1, body))
+    with pytest.raises(wire.ProtocolError, match="frame_limit"):
+        wire.read_packet(wire.packet(*route, 1, bytes(wire.NIM_BATCH_LIMIT)))
 
 
 @pytest.fixture(autouse=True)
@@ -668,15 +713,16 @@ async def test_ingest_decodes_authenticated_body_only_once(
     ("format_id", "kind"),
     [
         (1, "image"),
+        (2, "voice"),
         (3, "video"),
         (9, "forward"),
         (39, "game"),
-        (2, None),
         (6, None),
         (13, None),
+        (14, None),
     ],
 )
-async def test_native_images_enter_group_flood_ingress_only_with_trusted_identity(
+async def test_native_media_enters_group_flood_ingress_only_with_trusted_identity(
     tmp_path, deployment, monkeypatch, private, spoof, format_id, kind
 ):
     from astrbot.builtin_stars.wangshangliao_moderation import feature_image
@@ -711,6 +757,8 @@ async def test_native_images_enter_group_flood_ingress_only_with_trusted_identit
             "size": 1000,
         },
     )
+    if format_id in (2, 14):
+        message.content.data = "opaque-content-must-not-be-copied"
     outer = {
         0: "0" if private else "1",
         1: "self-nim" if private else "1005",
@@ -738,6 +786,7 @@ async def test_native_images_enter_group_flood_ingress_only_with_trusted_identit
             decode.assert_called_once_with(bytes(32), outer[10])
             assert len(rows) == 1
             state, encoded = rows[0]
+            assert "opaque-content-must-not-be-copied" not in encoded
             if not spoof and kind:
                 payload = json.loads(encoded)
                 assert state == "pending"
@@ -753,8 +802,16 @@ async def test_native_images_enter_group_flood_ingress_only_with_trusted_identit
                         "size": 1000,
                     }
                 observer.assert_called_once()
+            elif not spoof and format_id == 14:
+                assert state == "application_notice"
+                assert json.loads(encoded) == {
+                    "format": 14,
+                    "reason": "application_notice",
+                }
+                assert adapter.receive_health["unsupported_formats"] == 0
+                observer.assert_not_called()
             else:
-                assert state != "pending"
+                assert state == ("rejected_identity" if spoof else "unsupported")
                 observer.assert_not_called()
         adapter.nim.acknowledge.assert_awaited_once_with(int(outer[0]), "55")
     finally:
@@ -1525,6 +1582,74 @@ async def test_real_eventbus_waits_for_model_and_suppresses_ordinary_reply(
         dispatcher.cancel()
         await asyncio.gather(worker, dispatcher, return_exceptions=True)
         await adapter.ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_timeout_is_diagnosed_without_response_text(monkeypatch):
+    from astrbot.core.platform.sources.wangshangliao import adapter as module
+
+    monkeypatch.setattr(module.asyncio, "sleep", AsyncMock())
+    native = SimpleNamespace(
+        stopping=asyncio.Event(),
+        diagnostics=Mock(),
+        nim=SimpleNamespace(
+            closed=asyncio.Event(),
+            heartbeat=AsyncMock(side_effect=TimeoutError("private details")),
+            close=AsyncMock(),
+        ),
+    )
+    await WangshangliaoAdapter.keep_alive(native)
+    native.nim.close.assert_awaited_once()
+    native.diagnostics.emit.assert_called_once_with(
+        "connection",
+        "heartbeat_failed",
+        failed=True,
+        action="stream",
+        error="transport_timeout",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["client_check_failed", "client_upgrade_required"])
+async def test_client_refusal_stops_once_with_phase_and_provider_code(
+    tmp_path, monkeypatch, deployment, reason
+):
+    from astrbot.core.platform.sources.wangshangliao import adapter as module
+    from astrbot.core.platform.sources.wangshangliao import storage
+
+    monkeypatch.setattr(module, "instance_dir", lambda _: tmp_path)
+    monkeypatch.setattr(storage, "instance_dir", lambda _: tmp_path)
+    monkeypatch.setattr(module.Deployment, "load", lambda: deployment)
+    monkeypatch.setattr(BusinessClient, "restore", Mock())
+    refresh = AsyncMock(side_effect=BusinessError(reason, 1200))
+    monkeypatch.setattr(BusinessClient, "refresh_nim_token", refresh)
+    native = WangshangliaoAdapter(
+        {"id": "fixture", "account_id": "12", "enabled_groups": []},
+        {},
+        asyncio.Queue(),
+    )
+    native.vault.load = Mock(
+        return_value={"business": {"uid": 12}, "nim_id": "self", "nim_token": "stale"}
+    )
+    native.vault.save = Mock()
+    native.diagnostics.emit = Mock()
+    native.load_groups = AsyncMock()
+    await asyncio.wait_for(native.run(), 3)
+    refresh.assert_awaited_once()
+    native.vault.save.assert_not_called()
+    native.load_groups.assert_not_awaited()
+    assert native.connection_state == "error"
+    assert native.current_error == reason
+    assert native.next_retry_at is None
+    native.diagnostics.emit.assert_any_call(
+        "connection",
+        "error",
+        failed=True,
+        terminal=True,
+        error=reason,
+        action="im_token",
+        provider_code=1200,
+    )
 
 
 @pytest.mark.asyncio
@@ -2499,7 +2624,6 @@ async def test_reply_and_proactive_settings_survive_save_reload(tmp_path, monkey
         expected = {
             **setting,
             "proactive_send": {"enabled": enabled, "targets": []},
-            "ai_routes": {"groups": {}},
         }
         assert fresh.get_bot("persist")["bot"] == expected
         assert "reply_private" not in expected

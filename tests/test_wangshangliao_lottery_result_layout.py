@@ -8,6 +8,7 @@ import pytest
 
 from astrbot.builtin_stars.wangshangliao_moderation.activities import GroupActivities
 from astrbot.builtin_stars.wangshangliao_moderation.activity_store import database
+from astrbot.builtin_stars.wangshangliao_moderation.lottery_claims import award
 from tests.test_wangshangliao_activities import configure, event, latest
 from tests.test_wangshangliao_activities import setup as setup
 
@@ -40,6 +41,27 @@ def frozen_round(**changes):
     }
 
 
+def test_declared_credit_follows_frozen_tier_in_results_and_claims():
+    row = frozen_round(
+        remarks="18档为南宫彩金，其余为现金红包。领取时请核对。",
+        prize_tiers=json.dumps([{"amount": 1800, "count": 40}, {"amount": 2800, "count": 8}]),
+        capacity=48,
+    )
+    winner = {"uid": "3", "peer": "93", "name": "小明", "amount": 1800}
+    cash = {"uid": "4", "peer": "94", "name": "小红", "amount": 2800}
+    text, mentions = GroupActivities().result_text(row, [winner, cash])
+    assert "18元彩金 × 40" in text and "@小明 获得奖品：18元彩金" in text
+    assert "28元现金红包 × 8" in text and "@小红 获得奖品：28元现金红包" in text
+    assert "18元现金" not in text and len(mentions) == 2
+    assert award(row, winner) == "18元彩金"
+    assert award(row, cash) == "28元"
+    assert award(row, {**winner, "bonus_amount": 100}) == "18元彩金＋额外奖励1元"
+    for change in ({"remarks": "普通现金奖"}, {"packet_mode": "lucky"}, {"prize_tiers": "[]"}):
+        ordinary = {**row, **change}
+        assert "@小明 获得奖品：18元现金红包" in GroupActivities().result_text(ordinary, [winner])[0]
+        assert award(ordinary, winner) == "18元"
+
+
 def test_result_layout_contains_frozen_terms_and_names_in_screenshot_order():
     row = frozen_round()
     winners = [
@@ -67,9 +89,8 @@ def test_result_layout_contains_frozen_terms_and_names_in_screenshot_order():
         "@小明 获得奖品：88元现金红包",
     ]
     assert text.startswith("\n".join(expected) + "\n")
-    assert "活动备注：\n领奖时请保留活动头像" in text
-    assert "联系 活动管理员 领取奖品。" in text
-    assert "以上红包均待发放" in text
+    assert "领奖时请保留活动头像" in text
+    assert "领奖请联系活动管理员。核对后发放。" in text
     assert "UID" not in text and "抽奖创建者" not in text
     for identity in ("32146264", "36190414", "9032146264", "9036190414", "31846829"):
         assert identity not in text
@@ -119,6 +140,7 @@ def test_scheduled_start_does_not_shift_after_deadline_extension():
 @pytest.mark.asyncio
 async def test_draw_publishes_once_and_history_reuses_frozen_layout(setup):
     service, adapter, _, _, now, _ = setup
+    adapter.execute_action = AsyncMock()
     caller = await configure(setup, capacity=3)
     with database(adapter) as db:
         db.execute(
@@ -143,7 +165,7 @@ async def test_draw_publishes_once_and_history_reuses_frozen_layout(setup):
     assert text.startswith("本期福利\n活动类型：关键词抽奖（分档拼手气）")
     assert "参与关键词：一起参加" in text and "本期参与要求" in text
     assert "下期" not in text and "50元现金红包 × 1" in text
-    assert "退回（未支出）" in text and "待发放" in text
+    assert "剩余" in text and "待发放" in text
     assert sent.kwargs["auto_recall"] is False and sent.kwargs["proactive"] is True
     adapter.get_moderation_members = AsyncMock(
         side_effect=AssertionError("Result display must not query a member directory")
@@ -151,3 +173,4 @@ async def test_draw_publishes_once_and_history_reuses_frozen_layout(setup):
     assert await service.command(caller, "5", "中奖名单", "") == text
     await service.tick(adapter)
     assert latest(adapter) == row and adapter.send_reply_text.await_count == 2
+    adapter.execute_action.assert_not_awaited()

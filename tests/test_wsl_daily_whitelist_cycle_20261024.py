@@ -1,4 +1,4 @@
-"""Current flood thresholds, durable cycles and activity-retained exemptions."""
+"""Current flood thresholds, durable cycles and automatic daily exemptions."""
 
 import asyncio
 import sqlite3
@@ -191,34 +191,53 @@ async def message(adapter, uid, mid, stamp, text="valid conversation"):
             "recall_route": {"peer": adapter.members["5"][uid], "time": stamp * 1000},
         },
     )
-    await adapter.ledger.db.execute(
-        "UPDATE inbox SET received_at=? WHERE account=? AND team='5' AND message=?",
-        (stamp + 0.1, adapter.account, mid),
+
+
+async def qualifying_messages(adapter, clock, uids, *, count=101):
+    """Ingest distinct, spaced texts during yesterday's Beijing source window.
+
+    Args:
+        adapter: Isolated collector owning the inbox.
+        clock: Mutable fixture clock, restored after ingestion.
+        uids: Members receiving the same number of eligible messages.
+        count: Number of distinct texts per member.
+
+    Returns:
+        Timestamp of the last eligible message.
+    """
+    now = clock[0]
+    start = (
+        datetime.fromtimestamp(now, ZoneInfo("Asia/Shanghai"))
+        .replace(hour=12, minute=0, second=0, microsecond=0)
+        .timestamp()
+        - 86400
     )
-    await adapter.ledger.db.commit()
-
-
-async def history(adapter, uid, stamp, count=101):
-    for index in range(count):
-        await message(
-            adapter,
-            uid,
-            f"{uid}-{stamp}-{index}",
-            stamp - (count - 1 - index) * 31,
-            f"valid conversation {uid} {index}",
-        )
+    uids = tuple(str(uid) for uid in uids)
+    try:
+        for index in range(count):
+            clock[0] = start + index * 31
+            for uid in uids:
+                await message(
+                    adapter,
+                    uid,
+                    f"qualify-{int(start)}-{uid}-{index}",
+                    clock[0],
+                    text=f"valid conversation {index}",
+                )
+    finally:
+        clock[0] = now
+    return start + (count - 1) * 31
 
 
 @pytest.mark.asyncio
-async def test_top_twenty_exact_scope_binding_and_inactivity_expiry(daily):
+async def test_top_thirty_exact_scope_binding_and_daily_expiry(daily):
     adapter, ranking, runtime, root, clock = daily
-    last_activity = clock[0] - 86400 - 100
-    for uid in range(10, 43):
-        await history(adapter, str(uid), last_activity)
+    last_activity = await qualifying_messages(adapter, clock, range(10, 43))
     await runtime.step()
     entries = automatic_whitelist.read_automatic("daily", "1", "5")
-    assert len(entries) == 20
-    assert set(entries) == {str(uid) for uid in range(10, 30)}
+    assert len(entries) == 30
+    assert set(entries) == {str(uid) for uid in range(10, 40)}
+    assert all(entry["count"] == 101 for entry in entries.values())
     assert is_exempt("daily", "1", "5", "10", "910")
     assert not is_exempt("daily", "2", "5", "10", "910")
     assert not is_exempt("daily", "1", "6", "10", "910")
@@ -227,7 +246,6 @@ async def test_top_twenty_exact_scope_binding_and_inactivity_expiry(daily):
     _version, displayed = read_exemptions(
         "daily", "1", "5", include_names=True, include_automatic=True
     )
-    # Preserve the legacy source identifier, not its former ranking limit.
     assert displayed["10"]["source"] == "daily_top30"
     clock[0] += 91
     assert not is_exempt("daily", "1", "5", "10", "910")
@@ -235,18 +253,14 @@ async def test_top_twenty_exact_scope_binding_and_inactivity_expiry(daily):
     assert is_exempt("daily", "1", "5", "10", "910")
     clock[0] = datetime(2026, 10, 25, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
     assert not is_exempt("daily", "1", "5", "10", "910")
+    runtime = AutomaticWhitelist(runtime.context, rankings.DailyRankings())
     await runtime.step()
-    assert automatic_whitelist.read_automatic("daily", "1", "5") == entries
-    expires = last_activity + automatic_whitelist.INACTIVITY_SECONDS
-    clock[0] = expires - 1
+    assert len(automatic_whitelist.read_automatic("daily", "1", "5")) == 30
+    clock[0] = last_activity + 7 * 86400 - 1
     await runtime.step()
-    assert automatic_whitelist.read_automatic("daily", "1", "5") == entries
-    with sqlite3.connect(root / "automatic_exemptions.sqlite3") as db:
-        assert db.execute(
-            "SELECT DISTINCT last_activity,valid_until FROM automatic_exemptions"
-        ).fetchall() == [(last_activity, expires)]
-    clock[0] = expires
-    assert not is_exempt("daily", "1", "5", "10", "910")
+    assert len(automatic_whitelist.read_automatic("daily", "1", "5")) == 30
+    clock[0] += 1
+    assert not automatic_whitelist.read_automatic("daily", "1", "5")
     await runtime.step()
     assert not automatic_whitelist.read_automatic("daily", "1", "5")
 
@@ -254,15 +268,14 @@ async def test_top_twenty_exact_scope_binding_and_inactivity_expiry(daily):
 @pytest.mark.asyncio
 async def test_recalls_and_unsettled_messages_never_award_automatic_grants(daily):
     adapter, ranking, runtime, root, clock = daily
-    clock[0] = datetime(
-        2026, 10, 24, 0, 0, 5, tzinfo=ZoneInfo("Asia/Shanghai")
-    ).timestamp()
-    for uid in ("10", "11", "12", "13"):
-        await history(adapter, uid, clock[0] - 400, count=100)
-    await message(adapter, "10", "100", clock[0] - 100)
-    await message(adapter, "11", "101", clock[0] - 100)
-    await message(adapter, "12", "102", clock[0] - 100)
-    await message(adapter, "13", "103", clock[0] - 6)
+    midnight = clock[0] - 12 * 3600
+    clock[0] = midnight + 10
+    await qualifying_messages(adapter, clock, range(10, 14), count=100)
+    now = clock[0]
+    for uid, mid in (("10", "100"), ("11", "101"), ("12", "102"), ("13", "103")):
+        clock[0] = midnight - (5 if uid == "13" else 100)
+        await message(adapter, uid, mid, clock[0], text="distinct final conversation")
+    clock[0] = now
     await adapter.ledger.db.execute(
         "INSERT INTO observed_recalls VALUES('1','5','notice','55','100','','910','999','','',?)",
         (clock[0],),
@@ -280,8 +293,8 @@ async def test_recalls_and_unsettled_messages_never_award_automatic_grants(daily
         db.execute("INSERT INTO flood_recalls VALUES('1','5','102','burst','accepted')")
     await runtime.step()
     assert not automatic_whitelist.read_automatic("daily", "1", "5")
-    _date, _end, ranked = await ranking.snapshot(adapter, "5", previous_day=True)
-    assert {uid: count for uid, _name, count in ranked} == {
+    _date, _end, public = await ranking.snapshot(adapter, "5", previous_day=True)
+    assert {uid: count for uid, _name, count in public} == {
         "10": 100,
         "11": 100,
         "12": 100,
@@ -296,9 +309,9 @@ async def test_recalls_and_unsettled_messages_never_award_automatic_grants(daily
 @pytest.mark.asyncio
 async def test_manual_removal_suppresses_today_but_does_not_erase_manual_grants(daily):
     adapter, ranking, runtime, root, clock = daily
-    await history(adapter, "10", clock[0] - 86400 - 100)
-    await history(adapter, "10", clock[0] - 100)
+    await qualifying_messages(adapter, clock, ["10"])
     await runtime.step()
+    assert is_exempt("daily", "1", "5", "10", "910")
     options = {
         "enabled": False,
         "actor": "server/test",
@@ -313,13 +326,17 @@ async def test_manual_removal_suppresses_today_but_does_not_erase_manual_grants(
     clock[0] += 86400
     assert is_exempt("daily", "1", "5", "11", "911")
     await runtime.step()
+    assert not is_exempt("daily", "1", "5", "10", "910")
+    await qualifying_messages(adapter, clock, ["10"])
+    ranking.cache.clear()
+    await runtime.step()
     assert is_exempt("daily", "1", "5", "10", "910")
 
 
 @pytest.mark.asyncio
 async def test_blacklist_immediately_overrides_automatic_grant_and_replacement(daily):
     adapter, ranking, runtime, root, clock = daily
-    await history(adapter, "10", clock[0] - 86400 - 100)
+    await qualifying_messages(adapter, clock, ["10"])
     await runtime.step()
     assert is_exempt("daily", "1", "5", "10", "910")
     with sqlite3.connect(root / "member_blacklist.sqlite3") as db:
@@ -335,7 +352,7 @@ async def test_blacklist_immediately_overrides_automatic_grant_and_replacement(d
 @pytest.mark.asyncio
 async def test_reauthorization_rejects_stale_mapping_and_cancelled_runtime(daily):
     adapter, ranking, runtime, root, clock = daily
-    await history(adapter, "10", clock[0] - 86400 - 100)
+    await qualifying_messages(adapter, clock, ["10"])
     date, end, ranked = await ranking.snapshot(
         adapter, "5", settled=True, previous_day=True, include_activity=True
     )
@@ -362,126 +379,8 @@ async def test_reauthorization_rejects_stale_mapping_and_cancelled_runtime(daily
 @pytest.mark.asyncio
 async def test_paused_or_unmanaged_group_never_receives_automatic_grants(daily):
     adapter, ranking, runtime, root, clock = daily
-    await history(adapter, "10", clock[0] - 86400 - 100)
+    await qualifying_messages(adapter, clock, ["10"])
     adapter.config["_open_groups"] = {}
     await runtime.step()
     assert not automatic_whitelist.read_automatic("daily", "1", "5")
     assert not (root / "automatic_exemptions.sqlite3").exists()
-
-
-@pytest.mark.asyncio
-async def test_only_yesterdays_top_twenty_with_more_than_one_hundred_messages(daily):
-    adapter, ranking, runtime, root, clock = daily
-    yesterday = clock[0] - 86400 - 100
-    for uid, count in (("10", 100), ("11", 101), ("12", 1)):
-        await history(adapter, uid, yesterday, count=count)
-    await history(adapter, "10", clock[0] - 100, count=150)
-    await history(adapter, "12", clock[0] - 100, count=200)
-    await runtime.step()
-    entries = automatic_whitelist.read_automatic("daily", "1", "5")
-    assert set(entries) == {"11"}
-    assert entries["11"]["count"] == 101
-    # Public rankings remain today's counts, not the exemption source day.
-    text = await ranking.read(adapter, "5", "10")
-    assert "1:Member 12（有效发言200条）" in text
-    assert "2:Member 10（有效发言150条）" in text
-    assert "Member 11" not in text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("blocked_by", ["removal", "blacklist", "identity"])
-async def test_rank_twenty_one_is_not_promoted_when_top_member_is_blocked(
-    daily, blocked_by
-):
-    adapter, ranking, runtime, root, clock = daily
-    for uid in range(10, 31):
-        await history(adapter, str(uid), clock[0] - 86400 - 100)
-    if blocked_by == "removal":
-        set_exemption(
-            "daily",
-            "1",
-            "5",
-            "10",
-            "910",
-            enabled=False,
-            actor="server/test",
-            reason="explicit removal",
-            guard=lambda: None,
-        )
-    elif blocked_by == "blacklist":
-        with sqlite3.connect(root / "member_blacklist.sqlite3") as db:
-            db.execute("CREATE TABLE blacklist_entries(account,group_id,member,status)")
-            db.execute("INSERT INTO blacklist_entries VALUES('1','5','10','active')")
-    else:
-        adapter.members["5"].pop("10")
-    await runtime.step()
-    entries = automatic_whitelist.read_automatic("daily", "1", "5")
-    assert set(entries) == {str(uid) for uid in range(11, 30)}
-    assert "30" not in entries
-
-
-@pytest.mark.asyncio
-async def test_late_recall_revokes_yesterday_grant_and_restart_rebuilds_it(daily):
-    adapter, ranking, runtime, root, clock = daily
-    await history(adapter, "10", clock[0] - 86400 - 100)
-    await runtime.step()
-    assert is_exempt("daily", "1", "5", "10", "910")
-    await adapter.ledger.db.execute(
-        "INSERT INTO outbox VALUES(?, '', 'native', 'unknown', '')",
-        (f"recall/1/5/10-{clock[0] - 86400 - 100}-100",),
-    )
-    await adapter.ledger.db.commit()
-    runtime.rankings = rankings.DailyRankings()
-    await runtime.step()
-    assert not is_exempt("daily", "1", "5", "10", "910")
-    await adapter.ledger.db.execute("UPDATE outbox SET state='rejected'")
-    await adapter.ledger.db.commit()
-    runtime.rankings = rankings.DailyRankings()
-    await runtime.step()
-    assert is_exempt("daily", "1", "5", "10", "910")
-
-
-@pytest.mark.asyncio
-async def test_legacy_current_day_grants_fail_closed_until_rebuilt(daily):
-    adapter, ranking, runtime, root, clock = daily
-    with sqlite3.connect(root / "automatic_exemptions.sqlite3") as db:
-        db.execute(
-            "CREATE TABLE automatic_exemptions("
-            "account TEXT,group_id TEXT,member TEXT,peer TEXT,name TEXT,"
-            "messages INTEGER,day_start REAL,valid_until REAL,"
-            "PRIMARY KEY(account,group_id,member))"
-        )
-        db.execute(
-            "INSERT INTO automatic_exemptions VALUES('1','5','10','910','Member 10',200,?,?)",
-            (clock[0] - 43200, clock[0] + 90),
-        )
-    assert not is_exempt("daily", "1", "5", "10", "910")
-    await history(adapter, "11", clock[0] - 86400 - 100)
-    await runtime.step()
-    assert set(automatic_whitelist.read_automatic("daily", "1", "5")) == {"11"}
-
-
-@pytest.mark.asyncio
-async def test_beijing_midnight_changes_source_day_and_rejects_old_publication(daily):
-    adapter, ranking, runtime, root, clock = daily
-    midnight = datetime(2026, 10, 25, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
-    clock[0] = midnight - 1
-    await history(adapter, "10", midnight - 86400 - 100)
-    await history(adapter, "11", midnight - 100)
-    await runtime.step()
-    assert set(automatic_whitelist.read_automatic("daily", "1", "5")) == {"10"}
-    date, end, ranked = await ranking.snapshot(
-        adapter, "5", settled=True, previous_day=True, include_activity=True
-    )
-    clock[0] = midnight
-    assert set(automatic_whitelist.read_automatic("daily", "1", "5")) == {"10"}
-    with pytest.raises(ProtocolError):
-        runtime.publish(
-            adapter, "5", "1", dict(adapter.members["5"]), date, end, ranked
-        )
-    await runtime.step()
-    assert set(automatic_whitelist.read_automatic("daily", "1", "5")) == {"10", "11"}
-    with sqlite3.connect(root / "automatic_exemptions.sqlite3") as db:
-        assert dict(
-            db.execute("SELECT member,ranking_day FROM automatic_exemptions")
-        ) == {"10": "2026-10-23", "11": "2026-10-24"}

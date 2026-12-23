@@ -24,8 +24,6 @@ Use docs-index.json for published links. Cite the repository source path and ori
 - [旺商聊 AI 阅读与主题索引](wangshangliao-ai-index.md): zh; index, architecture, permissions, operations, testing; source=docs/wangshangliao-ai-index.md
 - [组件治理与旺商聊试点](wangshangliao-component-runtime.md): zh; components, lifecycle, batches; source=docs/zh/platform/wangshangliao-component-runtime.md
 - [Component governance and pilot](wangshangliao-component-runtime-en.md): en; components, lifecycle, batches; source=docs/en/platform/wangshangliao-component-runtime.md
-- [规则与AI分权](wangshangliao-rules-ai.md): zh; rules, ai, permissions, whitelist, pc28; source=docs/zh/platform/wangshangliao-rules-ai.md
-- [Rules and AI ownership](wangshangliao-rules-ai-en.md): en; rules, ai, permissions, whitelist, pc28; source=docs/en/platform/wangshangliao-rules-ai.md
 - [旺商聊文档目录](wangshangliao-index.md): zh; index; source=docs/wangshangliao.md
 - [旺商聊接入器](wangshangliao.md): zh; adapter, login, transport, configuration; source=docs/zh/platform/wangshangliao.md
 - [Wangshangliao adapter](wangshangliao-en.md): en; adapter, login, transport, configuration; source=docs/en/platform/wangshangliao.md
@@ -61,6 +59,8 @@ Use docs-index.json for published links. Cite the repository source path and ori
 
 ## history
 
+- [历史规则与AI分权](wangshangliao-rules-ai.md): zh; rules, permissions; source=docs/zh/platform/wangshangliao-rules-ai.md
+- [Former rules and AI ownership](wangshangliao-rules-ai-en.md): en; rules, permissions; source=docs/en/platform/wangshangliao-rules-ai.md
 - [旺商聊私信我的邀请](wangshangliao-private-invitations-20261011.md): zh; invitations, friends; source=docs/wangshangliao-private-invitations-20261011.md
 - [旺商聊架构收敛](wangshangliao-refactor.md): zh; architecture, refactor; source=docs/zh/platform/wangshangliao-refactor.md
 - [Wangshangliao refactor progress](wangshangliao-refactor-en.md): en; architecture, refactor; source=docs/en/platform/wangshangliao-refactor.md
@@ -80,5 +80,3 @@ Use docs-index.json for published links. Cite the repository source path and ori
 - [旺商聊历史规则分析](wangshangliao-review-history.md): zh; rules, moderation; source=docs/wangshangliao-moderation-review-20260922.md
 
 ## example
-
-- [小满热群人格](wangshangliao-xiaoman-persona.md): zh; persona, ai; source=astrbot/builtin_stars/wangshangliao_moderation/assets/xiaoman-group-persona.md

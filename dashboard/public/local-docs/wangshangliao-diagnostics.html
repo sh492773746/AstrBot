@@ -101,6 +101,8 @@ AstrBot侧前缀为<code>Cashier standalone</code>。旧公共<code>control.sock
 直接当成已验证的群管命令。<code>/api/platform/stats</code>的<code>receive_health</code>现区分：</p>
 <ul>
 <li><code>decoded_messages</code>：通过应用层认证及路由校验的消息。</li>
+<li><code>team_notices</code>：识别出的传输类型5的非邀请群通知，按<code>application_notice</code>归档。
+只记录类型、子类型和分类原因，不据此处罚。未知子类型仍计入<code>unsupported_transport_messages</code>。</li>
 <li><code>plaintext_notices</code>：由已知群的真实传输路由归档、格式为7／8的明文群通知／公告。
 收件状态为<code>plaintext_notice</code>，只保留未验证的格式号及原因，不保存正文、昵称或声称的身份。</li>
 <li><code>unverified_messages</code>：其他可解析的无认证明文，状态为<code>unverified_message</code>，
@@ -108,6 +110,12 @@ AstrBot侧前缀为<code>Cashier standalone</code>。旧公共<code>control.sock
 <li><code>unverified_formats</code>：有界格式计数，未知大格式号统一计入<code>other</code>，不能作为权限依据。</li>
 <li><code>decode_failures</code>：损坏封包、认证失败等真正解码失败；不与上述两类重复累计。</li>
 </ul>
+<p>禁言延迟分看<code>business_lock_wait</code>（请求排队）、<code>mute_authorization</code>（提交前核权，包含其嵌套查询）
+和<code>mute_http</code>（已提交的禁言请求），不要把重叠指标相加。禁言路径的查询和锁等待共享8秒预算，
+单次目录请求和锁等待各最多4秒，禁言名单读取最多3秒。同群目录暂时超时后退避1至4秒，不用旧角色放行。
+已提交禁言仍按原回执超时处理，结果未知不重试。定时图片传输不占用群管请求锁。
+图片审核下载遇到临时连接错误或无退避指示的502、503、504时，在原5秒预算内最多再试一次；
+<code>media_download_retries</code>记录额外尝试，权限变化、限流、证书异常或超限不重试。</p>
 <p>已认证但不支持的群消息也记录有界<code>format</code>和<code>reason</code>，不再保存无解释的空对象。
 已认证7／8格式仅归档为<code>application_notice</code>。这些应用层提示均不等于可信入群事件，
 不会替代原生成员通知、触发黑名单重入处罚或变更名单／财务。

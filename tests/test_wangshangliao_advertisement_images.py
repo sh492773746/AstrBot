@@ -16,7 +16,10 @@ import pytest
 from PIL import Image
 from pydantic import ValidationError
 
-from astrbot.builtin_stars.wangshangliao_moderation import advertisement_media
+from astrbot.builtin_stars.wangshangliao_moderation import (
+    advertisement_media,
+    rule_replies,
+)
 from astrbot.builtin_stars.wangshangliao_moderation.native_guide_upload import (
     VerifiedGuideAsset,
 )
@@ -28,12 +31,12 @@ from astrbot.builtin_stars.wangshangliao_moderation.rule_replies import (
 )
 from astrbot.core.platform.sources.wangshangliao import wire
 from astrbot.core.platform.sources.wangshangliao.storage import Ledger
+from tests.fixtures.wsl_retired_event import chat_event
+from tests.fixtures.wsl_tenant import tenant
 from tests.test_wangshangliao_business_rules import rules as rules
 from tests.test_wangshangliao_business_rules import save_rules
 from tests.test_wangshangliao_first_use import decode_image
-from tests.test_wangshangliao_group_ai import tenant
 from tests.test_wangshangliao_open_rpc_guards import rpc_scope as rpc_scope
-from tests.test_wangshangliao_public_hardening import chat_event
 from tests.test_wangshangliao_test_witness_revocation import witness as witness
 
 
@@ -403,7 +406,7 @@ async def test_image_failure_stops_text_without_advancing_or_replaying(
         ("accepted", "exception"),
     ],
 )
-async def test_image_precedes_text_and_partial_delivery_pauses_the_schedule(
+async def test_image_precedes_text_and_only_uncertain_delivery_pauses_the_schedule(
     rules, monkeypatch, image_result, text_result
 ):
     images = [upload(rules), upload(rules, "blue")]
@@ -453,12 +456,144 @@ async def test_image_precedes_text_and_partial_delivery_pauses_the_schedule(
             0
         ] == int(expected in {"accepted", "verified"})
         assert db.execute("SELECT blocked FROM business_ad_cursors").fetchone()[0] == (
-            ""
-            if expected in {"accepted", "verified"}
-            else "partial_delivery"
-            if expected == "partial"
-            else "delivery_unknown"
+            "delivery_unknown" if expected == "unknown" else ""
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text_receipts", "failure", "expected"),
+    [
+        ([], "exception", ("partial", "advertisement_text_not_sent", "")),
+        (
+            [("", "rejected", ""), ("/part/0", "rejected", "")],
+            "rejected",
+            ("partial", "advertisement_text_not_sent", ""),
+        ),
+        (
+            [("", "rejected", ""), ("/part/0", "accepted", "202")],
+            "rejected",
+            ("partial", "advertisement_text_partial", "partial_delivery"),
+        ),
+        (
+            [("", "unknown", ""), ("/part/0", "accepted", "202")],
+            "exception",
+            ("unknown", "advertisement_delivery_unknown", "delivery_unknown"),
+        ),
+        (
+            [("/part/0", "sending", "")],
+            "exception",
+            ("unknown", "advertisement_delivery_unknown", "delivery_unknown"),
+        ),
+        (
+            [("/part/0", "accepted", "")],
+            "exception",
+            ("unknown", "advertisement_delivery_unknown", "delivery_unknown"),
+        ),
+        (
+            [("", "accepted", "202"), ("/part/0", "accepted", "202")],
+            "exception",
+            ("accepted", "", ""),
+        ),
+        (
+            [],
+            "ledger_unavailable",
+            ("unknown", "advertisement_receipt_unavailable", "delivery_unknown"),
+        ),
+        ([], "revoked", ("partial", "advertisement_text_not_sent", "")),
+        ([], "cancelled", ("partial", "advertisement_text_not_sent", "")),
+    ],
+)
+async def test_interrupted_caption_does_not_replay_the_old_slot(
+    rules, monkeypatch, tmp_path, text_receipts, failure, expected
+):
+    image = upload(rules)
+    save_rules(rules, configuration([image], text="Offline caption"))
+    planned = time.time() - 1
+    rules.started = planned - 60
+    now = [planned + 1]
+    monkeypatch.setattr(rule_replies, "time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(rule_replies, "IMAGE_TEXT_GAP_SECONDS", 0)
+    revoked = False
+
+    def guard(*args, **kwargs):
+        if revoked:
+            raise OpenError("business_rules_inactive")
+
+    monkeypatch.setattr(rules, "send_guard", guard)
+    with rules.store.connect(write=True) as db:
+        db.execute("UPDATE business_ad_cursors SET next_at=?", (planned,))
+    cursor = {"account": "99", "group_id": "5", "rule_id": "a", "next_at": planned}
+    operation = f"advertisement/99/5/a/{int(planned)}"
+    ledger = Ledger(tmp_path / "native.sqlite3")
+    await ledger.open()
+
+    async def send_image(*args, **kwargs):
+        nonlocal revoked
+        revoked = failure == "revoked"
+        if failure == "ledger_unavailable":
+            await ledger.close()
+        return "accepted"
+
+    async def send_text(*args, **kwargs):
+        kwargs["authorize"]()
+        if failure == "cancelled":
+            raise asyncio.CancelledError
+        if failure == "rejected":
+            return "rejected"
+        raise wire.ProtocolError("text_delivery_unknown")
+
+    rules.media.send = AsyncMock(side_effect=send_image)
+    adapter = SimpleNamespace(
+        ledger=ledger, send_reply_text=AsyncMock(side_effect=send_text)
+    )
+    try:
+        await ledger.db.executemany(
+            "INSERT INTO outbox(key,state,server_id) VALUES(?,?,?)",
+            [
+                (operation + "/image", "accepted", "201"),
+                # A neighbouring slot's uncertainty must not block this one.
+                (operation + "1/part/0", "unknown", ""),
+                *[
+                    (operation + suffix, state, server_id)
+                    for suffix, state, server_id in text_receipts
+                ],
+            ],
+        )
+        await ledger.db.commit()
+        if failure == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await rules._send_ad(adapter, cursor)
+        else:
+            await rules._send_ad(adapter, cursor)
+        revoked = False
+        await rules._send_ad(adapter, cursor)
+        rules.media.send.assert_awaited_once()
+        with rules.store.connect() as db:
+            state, reason = db.execute(
+                "SELECT state,error FROM business_rule_sends"
+            ).fetchone()
+            future = dict(db.execute("SELECT * FROM business_ad_cursors").fetchone())
+        assert (state, reason, future["blocked"]) == expected
+        assert future["next_at"] > now[0]
+        if expected == ("partial", "advertisement_text_not_sent", ""):
+            now[0] = future["next_at"]
+            rules.media.send.side_effect = None
+            rules.media.send.return_value = "accepted"
+            adapter.send_reply_text.side_effect = None
+            adapter.send_reply_text.return_value = "accepted"
+            await rules._send_ad(adapter, future)
+            assert rules.media.send.await_count == 2
+            assert rules.media.send.await_args.args[3] != operation + "/image"
+            with rules.store.connect() as db:
+                assert [
+                    row[0]
+                    for row in db.execute(
+                        "SELECT state FROM business_rule_sends ORDER BY planned"
+                    )
+                ] == ["partial", "accepted"]
+    finally:
+        await ledger.close()
 
 
 def test_replacing_images_resets_rotation_but_text_edit_preserves_it(rules):

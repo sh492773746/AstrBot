@@ -365,7 +365,7 @@ def clear_shared_group_data(data_root, account, group, guard, *, platforms=None)
                             g for g in values.get("enabled_groups", []) if g != group
                         ]
                         values.get("reply_groups", {}).pop(group, None)
-                        values.get("ai_routes", {}).get("groups", {}).pop(group, None)
+                        values.pop("ai_routes", None)
                         proactive = values.get("proactive_send", {})
                         if "targets" in proactive:
                             proactive["targets"] = [

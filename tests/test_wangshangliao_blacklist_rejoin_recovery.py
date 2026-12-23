@@ -256,7 +256,6 @@ async def test_blacklist_messages_are_claimed_before_ocr_and_ai(
         payload["text"] = ""
     value.plugin.media_moderation = Mock()
     value.rule_replies.observe = AsyncMock()
-    value.group_ai.observe = AsyncMock()
     await value.on_event(event)
     request = event.platform.execute_action.await_args.args[0]
     assert request.action == "recall"
@@ -264,7 +263,7 @@ async def test_blacklist_messages_are_claimed_before_ocr_and_ai(
     assert request.message == "9001"
     assert request.blacklist_intent is None
     value.rule_replies.observe.assert_not_awaited()
-    value.group_ai.observe.assert_not_awaited()
+    assert not hasattr(value, "group_ai")
     assert event.get_extra("_component_claimed") is True
     value.member_blacklist.tick.assert_called_once_with(urgent=("1", "5"))
 

@@ -17,10 +17,10 @@ from astrbot.core.platform.sources.wangshangliao import (
     reply_recall,
     wire,
 )
+from tests.fixtures.wsl_tenant import tenant
 from tests.test_wangshangliao_advertisement_images import configuration, upload
 from tests.test_wangshangliao_business_rules import rules as rules
 from tests.test_wangshangliao_business_rules import save_rules
-from tests.test_wangshangliao_group_ai import tenant
 from tests.test_wangshangliao_reply_recall import setup as setup
 
 

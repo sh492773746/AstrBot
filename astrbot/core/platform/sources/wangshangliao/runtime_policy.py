@@ -12,7 +12,6 @@ BUSINESS_FIELDS = frozenset(
     {
         "enabled_groups",
         "reply_groups",
-        "ai_routes",
         "proactive_send",
         "moderation",
         "developer_test",
@@ -27,17 +26,15 @@ def strip_private_settings(config: dict) -> None:
         config: Detached transport settings or decoded business policy.
     """
     config.pop("reply_private", None)
-    routes = config.get("ai_routes")
-    if isinstance(routes, dict):
-        config["ai_routes"] = {
-            key: value for key, value in routes.items() if key == "groups"
-        }
+    config.pop("ai_routes", None)
+    if isinstance(config.get("moderation"), dict):
+        config["moderation"].pop("semantic", None)
     draft = config.get("developer_test")
     if isinstance(draft, dict) and isinstance(draft.get("scopes"), list):
         draft["scopes"] = [
             scope
             for scope in draft["scopes"]
-            if scope in ("group_commands", "group_ai", "group_rules")
+            if scope in ("group_commands", "group_rules")
         ]
     proactive = config.get("proactive_send")
     if isinstance(proactive, dict) and isinstance(proactive.get("targets"), list):
@@ -178,7 +175,6 @@ class PolicyRuntime:
                 reply_groups=dict.fromkeys(result.get("enabled_groups", []), False),
                 proactive_send={"enabled": False, "targets": []},
                 moderation={"enabled": False},
-                ai_routes={},
                 developer_test={},
             )
         strip_private_settings(result)

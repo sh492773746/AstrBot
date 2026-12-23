@@ -11,6 +11,7 @@ from astrbot.api import logger
 from astrbot.api.event import MessageChain
 from astrbot.core.platform.sources.wangshangliao.actions import ActionRequest
 from astrbot.core.platform.sources.wangshangliao.blacklist import BlacklistStore
+from astrbot.core.platform.sources.wangshangliao.business import BusinessError
 from astrbot.core.platform.sources.wangshangliao.database import (
     AsyncDatabase,
     account_guard,
@@ -54,20 +55,17 @@ class Commands:
         argument = parts[1].strip() if len(parts) == 2 else ""
         return await self.execute(event, action, argument)
 
-    async def execute(self, event, action: str, argument: str, *, ai: bool = False):
+    async def execute(self, event, action: str, argument: str):
         """Dispatch validated arguments through the shared command service.
 
         Args:
             event: Authenticated native event.
             action: Fixed command action.
             argument: Action-specific value, never reparsed as a command.
-            ai: Whether to return structured mutation results and stable AI IDs.
 
         Returns:
-            Query text, a structured AI mutation result, or None for a silent group rejection.
+            Query text or None for a silent group rejection.
         """
-        if ai:
-            return {"status": "rejected", "reason": "ai_management_retired"}
         if event.is_private_chat():
             return None
         if not action or is_removed_group_command(action):
@@ -194,8 +192,6 @@ class Commands:
         manual_kick_only = adapter.config.get("moderation", {}).get(
             "manual_kick_only", False
         )
-        if manual_kick_only and ai and action in {"踢出", "确认踢出"}:
-            return {"status": "rejected", "reason": "manual_kick_only"}
         content_mode = bool(
             adapter.config.get("moderation", {}).get("content_rules_since")
             or manual_kick_only
@@ -208,6 +204,44 @@ class Commands:
             or (content_mode and action in {"踢出", "确认踢出"})
             else None
         )
+
+        async def current_roster():
+            """Read current membership and keep managed commands in their own group."""
+            try:
+                roster = await adapter.get_moderation_members(group)
+            except BusinessError as exc:
+                if public_group and str(exc) in {"business_rejected", "http_rejected"}:
+                    raise ProtocolError("member_directory_rejected") from None
+                raise
+            if guard is not None:
+                guard()
+            members = {
+                str(row["userId"]): row for row in roster.get("groupMemberInfo", [])
+            }
+            if public_group:
+                if not roster.get("complete"):
+                    raise ProtocolError("membership_unproven")
+                caller = members.get(str(event.get_sender_id()), {})
+                if str(caller.get("nimId", "")) != event.actor_identity.peer:
+                    raise ProtocolError("command_actor_unverified")
+                if caller.get("groupRole") not in {
+                    "GROUP_ROLE_OWNER",
+                    "GROUP_ROLE_ADMIN",
+                }:
+                    raise ProtocolError("command_actor_not_native_admin")
+                require_group_admin(
+                    {
+                        **adapter.config,
+                        "_open_native_roles": {
+                            group: members.get(str(adapter.account), {}).get(
+                                "groupRole"
+                            )
+                        },
+                    },
+                    group,
+                )
+            return roster, members
+
         if (
             content_mode
             and action == "踢出"
@@ -216,7 +250,7 @@ class Commands:
         ):
             return None
         if content_mode and action == "确认踢出":
-            if (not event.is_private_chat() and not public_group) or ai:
+            if not event.is_private_chat() and not public_group:
                 return PRIVATE_ONLY
             path = instance_dir(adapter.config["id"]) / "moderation.sqlite3"
             async with AsyncDatabase(
@@ -257,10 +291,7 @@ class Commands:
                 await db.execute(
                     "UPDATE kick_confirmations SET used=1 WHERE token=?", (argument,)
                 )
-            roster = await adapter.get_moderation_members(row[3])
-            group = row[3]
-            if guard is not None:
-                guard()
+            roster, members = await current_roster()
             matches = [
                 m
                 for m in roster.get("groupMemberInfo", [])
@@ -273,8 +304,7 @@ class Commands:
             if (
                 management is not None
                 and not management.superadmin(event)
-                and str(event.get_sender_id())
-                not in {str(m["userId"]) for m in roster.get("groupMemberInfo", [])}
+                and str(event.get_sender_id()) not in members
             ):
                 return "无权限"
             result = await adapter.execute_action(
@@ -287,7 +317,11 @@ class Commands:
                 ),
                 authorize=guard,
             )
-            return f"踢出操作状态：{result.get('status', 'unknown')}；accepted 表示已受理，unknown 不得重复提交。"
+            return {
+                "verified": "已核实成员离群。",
+                "accepted": "平台已受理踢出。",
+                "rejected": "平台拒绝踢出。",
+            }.get(result.get("status"), "踢出结果待核对，未自动重试。")
         if action == "开发门禁":
             window = getattr(adapter, "test_window", None)
             state = window.status() if window else {}
@@ -304,12 +338,7 @@ class Commands:
                 else adapter.groups
             )
             if public_group:
-                roster = await adapter.get_moderation_members(group)
-                guard()
-                if not roster.get("complete") or str(event.get_sender_id()) not in {
-                    str(m["userId"]) for m in roster.get("groupMemberInfo", [])
-                }:
-                    return "无权限"
+                await current_roster()
                 groups = [group] if group in groups else []
             if not groups:
                 return "没有可管理的已启用群。请先在机器人设置中启用目标群。"
@@ -375,30 +404,13 @@ class Commands:
         from astrbot.core.platform.sources.wangshangliao.group_scope import scoped
 
         adapter = scoped(adapter, group)
+        checked_roster = None
         if management is not None and not management.superadmin(event):
-            roster = await adapter.get_moderation_members(group)
-            guard()
-            if not roster.get("complete") or str(event.get_sender_id()) not in {
-                str(m["userId"]) for m in roster.get("groupMemberInfo", [])
-            }:
+            checked_roster, members = await current_roster()
+            if not checked_roster.get("complete"):
+                raise ProtocolError("membership_unproven")
+            if str(event.get_sender_id()) not in members:
                 return "无权限"
-            if public_mode:
-                require_group_admin(
-                    {
-                        **adapter.config,
-                        "_open_native_roles": {
-                            group: next(
-                                (
-                                    m.get("groupRole")
-                                    for m in roster.get("groupMemberInfo", [])
-                                    if str(m["userId"]) == str(adapter.account)
-                                ),
-                                "",
-                            )
-                        },
-                    },
-                    group,
-                )
         if action == "排名":
             return await self.rankings.read(
                 adapter, group, event.get_sender_id(), page=int(argument or "1")
@@ -445,11 +457,6 @@ class Commands:
                 "人工踢出请使用旺商聊App。按账号/群/成员累计受理的自动禁言，"
                 "重复、失败、未知不计数。"
             )
-            semantic = (
-                "\nAI 结合当前消息和同群近期上下文审核；正常或证据不足不处罚，模型故障时高置信规则兜底。"
-                if p.get("semantic", {}).get("enabled")
-                else "\n当前使用确定性文本规则审核。"
-            )
             if p.get("progressive_mute"):
                 return (
                     "【递进处罚规则】\n"
@@ -458,18 +465,14 @@ class Commands:
                     "只累计平台受理的自动禁言；重复、失败和未知不计数，未知结果需核验。\n"
                     f"禁言关键词：{'、'.join(p.get('mute_keywords') or []) or '未设置'}\n"
                     f"原踢出关键词：{'、'.join(p.get('kick_keywords') or []) or '未设置'}\n"
-                    "启用AI时，关键词结合语境审核；AI关闭或故障时规则兜底，举报、引用不直接处罚。"
+                    "本群按固定规则审核，举报、引用不直接处罚。"
                     + "原踢出关键词仅参与违规判断，不自动踢出。"
                     + "群主、平台管理员和机器人免罚；权限不足不执行。"
-                    "撤回与禁言分别记结果，上游失败不假报成功。"
-                    + semantic
-                    + escalation
-                    + timing
+                    "撤回与禁言分别记结果，上游失败不假报成功。" + escalation + timing
                 )[:3000]
             if p.get("content_rules_since"):
                 return (
                     "【业务内容规则】\n群主和管理员免罚。联系方式/外链与引流组合、成人推广：首次撤回警告，24小时再犯禁言（当前接口 min=1）。旧消息、时间不明、单独链接数字和举报引用不自动处罚。"
-                    + semantic
                     + escalation
                     + timing
                 )
@@ -503,13 +506,17 @@ class Commands:
                 }
                 authorize_action(adapter.config, group, "unmute")
             try:
-                roster = await adapter.get_moderation_members(group)
+                roster = checked_roster
+                if roster is None:
+                    roster = await adapter.get_moderation_members(group)
                 if guard is not None:
                     guard()
                 if muted_page and not roster.get("complete"):
                     raise ProtocolError("member_pagination_incomplete")
                 if muted_page:
-                    muted = await muted_member_ids(adapter, group, authorize=guard)
+                    muted = await muted_member_ids(
+                        adapter, group, authorize=guard, directory=roster
+                    )
                     if guard is not None:
                         guard()
             except ProtocolError as exc:

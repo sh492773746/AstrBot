@@ -25,11 +25,35 @@ an online bot alone does not establish that the management page works.
 
 ## Current Entrances: Groups And WebUI
 
+The call control is under **Groups → Group Call**. It lists only Xiaoman
+(`43506527`) groups that are online, enabled, authorized and natively
+administered by the bot. Every start rechecks audio/video settings, the complete
+member list and the native call state. Existing calls, changed authority,
+timeouts or unknown receipts never replace or retry a call.
+Choose 1–60 minutes. Expiry dissolves only the call this bot created while its
+exact owner and room identity still match. **End and dissolve** also targets
+only the verified active call. Screen choices are none, a server-rendered
+Beijing clock, a countdown, or a lightweight live page. They publish one synthetic
+server-side screen track, never the operator's device, files, microphone,
+camera or arbitrary websites. Calls are not recorded or automatically
+announced to participants. The live page renders at 960 x 540 and two frames
+per second. The host checks screen ownership, redraws and outgoing video stats
+without storing media or participant details. Sender statistics do not prove
+playback on a particular device. Closing the dashboard does not cancel the timer.
+After an unknown receipt, refresh and verify; never repeat the start. Completion
+is reported only after the platform confirms that this call has ended.
+
 All Wangshangliao direct-message features are retired. DM-only business code,
 old menus, dedicated support and friend modules have been physically deleted:
 private group selection, automatic friend approval/welcomes, personal knowledge,
 private AI, private administrator guidance, private finance and image intake are
-not offered. Group images/text, group AI, activities and existing ledgers remain.
+not offered. Group images/text, activities, local OCR and existing ledgers remain.
+Group models, semantic review, knowledge, subscriptions and AI quotas are retired.
+
+For live draws with winners, results are posted in chat first. With announcement
+permission, the bot then posts one group notice, never a pin. Above 2,000 characters
+the notice shows the round, settlement time and lookup commands. A failed or
+unconfirmed notice never causes a redraw or an automatic retry.
 Retain historical conversations, knowledge, invitations, ledgers, payment records
 and audits without publishing them into groups or clearing them as part of code removal.
 The record "Loaded by a controlled full restart at **01:48 Asia/Shanghai, November 2, 2026**"
@@ -45,7 +69,7 @@ remain pending full live acceptance.
 | Private blacklist/whitelist commands | Verified native group mentions/replies, or Groups → Rules for an already authorized Dashboard operator |
 | Private `广告图片` and attachments | Groups → Rules → Keyword Replies & Scheduled Messages; one image per keyword rule, up to three per schedule, one rotated per occurrence |
 | Automatic friend approval/welcomes; Groups → Friend Requests | Removed, without an automatic friend replacement |
-| Personal knowledge, dedicated support, `/chat`, private administrator guidance; AI → Customer Service / Admin Guidance | Removed, not migrated to group AI; group AI uses only its server-maintained account/group profile |
+| Personal knowledge, dedicated support, `/chat`, private administrator guidance; AI → Customer Service / Admin Guidance | Removed without a group replacement |
 | Private settlement/payment confirmation; Activities & Finance → Settlement Grants | Removed private-finance grants and chat; retain Activities & Finance → Invitation Settlement for existing authorized Dashboard operators |
 
 Ordinary group administrators **do not acquire global AstrBot Dashboard access**.
@@ -148,6 +172,11 @@ The private instance `video-relay-control.sqlite3` stores configuration, schedul
 and records, separate from moderation, activities, campaigns, member lists and finance.
 Original/thumbnail digests must match native readbacks before message publication.
 Long uploads do not hold the moderation HTTP lock.
+Since November 19, 2026, transient HTTP rejections, timeouts, disconnected reads
+and interrupted response bodies allow at most three reads of the same uploaded
+file, with one/two-second backoffs and renewed authority checks. The upload POST
+is never retried. TLS failures, size/digest mismatches, cancellation and revoked
+authority stop immediately; incomplete verification never permits publication.
 
 Local video and cover files are deleted immediately after completion, failure,
 unknown outcome or cancellation. Previews last at most five minutes. Background
@@ -156,9 +185,13 @@ shows Cleanup Pending instead of falsely claiming deletion.
 Persistent **bot + destination group + CMS endpoint + source ID** keys and video
 digests prevent duplicates even after restart or local cleanup. The same digest under
 another ID is blocked in the same group. Legacy accepted/unknown records are migrated.
-Unknown or rejected outcomes pause the schedule for review and are never automatically
-retried. Saving again does not bypass publication keys. No new item means waiting
-until the next interval; only failures before submission may be attempted later.
+Uncertain actual group-message submissions still pause for review and are never
+automatically retried. A readback failure may advance to a different future item
+at the original interval only when the current attempt proves no group-message
+call started, its durable identity/version matches, and local cleanup completed.
+The original uncertain upload and duplicate fence remain unchanged. Temporary
+source failures also wait for the normal interval. Saving again never bypasses
+publication keys; no new item means waiting until the next interval.
 Completed job details are pruned after seven days or beyond the latest 2048 records,
 in batches; publication keys remain. Video bytes, signed download URLs and chat text
 are not stored in the audit.
@@ -191,14 +224,20 @@ The minute suffixes `分` and `分钟` and a trailing full stop are accepted.
 `@MEMBER 禁言` returns a request for the missing duration, without muting or invoking AI.
 Typed names/UIDs, multiple mentions, reply-only targets,
 conflicting replies and extra instructions are rejected.
-Self, owners, administrators, bots, valid exemptions and blacklisted targets are
-protected; existing mutes are never overwritten.
+Self, owners, administrators, bots and valid exemptions are protected;
+existing native mutes are never overwritten, and denials name the actual reason.
+From November 20, 2026, a currently unmuted ordinary blacklisted target may be muted
+by a fresh authorized command for its explicit duration, at most three days.
+Blacklist enrollment and rejoin duration do not change; no automatic renewal
+or replacement of an active long mute is allowed.
 From November 5, 2026, an accepted or verified delegated mute also queues recall
 of this target's authenticated messages in the same group during the **30 minutes
 before the original command**. Text, images, stickers and videos need not be
 individually classified as violations. Mute first; recall runs in the background,
-newest first, without OCR or AI. Each bot runs one batch, paced three to five
-seconds apart, with a maximum of500 messages. Busy or oversized selections are
+newest first, without OCR or AI. Each bot runs one batch of up to 500 messages.
+After a delegated mute, the first ten recalls are spaced 1 to 1.5 seconds apart.
+Later recalls and separate batches wait 3 to 5 seconds, excluding provider
+response time. Busy or oversized selections are
 reported as not started; the accepted mute is unaffected.
 Already accepted or independently observed recalls are skipped. Rejection,
 unknown results, revocation, promotion or a new valid exemption stop further work.
@@ -280,7 +319,6 @@ or retroactive sanctions.
 These bilingual isolated browser checks are not deployed-page, live-group or
 phone acceptance:
 
-![Chinese group AI, isolated320px browser](/images/wangshangliao/group-only-ai-zh-mobile.png)
 ![English permission matrix, isolated1440px browser](/images/wangshangliao/group-only-matrix-en-desktop.png)
 
 ## Mute Before Recall (November 2, 2026; Loaded)
@@ -336,12 +374,18 @@ New WebUI drafts use **`参与抽奖`** as the entry phrase. Members send this e
 phrase in the activity group without mentioning the bot. Existing custom phrases
 and active rounds are preserved; follow the current notice. Each member enters
 only once and scheduled rounds accept entries only after publication.
-Successful entries repeat the frozen round's public notice, then append the
-participant count and nickname with a success message. No member UID, transport
-identity, account number or automatic mention is attached. Missing trusted names
-produce a name-free success line, never an identity fallback. Duplicate entries
-do not increase the count. Existing command auto-recall is retained; no payment
-is made by this acknowledgement.
+Send `抽奖`, `抽奖口令` or `怎么抽奖？` to look up the current group's open entry
+phrase. The bot replies with `抽奖规则关键词是：` followed by the phrase and
+`（此条消息不算参与抽奖成功）` on a separate line. Both the query and the hint stay visible. Members can enter immediately afterwards. An exact entry
+phrase takes priority. Draft, expired and full rounds do not advertise a phrase.
+
+Under **Activities & Finance → Player Lottery → Draft → Entry confirmation (optional)**,
+enter up to 128 characters, including line breaks. `{人数}` means the current entrant
+count. Blank uses `参与成功！当前已参与{人数}人`. The reply freezes on publication or
+scheduling. The bot mentions the verified entrant and keeps the receipt visible. Internal IDs are not substituted for names. Duplicate
+entries do not increase the count or receive another success receipt. No money is paid.
+Reminders can run every 1, 3 or 5 minutes. The bot keeps all lottery messages visible,
+including reminders, entry replies, status updates, results and claim replies.
 
 **Whole yuan only (minimum CNY 1)** generates allocations in yuan units, not
 rounded decimals. The pool, fixed tiers and optional extra bonus must all be
@@ -392,9 +436,13 @@ Existing draws and historical results are not changed. Saving remains a draft un
 In **Activities & Finance → Player Lottery**, set **Start time (Beijing, blank =
 immediate)** using a full calendar date and time up to thirty days ahead.
 The value always means Asia/Shanghai, regardless of browser, phone or server timezone.
-The countdown remains the enrollment duration **after accepted publication**.
-For example, a20:00 Beijing start with a ten-minute countdown opens entries around20:00
-and publishes the result approximately ten minutes after accepted opening, never early.
+Under **Draft → Draw trigger → Calendar date and time**, select a Beijing date and
+time down to the second. Check the full timestamp before confirming. The draw must
+follow opening by at most seven days. A late opening does not move a fixed deadline.
+Choose a new time for an expired draft. The previous countdown field is now under
+**Draw trigger → Enrollment duration**, measured from accepted publication. Existing
+drafts retain their timing. **When full** applies only to capped packet draws.
+Draft changes do not affect a running draw.
 
 Saving settings is only a draft. Click **Schedule draw** on the panel.
 Native administrator start commands remain compatible but are not required.
@@ -448,8 +496,11 @@ failures and timeouts never constitute violations. Merged cards are identified b
 the native format, not by guessing quoted text; their nested conversation is not
 claimed to be fully decoded. OpenCV and Tesseract run locally in bounded workers,
 not through an AI or public OCR service. Recognized text is not retained.
-Existing flood limits remain independent: five messages in three seconds or
-fifteen in ten seconds can still trigger burst handling.
+With flood control enabled, five images or stickers in ten seconds or eight in
+thirty seconds from one member trigger a one-minute mute before batch recall.
+Overlapping windows count once, without waiting for OCR or using a warning.
+Owners, administrators, bots and valid whitelist members remain exempt. Raid
+defense takes priority. Images also count toward ordinary message rate limits.
 
 ![Media rules, isolated 390px browser test, not a phone acceptance result](/images/wangshangliao/media-rules-mobile.png)
 
@@ -529,13 +580,13 @@ restarts only after the final ten-minute mute expires; unknown receipts do not
 reset the cycle or trigger retries. A continuous burst counts as one violation.
 Group `排名`, `排行` and their aliases show only today's top 20 effective speakers,
 without pagination or UIDs. Internal statistics and automatic whitelist rules remain UID-based.
-Automatic speech-whitelist grants now require both a top20 position in yesterday's
+Automatic speech-whitelist grants now require both a top30 position in yesterday's
 Beijing-day ranking and more than100 eligible texts (at least101) yesterday.
 Today's messages do not grant new eligibility, and excluded positions are not
-filled from rank21 onward. Existing automatic eligibility survives day changes:
+filled from rank31 onward. Existing automatic eligibility survives day changes:
 each eligible text refreshes a seven-day inactivity period. Seven consecutive
 days without eligible text remove the automatic grant. Members need not qualify
-again every day, so retained members plus new qualifiers can exceed twenty.
+again every day, so retained members plus new qualifiers can exceed thirty.
 Grants refresh every30seconds. Only qualification and daily activity timestamps
 are retained for seven days; chat bodies and daily statistics still retain only
 today and yesterday. Recalled or uncertain-recall
@@ -610,7 +661,7 @@ Choose equal or lucky split. The verified-invitation threshold appears only when
 **Require verified invitations** is checked; unchecked draws have no invite gate.
 New WebUI drafts default to **`参与抽奖`**. Existing default `参与玩家福利抽奖`
 rounds and their `参加抽奖` alias remain compatible.
-The lottery form also supports an exact custom phrase of 1–32 characters. Existing commands,
+The lottery form also supports an exact custom phrase of 1–32 characters. Unrelated commands,
 numeric-only phrases and `/` or `@` prefixes are rejected. With a custom phrase, the old
 aliases only explain the current phrase and do not enroll. Each draw freezes its phrase.
 
@@ -622,9 +673,11 @@ The entire plan is generated and shuffled at opening, then randomly assigned to 
 entrants at the deadline. Each fixed tier can optionally reserve one or more of its packets
 for verified current group members. A member may be reserved only once, and reservations
 cannot exceed that tier's packet count. With no selections, allocation keeps the original
-fully random behavior. A reserved member must still be in the group with the same identity
-and must have entered the draw; otherwise the draw is blocked for administrator review
-instead of silently assigning that packet elsewhere. Reservations freeze with the round.
+fully random behavior. Reserving a tier never registers a member. For both capped and open
+entry, the member must have entered this round and remain eligible with matching identity
+at draw time. Otherwise the packet goes to another eligible entrant at random, at most
+one per person. If nobody is available it remains unclaimed. Full-capacity draws still
+require enough eligible participants. Editing current reservations does not change the draft.
 Editing a tier amount updates its draft reservations; duplicate amounts must share one tier.
 Live member search and save verification each have a fifteen-second budget. Timeouts do
 not use old membership or save reservations. Changing groups, queries or resetting a draft
@@ -661,6 +714,15 @@ every slot or an immediate-draw command cannot publish early. Explicitly choosin
 full-capacity mode instead publishes when the required valid entrants enroll,
 without a countdown. At expiry, eligible entrants receive only existing
 shares. Unclaimed shares are not redistributed.
+For fixed-tier draws, **Open to all group members** separates entry from prize
+count: no entry cap or invitation gate applies, and the draw waits for the countdown.
+Add a fixed tier, search by nickname in the current group, and use **Reserve** next to the result.
+Save the draft and review the destination, prize count, and Beijing times before publishing or scheduling it.
+An organizer can reserve fixed-tier prizes before publication. A reserved member
+still needs a valid entry and matching current membership at draw time; otherwise
+their prize goes back into the random pool. Nobody can win twice.
+Use the claim contact and remarks for any post-draw verification, such as checking
+a social post before handing over a prize. The bot neither checks posts nor pays out.
 For 100 CNY in 10 ordinary packets, five entrants receive 10 CNY each and 50 CNY remains
 unclaimed; one entrant receives 10 CNY and 90 CNY remains unspent. No entrants or a
 cancellation leaves the entire pool unspent.
@@ -705,12 +767,12 @@ Each continuous flood burst is one violation, even when several messages are rec
 Flood thresholds are five messages in three seconds, fifteen in ten seconds, or five
 identical texts in thirty seconds. Media count toward the rate thresholds.
 
-New automatic exemptions require yesterday's Beijing top twenty and at least101
-eligible texts, without backfilling rank21. Refresh/settling remain thirty seconds,
+New automatic exemptions require yesterday's Beijing top thirty and at least101
+eligible texts, without backfilling rank31. Refresh/settling remain thirty seconds,
 with at most one count/member/thirty seconds and repeated text suppressed for five
 minutes. Existing eligibility survives midnight and renews for seven days with
 eligible text; seven inactive days expire it. Retained plus new members may exceed
-twenty. Manual grants remain; explicit removal blocks historical readdition until
+thirty. Manual grants remain; explicit removal blocks historical readdition until
 a later date qualifies anew. Blacklist wins, with no management grant or unmute.
 
 Flood rules detect five texts/supported media messages from one
@@ -762,46 +824,6 @@ Use this page's opening section and [current command tree](wangshangliao-command
 Complete dated evidence remains in maintenance history, not proof of this batch's
 deployment or live acceptance.
 
-### Isolated Native Warm-Group Acceptance
-
-The server-only `test_group_ai` action connects the existing `group_ai` test
-window to the real executor without enabling production AI or fabricating a
-production payer's consent. It is fixed to receiver `43506527`, sender `31846829`
-and group `1459282`. A complete native roster must contain exactly the existing
-three accounts, with the sender as owner and receiver as administrator. TestLab
-may grant that role temporarily with preview/confirmation, then restore it.
-
-Open a window with only `group_ai`, at most 300 seconds and 1–3 inbound messages.
-The existing `open-service` endpoint accepts `action: test_group_ai` with
-`payload: {operation_id: WSL_TEST_WARM_<32 lowercase hex digits>, action: ...}`.
-Actions are `open`, `status`, `send_1`, `send_2`, `send_3` and `close`. The sends
-are fixed native mentions covering everyday conversation, previous-turn memory
-and a read-only PC28 query; arbitrary text, groups and functions are rejected.
-Repeated sends return the original receipt; uncertain receipts are never retried.
-The normal 60-second group cooldown remains.
-For a tool-only recheck, a fresh window may start with `send_3`; the earlier
-questions then remain unavailable. Accounting persists across windows without
-resetting used requests.
-
-Only native inbox evidence admitted by the exact window can reach this test AI.
-Command/keyword handling, cooldown, failure or revocation never falls back to
-production AI. Current server-managed warm-group profile/persona bindings are
-used, with conversation history isolated by run ID. Persistent test accounting is
-under `data/plugin_data/wangshangliao_open/group-ai-tests/`: at most CNY 0.5 per
-month, shared across windows, independently priced and settled per model request.
-Actual supplier charges still apply. The shared two-request concurrency limit,
-45-second turn deadline and at most two separately billed model calls per turn
-remain. A test turn occupies both shared slots and is refused while any production
-request is in flight, preventing the independent ledger from bypassing per-payer
-in-flight limits. Unknown model/delivery outcomes block reopening pending manual review.
-PC28 reads share the existing service's cache, per-IP request limiter and 429
-backoff; this network-safety metadata is not a production user's bill.
-
-Keep native input, receiver outbox receipt, sender's independent inbox witness,
-test charges and before/after production snapshots. Close the window and restore
-temporary native roles afterwards. No connector restart, production AI switch,
-production payer or financial-ledger mutation is part of this acceptance.
-
 ## 7. Lifecycle And Troubleshooting
 
 Losing the bot's native administrator role retains configuration/data while
@@ -814,8 +836,5 @@ never trigger deletion.
 For save conflicts, refresh and review instead of resubmitting a stale preview.
 Missing selectable groups require checking the receiving bot, verified caller
 and explicit group grants, never nickname-based permission repair.
-The October 20 post-load read-only check shows all four group-AI switches in
-`1516387`'s version5 configuration off, unchanged across loading. Business-group
-operation and AI switches are distinct; earlier operating snapshots do not imply current AI enablement.
 See [dated evidence and outstanding gates](wangshangliao-acceptance-20261015.md)
 and [maintenance](../../wangshangliao-maintenance.md).

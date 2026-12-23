@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import unicodedata
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -62,7 +63,9 @@ class ActionRequest:
         mention_name: Original leading label, resolved to a member nickname on send.
         group_revision: Original group-specific policy revision.
         blacklist_intent: Stored canonical-join capability, never a prefix grant.
+        blacklist_command_check: Verify the command issuer against the final native roster.
         recall_departed: Explicit manual historical recall of an absent sender.
+        recall_directory_check: Additional bulk-job check of the fresh native roster.
         raid_intent: Stored, short-duration newcomer defense capability.
         delegated_mute: Explicit mute-only delegation requiring reauthorization.
     """
@@ -86,9 +89,11 @@ class ActionRequest:
     blacklist_intent: BlacklistIntent | None = None
     blacklist_fixture: object | None = None
     blacklist_guard: object | None = None
+    blacklist_command_check: Callable[[dict], Awaitable[None]] | None = None
     recall_departed: bool = False
     raid_intent: RaidIntent | None = None
     delegated_mute: bool = False
+    recall_directory_check: Callable[[dict], Awaitable[None]] | None = None
 
     @classmethod
     def bind(cls, adapter, operation, action, group, **parameters):
@@ -262,6 +267,12 @@ async def dispatch(adapter, request, *, authorize=None):
         type(request.recall_departed) is not bool
         or request.recall_departed
         and (request.action != "recall" or authorize is None)
+        or request.recall_directory_check is not None
+        and (
+            request.action != "recall"
+            or not callable(authorize)
+            or not callable(request.recall_directory_check)
+        )
     ):
         raise ProtocolError("action_recall_authority_required")
     blacklist_action = (
@@ -273,6 +284,20 @@ async def dispatch(adapter, request, *, authorize=None):
         or request.expected_nim != request.blacklist_intent.peer
     ):
         raise ProtocolError("blacklist_intent_invalid")
+    blacklist_command = (
+        blacklist_action and request.blacklist_intent.trigger == "command"
+    )
+    if (
+        blacklist_command
+        and (
+            not callable(request.blacklist_command_check)
+            or not callable(request.blacklist_guard)
+            or not callable(authorize)
+        )
+        or not blacklist_command
+        and request.blacklist_command_check is not None
+    ):
+        raise ProtocolError("blacklist_command_authority_required")
     if request.action == "kick" and request.operation.startswith(
         AUTOMATIC_KICK_PREFIXES
     ):
@@ -383,6 +408,8 @@ async def dispatch(adapter, request, *, authorize=None):
         parameters = (
             {"departed_peer": request.expected_nim} if request.recall_departed else {}
         )
+        if request.recall_directory_check is not None:
+            parameters["directory_check"] = request.recall_directory_check
         status = await adapter.recall_violation(
             str(request.group),
             request.message,
@@ -475,6 +502,11 @@ async def dispatch(adapter, request, *, authorize=None):
             request.operation, request.action, request.group, scheduled_check=check
         )
     elif blacklist_action:
+        command_args = (
+            {"blacklist_command_check": request.blacklist_command_check}
+            if blacklist_command
+            else {}
+        )
         result = await adapter.execute_moderation(
             request.operation,
             request.action,
@@ -486,6 +518,7 @@ async def dispatch(adapter, request, *, authorize=None):
             blacklist_intent=request.blacklist_intent,
             blacklist_fixture=request.blacklist_fixture,
             blacklist_guard=request.blacklist_guard,
+            **command_args,
         )
     elif raid_action:
         result = await adapter.execute_moderation(

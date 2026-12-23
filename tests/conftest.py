@@ -67,12 +67,8 @@ def wsl_offline_metrics(request, monkeypatch):
         monkeypatch.setenv("ASTRBOT_DISABLE_METRICS", "1")
         from types import SimpleNamespace
 
-        from astrbot.builtin_stars.wangshangliao_moderation import model_stats
         from astrbot.core import conversation_mgr
 
-        monkeypatch.setattr(
-            model_stats, "db_helper", SimpleNamespace(insert_provider_stat=AsyncMock())
-        )
         monkeypatch.setattr(
             conversation_mgr,
             "sp",

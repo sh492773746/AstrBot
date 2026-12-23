@@ -372,6 +372,7 @@ async def test_bonus_form_saves_roundtrip_and_clears_incompatible_mode(
                         "lucky"
                     )
                     await section.get_by_label("总金额（元）", exact=True).fill("3000")
+                    await section.get_by_label("开奖方式", exact=True).select_option("duration")
                     await section.get_by_label("参加人数", exact=True).fill("30")
                     bonus = section.get_by_label(
                         "人气王额外奖励（元，0为不加奖）", exact=True
@@ -381,10 +382,10 @@ async def test_bonus_form_saves_roundtrip_and_clears_incompatible_mode(
                         section.get_by_text("3288.00 元", exact=True)
                     ).to_be_visible()
                     await section.get_by_role(
-                        "button", name="保存抽奖参数", exact=True
+                        "button", name="保存草稿", exact=True
                     ).click()
                     await expect(page.get_by_role("status")).to_contain_text(
-                        "活动参数已保存"
+                        "草稿已保存"
                     )
                     await expect(bonus).to_have_value("288.00")
                     readback = (
@@ -407,10 +408,10 @@ async def test_bonus_form_saves_roundtrip_and_clears_incompatible_mode(
                     )
                     await expect(bonus).not_to_be_visible()
                     await section.get_by_role(
-                        "button", name="保存抽奖参数", exact=True
+                        "button", name="保存草稿", exact=True
                     ).click()
                     await expect(page.get_by_role("status")).to_contain_text(
-                        "活动参数已保存"
+                        "草稿已保存"
                     )
                     readback = (
                         await client.get(

@@ -5,8 +5,9 @@ import { Check, Eye, LoaderCircle, RefreshCw, Send, Video, X } from "@lucide/vue
 type Config = {
   cms_url: string;
   category_id: number;
-  enabled: boolean;
-  interval_minutes: number;
+  trigger_enabled: boolean;
+  trigger_keywords: string[];
+  skip_intro_seconds: number;
   max_video_mb: number;
   min_free_gb: number;
   follow_group_id?: string;
@@ -65,9 +66,10 @@ const valid = computed(() => {
     sourceValid = url.protocol === "https:" && !url.username && !url.password
       && !url.hash && (!url.port || url.port === "443");
   } catch { /* Server validation remains authoritative. */ }
-  return sourceValid && (!c.enabled || Boolean(c.cms_url.trim()))
+  return sourceValid && (!c.trigger_enabled || Boolean(c.cms_url.trim() && c.trigger_keywords.length))
+    && c.trigger_keywords.length <= 10 && c.trigger_keywords.every(term => Array.from(term).length <= 32)
     && [
-      [c.category_id, 0, 2147483647], [c.interval_minutes, 1, 1440],
+      [c.category_id, 0, 2147483647], [c.skip_intro_seconds, 0, 600],
       [c.max_video_mb, 1, 112], [c.min_free_gb, 1, 20],
     ].every(([value, min, max]) => Number.isInteger(value) && value >= min && value <= max);
 });
@@ -78,8 +80,10 @@ const limitError = computed(() => {
     return t("单视频上限只能是 1—112 MiB。", "Video limit must be 1-112 MiB.");
   if (!Number.isInteger(c.min_free_gb) || c.min_free_gb < 1 || c.min_free_gb > 20)
     return t("最低剩余空间只能是 1—20 GiB。", "Minimum free space must be 1-20 GiB.");
-  if (!Number.isInteger(c.interval_minutes) || c.interval_minutes < 1 || c.interval_minutes > 1440)
-    return t("发送间隔只能是 1—1440 分钟。", "Send interval must be 1-1440 minutes.");
+  if (!Number.isInteger(c.skip_intro_seconds) || c.skip_intro_seconds < 0 || c.skip_intro_seconds > 600)
+    return t("片头跳过时间须为 0 至 600 秒。", "Skip 0 to 600 whole seconds.");
+  if ((c.trigger_enabled && !c.trigger_keywords.length) || c.trigger_keywords.length > 10 || c.trigger_keywords.some(term => Array.from(term).length > 32))
+    return t("请填写 1 至 10 个关键词，每个最多 32 字。", "Enter 1 to 10 keywords, up to 32 characters each.");
   if (!Number.isInteger(c.category_id) || c.category_id < 0 || c.category_id > 2147483647)
     return t("分类 ID 必须是非负整数。", "Category ID must be a non-negative integer.");
   return "";
@@ -104,21 +108,24 @@ const videoStatus = (value: string) => ({
 }[value] || value);
 
 async function loadCategories() {
-  if (!props.botId || !props.groupId || categoriesLoading.value) return;
+  if (!props.botId || !props.groupId || !state.value?.version || categoriesLoading.value) return;
+  const requestGeneration = generation;
   categoriesLoading.value = true;
   categoryError.value = "";
   try {
     const result = await props.bridge.apiGet("video-relay", {
       bot_id: props.botId, group_id: props.groupId, operation: "categories",
     });
+    if (!alive || generation !== requestGeneration) return;
     categories.value = Array.isArray(result?.categories) ? result.categories : [];
     if (!categories.value.length) categoryError.value = t("CMS 未返回分类目录。", "The CMS returned no category catalog.");
   } catch (cause) {
+    if (!alive || generation !== requestGeneration) return;
     categories.value = [];
     categoryError.value = cause instanceof Error && cause.message.length <= 400
       ? cause.message : t("分类读取失败，请先保存 CMS 接口后重试。", "Category loading failed. Save the CMS URL and retry.");
   } finally {
-    categoriesLoading.value = false;
+    if (generation === requestGeneration) categoriesLoading.value = false;
   }
 }
 
@@ -270,14 +277,18 @@ async function execute(operation: "read" | "preview" | "commit") {
     })]);
     if (!alive || current !== generation) return;
     if (operation === "read") {
-      if (typeof result?.config?.cms_url !== "string") {
+      if (typeof result?.config?.cms_url !== "string"
+        || typeof result.config.trigger_enabled !== "boolean"
+        || !Array.isArray(result.config.trigger_keywords)
+        || !result.config.trigger_keywords.every((term: unknown) => typeof term === "string")
+        || !Number.isInteger(result.config.skip_intro_seconds)) {
         throw new Error(t("CMS新版后端尚未加载，请管理员部署后刷新。", "The CMS backend update is not loaded. Deploy it, then refresh."));
       }
       state.value = result;
       config.value = structuredClone(result.config);
       original.value = JSON.stringify(config.value);
       selectedCategory.value = null;
-      if (result.config.cms_url && !result.config.follow_group_id) void loadCategories();
+      if (result.version && result.config.cms_url && !result.config.follow_group_id) void loadCategories();
     } else if (operation === "preview") {
       preview.value = result;
       await nextTick();
@@ -287,13 +298,12 @@ async function execute(operation: "read" | "preview" | "commit") {
         runtime: { ...saved!.runtime, can_preview_video: Boolean(draft!.config.cms_url
           && !draft!.config.follow_group_id
           && saved!.runtime.video_sender === "single_video_ready"),
-          state: result.started ? "scheduled" : "stopped", error: "",
-          next_at: result.started ? Date.now() / 1000 + draft!.config.interval_minutes * 60 : undefined } };
+          state: "stopped", error: "", next_at: undefined } };
       config.value = JSON.parse(JSON.stringify(draft!.config));
       original.value = JSON.stringify(config.value);
-      notice.value = result.started
-        ? t("配置已保存，自动发送已启用。", "Configuration saved; automatic sending enabled.")
-        : t("配置已保存，自动发送已停用。", "Configuration saved; automatic sending disabled.");
+      notice.value = draft!.config.trigger_enabled
+        ? t("已保存，关键词点播已开启。", "Saved. Keyword requests enabled.")
+        : t("已保存，关键词点播已关闭。", "Saved. Keyword requests disabled.");
       previewButton.value?.focus();
       if (draft!.config.cms_url && !draft!.config.follow_group_id) void loadCategories();
     }
@@ -325,6 +335,7 @@ watch(() => [props.botId, props.groupId], () => {
   videoConfirmation.value?.close();
   confirmation.value?.close();
   selectedCategory.value = null;
+  categoriesLoading.value = false;
   categories.value = [];
   categoryError.value = "";
   categoryQuery.value = "";
@@ -366,11 +377,7 @@ onBeforeUnmount(() => {
     <p v-if="notice" role="status" class="message success">{{ notice }}</p>
     <template v-if="state && config">
       <dl class="relay-status">
-        <div v-if="config.follow_group_id"><dt>{{ t("同步来源群", "Follow Source Group") }}</dt><dd>{{ config.follow_group_id }}</dd></div>
-        <div><dt>{{ t("自动发送", "Automatic Sending") }}</dt><dd>{{ videoStatus(state.runtime.state) }}</dd></div>
-        <div v-if="config.follow_group_id"><dt>{{ t("发送计划", "Sending Schedule") }}</dt><dd>{{ t("跟随来源群新一轮", "Follow New Source Rounds") }}</dd></div>
-        <div v-else><dt>{{ t("下次发送（北京时间）", "Next Send (Beijing Time)") }}</dt><dd>{{ config.enabled && state.runtime.next_at
-          ? new Date(state.runtime.next_at * 1000).toLocaleString(props.locale, { timeZone: 'Asia/Shanghai', hour12: false }) : t("未安排", "Not Scheduled") }}</dd></div>
+        <div><dt>{{ t("关键词点播", "Keyword requests") }}</dt><dd>{{ state.version && state.config.trigger_enabled && state.config.cms_url ? t("已开启", "Enabled") : t("已关闭", "Disabled") }}</dd></div>
         <div><dt>{{ t("视频发送", "Video Sender") }}</dt><dd>{{ state.runtime.video_sender === 'single_video_ready'
           ? t("单条链路已接入", "Single-Video Path Connected")
           : state.runtime.video_sender === 'tools_missing' ? t("缺少媒体工具", "Media Tools Missing") : t("未接通", "Not Available") }}</dd></div>
@@ -384,11 +391,23 @@ onBeforeUnmount(() => {
         <label class="cms-source">{{ t("CMS 接口地址", "CMS API URL") }}
           <input v-model="config.cms_url" type="url" maxlength="4096" autocomplete="off" spellcheck="false" />
         </label>
-        <h3>{{ t("发送计划", "Sending Schedule") }}</h3>
+        <h3>{{ t("关键词点播", "Keyword requests") }}</h3>
+        <label class="cms-source">{{ t("点播词（用逗号分隔）", "Keywords (comma-separated)") }}
+          <input :key="state.version" :value="config.trigger_keywords.join('，')" maxlength="340" @change="config.trigger_keywords = ($event.target as HTMLInputElement).value.split(/[,，]/).map(s => s.trim()).filter(Boolean)" />
+        </label>
         <div class="field-grid">
-          <label>{{ t("分类 ID（0 为全部）", "Category ID (0 for All)") }}<input v-model.number="config.category_id" type="number" min="0" max="2147483647" /></label>
-          <label>{{ t("发送间隔（分钟）", "Send Interval (Minutes)") }}<input v-model.number="config.interval_minutes" type="number" min="1" max="1440" /></label>
-          <label class="check"><input v-model="config.enabled" type="checkbox" />{{ t("自动发送", "Automatic Sending") }}</label>
+          <label>{{ t("点播分类", "Request category") }}
+            <select v-model.number="config.category_id" :disabled="categoriesLoading">
+              <option :value="0">{{ t("全部分类", "All categories") }}</option>
+              <option v-if="config.category_id && !categories.some(c => c.id === config?.category_id)" :value="config.category_id">ID {{ config.category_id }}</option>
+              <option v-for="c in categories" :key="c.id" :value="c.id">{{ c.name }} · ID {{ c.id }}</option>
+            </select>
+          </label>
+          <label>{{ t("跳过片头（秒）", "Skip intro (seconds)") }}
+            <input v-model.number="config.skip_intro_seconds" type="number" inputmode="numeric" min="0" max="600" step="1" />
+          </label>
+          <div class="intro-presets"><button v-for="seconds in [0, 5, 10, 15, 30, 60]" :key="seconds" type="button" :aria-pressed="config.skip_intro_seconds === seconds" @click="config.skip_intro_seconds = seconds">{{ seconds }}s</button></div>
+          <label class="check"><input v-model="config.trigger_enabled" type="checkbox" />{{ t("启用点播", "Enable requests") }}</label>
         </div>
         <h3>{{ t("资源限制", "Resource Limits") }}</h3>
         <div class="field-grid">
@@ -431,9 +450,10 @@ onBeforeUnmount(() => {
         <ul v-if="filteredCategories.length" class="category-list">
           <li v-for="category in filteredCategories" :key="category.id">
             <button type="button" :disabled="locked || !state.runtime.can_preview_video"
-              :aria-label="`${t('预览分类', 'Preview category')} ${category.name}`" @click="previewCategory(category)">
+              :aria-pressed="config.category_id === category.id" @click="config.category_id = category.id">
               <span>{{ category.name }}</span><small>ID {{ category.id }}</small>
             </button>
+            <button type="button" :disabled="locked || dirty || !state.runtime.can_preview_video" @click="previewCategory(category)">{{ t("单条预览", "Preview one") }}</button>
           </li>
         </ul>
         <p v-else-if="categories.length && categoryQuery.trim()" class="empty">
@@ -458,15 +478,11 @@ onBeforeUnmount(() => {
         <dl class="relay-review">
           <div><dt>{{ t("CMS 来源", "CMS Source") }}</dt><dd>{{ preview.config.cms_url || t("无", "None") }}</dd></div>
           <div><dt>{{ t("分类 ID", "Category ID") }}</dt><dd>{{ preview.config.category_id }}</dd></div>
-          <div v-if="preview.config.follow_group_id"><dt>{{ t("同步来源群", "Follow Source Group") }}</dt><dd>{{ preview.config.follow_group_id }}</dd></div>
-          <div><dt>{{ t("自动发送／间隔", "Automatic Sending / Interval") }}</dt><dd>{{ preview.config.enabled ? t("启用", "Enabled") : t("停用", "Disabled") }} / {{ preview.config.interval_minutes }} min</dd></div>
+          <div><dt>{{ t("点播词", "Keywords") }}</dt><dd>{{ preview.config.trigger_enabled ? preview.config.trigger_keywords.join('、') : t("关闭", "Off") }}</dd></div>
+          <div><dt>{{ t("跳过片头", "Skip intro") }}</dt><dd>{{ preview.config.skip_intro_seconds }} s</dd></div>
           <div><dt>{{ t("视频／剩余空间", "Video / Free Space") }}</dt><dd>{{ preview.config.max_video_mb }} MiB / {{ preview.config.min_free_gb }} GiB</dd></div>
         </dl>
-        <p role="status">{{ preview.config.enabled && preview.config.follow_group_id
-          ? t("确认后跟随来源群的新一轮发送，不补发历史。", "Confirmation follows new source rounds without historical replay.")
-          : preview.config.enabled
-          ? t("确认后按上述间隔自动发送到当前群。", "Confirmation schedules automatic delivery to this group.")
-          : t("确认后停用自动发送，保留手动单条入口。", "Confirmation disables automatic delivery and keeps manual single-video sending.") }}</p>
+        <p role="status">{{ t("仅当前群生效，不定时发送。", "Applies to this group only. No scheduled sends.") }}</p>
         <div class="relay-actions">
           <button type="button" :disabled="Boolean(pending)" @click="cancelPreview">{{ t("取消", "Cancel") }}</button>
           <button type="button" class="primary" :disabled="Boolean(pending)" @click="execute('commit')"><Check :size="16" />{{ t("确认保存", "Confirm Save") }}</button>
@@ -538,4 +554,8 @@ dd { margin: 4px 0 0; overflow-wrap: anywhere; }
   .relay-status { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .category-list button { width: 100%; justify-content: space-between; }
 }
+.relay-fields select { width: 100%; min-width: 0; padding: 8px; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 4px; }
+.intro-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.intro-presets button { padding: 6px; }
+button[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: -2px; }
 </style>

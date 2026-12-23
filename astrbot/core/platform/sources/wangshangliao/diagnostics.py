@@ -19,6 +19,9 @@ ERROR_LABELS = frozenset(
     {
         "transport",
         "transport_timeout",
+        "business_queue_timeout",
+        "moderation_lookup_timeout",
+        "mute_list_timeout",
         "operation_cancelled",
         "http_rejected",
         "business_rejected",
@@ -42,6 +45,14 @@ ERROR_LABELS = frozenset(
         "account_conflict",
         "nim_kicked",
         "nim_disconnected",
+        "disconnected",
+        "nim_serial_exhausted",
+        "heartbeat",
+        "nim_frame_too_large",
+        "frame_limit",
+        "property_limit",
+        "nim_socket_error",
+        "nim_sync_timeout",
         "nim_auth_rejected",
         "nim_auth_type_invalid",
         "nim_push_backpressure",
@@ -109,10 +120,16 @@ ERROR_LABELS = frozenset(
         "moderation_target",
         "moderation_member_absent",
         "automatic_existing_native_mute",
+        "member_directory_rejected",
+        "membership_unproven",
+        "membership_changed",
+        "operation_revoked",
+        "blacklist_permission",
         "blacklist_target_changed",
         "blacklist_member_unavailable",
         "blacklist_identity_changed",
         "blacklist_changed",
+        "blacklist_intent_stale",
         "blacklist_protected",
         "mute_list_identity",
         "mute_list_unavailable",
@@ -137,6 +154,10 @@ ERROR_LABELS = frozenset(
         "media_recognizer_failed",
         "media_recognizer_timeout",
         "media_download_failed",
+        "media_download_temporary",
+        "media_download_connection",
+        "media_download_timeout",
+        "media_download_tls",
     }
 )
 
@@ -222,7 +243,6 @@ class Diagnostics:
             not in {
                 "queue_wait",
                 "event_total",
-                "model_review",
                 "member_directory",
                 "event_loop",
                 "message_decode",
@@ -235,6 +255,7 @@ class Diagnostics:
                 "business_lock_wait",
                 "business_http",
                 "mute_http",
+                "mute_authorization",
                 "media_queue",
                 "media_download",
                 "media_recognizer",
@@ -294,8 +315,6 @@ class Diagnostics:
             provider_code: Bounded numeric provider status, never response text.
         """
         count = 1
-        if stage == "semantic" and type(duration_ms) is int:
-            self.observe("model_review", duration_ms / 1000)
         if stage in {"content_response", "flood_response"} and type(duration_ms) is int:
             self.observe("rule_total", duration_ms / 1000)
         stage, outcome, route, action = map(label, (stage, outcome, route, action))

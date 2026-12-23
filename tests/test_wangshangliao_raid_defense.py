@@ -647,6 +647,14 @@ async def test_invented_prefix_and_missing_callback_cannot_authorize_mute(defens
 @pytest.mark.asyncio
 async def test_existing_mute_is_never_shortened(defense, monkeypatch):
     runtime, adapter, _ = defense
+    adapter.get_moderation_members = AsyncMock(
+        return_value={
+            "complete": True,
+            "groupMemberInfo": [
+                {"userId": "2", "nimId": "20", "groupRole": "GROUP_ROLE_MEMBER"}
+            ],
+        }
+    )
     monkeypatch.setattr(raid_defense, "muted_member_ids", AsyncMock(return_value={"2"}))
     adapter.business.request.return_value = {
         "list": [
@@ -666,6 +674,11 @@ async def test_existing_mute_is_never_shortened(defense, monkeypatch):
         adapter, "5", "2", kind="burst", trigger="3", guard=lambda: None
     )
     assert result == "skipped"
+    adapter.get_moderation_members.assert_awaited_once_with("5", max_age=1)
+    assert (
+        raid_defense.muted_member_ids.await_args.kwargs["directory"]
+        is adapter.get_moderation_members.return_value
+    )
     adapter.execute_action.assert_not_awaited()
     assert RaidStore("fixture").snapshot("1", "5")["members"][0]["mute_until"] == 0
 

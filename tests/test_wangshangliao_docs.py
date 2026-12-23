@@ -139,7 +139,7 @@ def test_current_entry_points_use_latest_evidence_and_no_retired_ai_setup():
             assert retired not in text, (source, retired)
 
 
-def test_current_ai_sources_document_profile_selection_without_write_tools():
+def test_group_examples_do_not_offer_retired_ai_controls():
     examples = (
         ROOT / "dashboard/plugin-pages/wangshangliao/ConversationExamples.vue"
     ).read_text()
@@ -163,14 +163,12 @@ def test_current_ai_sources_document_profile_selection_without_write_tools():
         ) in guide
     page = (ROOT / "dashboard/plugin-pages/wangshangliao/OpenService.vue").read_text()
     assert "客服AI咨询" not in page
-    assert "群聊 / 热群AI默认配置" in page
-    assert "普通聊天自主接话" in page
-    editor = (
+    assert "群聊 / 热群AI默认配置" not in page
+    assert "普通聊天自主接话" not in page
+    assert "AIProfileEditor" not in page
+    assert not (
         ROOT / "dashboard/plugin-pages/wangshangliao/AIProfileEditor.vue"
-    ).read_text()
-    assert (
-        "AstrBot配置" in editor and "persona_id" in editor and "history_turns" in editor
-    )
+    ).exists()
 
 
 def test_bilingual_retirement_maps_keep_webui_finance_and_no_global_admin_grant():
@@ -212,7 +210,8 @@ def test_bilingual_retirement_maps_keep_webui_finance_and_no_global_admin_grant(
         ).read_text()
         for fragment in fragments:
             assert fragment in text, (locale, fragment)
-        for name in ("group-only-ai-zh-mobile.png", "group-only-matrix-en-desktop.png"):
+        assert "group-only-ai-zh-mobile.png" not in text
+        for name in ("raid-defense-mobile.png", "group-only-matrix-en-desktop.png"):
             assert name in text
             image = ROOT / "docs/public/images/wangshangliao" / name
             assert image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")

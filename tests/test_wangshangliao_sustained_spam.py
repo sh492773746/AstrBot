@@ -59,7 +59,7 @@ def test_normal_numbers_contacts_and_reports_are_not_new_ad_rules(text):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["image", "mixed", "repeated", "video", "forward"])
-async def test_sustained_disjoint_bursts_warn_three_times_then_mute(
+async def test_sustained_bursts_use_image_or_progressive_mute_threshold(
     fresh_bot, monkeypatch, mode
 ):
     if mode in {"video", "forward"}:
@@ -70,6 +70,7 @@ async def test_sustained_disjoint_bursts_warn_three_times_then_mute(
         )
     clock = time.time()
     monkeypatch.setattr(time, "time", lambda: clock)
+    first_mute = {"image": 4, "mixed": 9}.get(mode, 19)
     for n in range(20):
         mid = str(2000 + n)
         kind = (
@@ -85,7 +86,7 @@ async def test_sustained_disjoint_bursts_warn_three_times_then_mute(
         if n in {4, 9, 14, 19}:
             await handle(fresh_bot, mid, envelope)
         assert len([c for c in fresh_bot.calls if c[0] == "mute"]) == (
-            1 if n == 19 else 0
+            1 if n >= first_mute else 0
         )
         if n == 9:
             # Restore the original evidence, not just process-local burst counters.
@@ -106,11 +107,24 @@ async def test_sustained_disjoint_bursts_warn_three_times_then_mute(
         str(2000 + n) for n in range(20)
     ]
     with fresh_bot._review_store.connect() as db:
-        assert db.execute("SELECT warnings FROM moderation_cycles").fetchone() == (3,)
+        if mode == "image":
+            assert (
+                db.execute(
+                    "SELECT name FROM sqlite_master WHERE name='moderation_cycles'"
+                ).fetchone()
+                is None
+            )
+            return
+        warnings = 1 if mode == "mixed" else 3
+        assert db.execute("SELECT warnings FROM moderation_cycles").fetchone() == (
+            warnings,
+        )
         assert db.execute(
             "SELECT COUNT(*) FROM progressive_warnings WHERE status='accepted'"
-        ).fetchone() == (3,)
-        assert db.execute("SELECT COUNT(*) FROM flood_batches").fetchone() == (4,)
+        ).fetchone() == (warnings,)
+        assert db.execute("SELECT COUNT(*) FROM flood_batches").fetchone() == (
+            warnings + 1,
+        )
 
 
 @pytest.mark.asyncio
@@ -152,7 +166,7 @@ async def test_unknown_warning_receipt_is_not_retried_or_escalated(
     fresh_bot.nim.request.side_effect = unknown_trigger
     for n in range(20):
         mid = str(4000 + n)
-        envelope = await ingest(fresh_bot, mid, "", kind="image")
+        envelope = await ingest(fresh_bot, mid, f"normal-{n}")
         await handle(fresh_bot, mid, envelope)
         clock += 0.3
     with fresh_bot._review_store.connect() as db:

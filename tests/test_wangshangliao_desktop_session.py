@@ -23,6 +23,7 @@ from astrbot.core.platform.sources.wangshangliao.business import (
     BusinessError,
     Deployment,
 )
+from astrbot.core.platform.sources.wangshangliao.business_http import _exchange_business
 from astrbot.core.platform.sources.wangshangliao.registration import RegistrationManager
 
 DESKTOP_CLIENT = {
@@ -134,6 +135,20 @@ async def desktop_http(desktop_deployment):
             yield BusinessClient(deployment, http), seen, replies
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_only_test_call_acknowledgements_can_omit_payload(desktop_http):
+    client, seen, replies = desktop_http
+    client.jwt = "desktop-fixture"
+    replies.extend([({"code": 0}, {})] * 3)
+    for path in ("/v1/rtc/bind_live_user", "/v1/rtc/close_live_room"):
+        with pytest.raises(BusinessError, match="unsupported_route"):
+            await client.request(path, {})
+        assert await _exchange_business(client, path, {}) is None
+    with pytest.raises(BusinessError, match="response_invalid"):
+        await client.request("/v1/group/get-group-list", {"v": "0"})
+    assert len(seen) == 3
 
 
 @pytest.mark.asyncio

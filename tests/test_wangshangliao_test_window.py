@@ -33,14 +33,16 @@ def test_private_help_aliases_are_not_admitted(text):
 @pytest.mark.parametrize(
     "text", ["/new", "/stats", "/new other", "/stats other", "/reset", "/exec"]
 )
-def test_framework_commands_are_never_admitted_by_ai_only_window(text):
+def test_framework_commands_are_never_admitted_by_rules_only_window(text):
     receiver = SimpleNamespace(
         account="1", nim_account="901", enabled_groups={"5"}, stopping=asyncio.Event()
     )
     sender = SimpleNamespace(account="2", stopping=asyncio.Event())
     with pytest.raises(ProtocolError, match="^test_window_arguments$"):
         Window(receiver, sender, ["5"], ["private_ai"], [], 300, 1)
-    window = Window(receiver, sender, ["5"], ["group_ai"], [], 300, 1)
+    window = Window(
+        receiver, sender, ["5"], ["group_rules"], ["WSL_TEST_marker"], 300, 1
+    )
     receiver.test_window = window
     assert not hasattr(window, "send_command")
     assert not window.admit("private/2/peer", "m", {"sender": "2", "text": text})
@@ -57,7 +59,7 @@ def test_private_ai_scope_is_rejected_and_group_window_cannot_admit_it():
     b = SimpleNamespace(account="2", nim_account="902", stopping=asyncio.Event())
     with pytest.raises(ProtocolError, match="^test_window_arguments$"):
         Window(a, b, ["5"], ["private_ai"], [], 300, 1)
-    w = Window(a, b, ["5"], ["group_ai"], [], 300, 1)
+    w = Window(a, b, ["5"], ["group_commands"], [], 300, 1)
     a.test_window = w
     assert not hasattr(w, "send_command")
     assert not w.admit("private/2/peer", "c", {"sender": "2", "text": "/群管 禁言 1"})
@@ -75,20 +77,23 @@ def test_private_ai_scope_is_rejected_and_group_window_cannot_admit_it():
     assert not w.accepted and not w.replies
 
 
-def test_group_ai_requires_native_mention_and_is_bounded():
+def test_retired_ai_window_rejected_and_command_replies_are_bounded():
     a = SimpleNamespace(
         account="1", nim_account="901", enabled_groups={"5"}, stopping=asyncio.Event()
     )
     b = SimpleNamespace(account="2", stopping=asyncio.Event())
-    w = Window(a, b, ["5"], ["group_ai"], [], 300, 1)
+    with pytest.raises(ProtocolError, match="^test_window_arguments$"):
+        Window(a, b, ["5"], ["group_ai"], [], 300, 1)
+    w = Window(a, b, ["5"], ["group_commands"], [], 300, 1)
     payload = {"sender": "2", "text": "@bot hello", "mentions": ["901"]}
     assert not w.admit("5", "fake", {**payload, "mentions": []})
     assert not w.admit("5", "wrong", {**payload, "mentions": ["902"]})
+    assert not w.admit("5", "mention", payload)
+    payload["text"] = "排名"
     assert not w.admit("6", "other", payload)
-    assert not w.admit("5", "command", {**payload, "text": "排名"})
     assert not w.admit("5", "slash", {**payload, "text": "/help"})
     assert not w.admit("5", "sender", {**payload, "sender": "3"})
-    assert w.admit("5", "m", payload) == "group_ai"
+    assert w.admit("5", "m", payload) == "group_commands"
     assert not w.admit("5", "second", payload)
     assert w.reply("5", "m", "operation")
     assert w.reply("5", "m", "operation")
@@ -99,7 +104,7 @@ def test_group_ai_requires_native_mention_and_is_bounded():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled,active", [(True, True), (False, True), (True, False)])
-async def test_group_ai_event_requires_reply_switch_and_live_window(
+async def test_group_command_event_requires_reply_switch_and_live_window(
     monkeypatch, enabled, active
 ):
     from unittest.mock import AsyncMock
@@ -116,7 +121,7 @@ async def test_group_ai_event_requires_reply_switch_and_live_window(
     msg.type = MessageType.GROUP_MESSAGE
     msg.self_id, msg.session_id, msg.group_id, msg.message_id = "1", "1/5", "5", "m"
     msg.sender = MessageMember("2", "Test")
-    msg.message_str, msg.message = "hello", [Plain("hello")]
+    msg.message_str, msg.message = "排名", [Plain("排名")]
     platform = SimpleNamespace(
         account="1",
         nim_account="901",
@@ -128,13 +133,14 @@ async def test_group_ai_event_requires_reply_switch_and_live_window(
         meta=lambda: PlatformMetadata("wangshangliao", "test", id="test"),
     )
     sender = SimpleNamespace(account="2", stopping=asyncio.Event())
-    window = Window(platform, sender, ["5"], ["group_ai"], [], 300, 1)
+    window = Window(platform, sender, ["5"], ["group_commands"], [], 300, 1)
     platform.test_window = window
-    window.admit("5", "m", {"sender": "2", "text": "hello", "mentions": ["901"]})
+    assert window.admit("5", "m", {"sender": "2", "text": "排名"}) == "group_commands"
     if not active:
         window.expires = 0
     event = native.WangshangliaoEvent(msg, platform, True)
-    event.set_extra("wsl_test_scope", "group_ai")
+    event.set_extra("wsl_test_scope", "group_commands")
+    event.set_extra("wsl_command_result", True)
     await event.send(MessageChain([Plain("reply")]))
     await event.send(MessageChain([Plain("second reply")]))
     assert platform.send_reply_text.await_count == int(enabled and active)
@@ -175,7 +181,9 @@ async def test_ai_event_reply_is_retired_regardless_of_private_switch(
     sender = SimpleNamespace(account="2", nim_account="902", stopping=asyncio.Event())
     with pytest.raises(ProtocolError, match="^test_window_arguments$"):
         Window(platform, sender, ["5"], ["private_ai"], [], 300, 1)
-    platform.test_window = Window(platform, sender, ["5"], ["group_ai"], [], 300, 1)
+    platform.test_window = Window(
+        platform, sender, ["5"], ["group_commands"], [], 300, 1
+    )
     assert not platform.test_window.admit(
         "private/2/OTAy",
         "m",

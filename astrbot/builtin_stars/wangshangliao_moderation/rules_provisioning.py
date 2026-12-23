@@ -8,7 +8,6 @@ import time
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .group_ai import DEFAULT
 from .group_management import native_manager_ids
 from .open_store import (
     DEFAULT_GROUP_RULES,
@@ -182,18 +181,6 @@ async def provision_rules(service, call):
                 "UPDATE tenants SET active=1,paused=0,auto_claim=0,admission='verified',"
                 "rules_only=1,managers=?,rules=?,version=version+1 WHERE account=? AND group_id=?",
                 (json.dumps([manager]), json.dumps(rules), account, group),
-            )
-            old = db.execute(
-                "SELECT config,version FROM group_ai WHERE account=? AND group_id=?",
-                (account, group),
-            ).fetchone()
-            config = {**DEFAULT, **(json.loads(old["config"]) if old else {})}
-            config.update(enabled=False, mentions=False, autonomous=False, idle=False)
-            db.execute(
-                "INSERT INTO group_ai(account,group_id,version,config) VALUES(?,?,?,?) "
-                "ON CONFLICT(account,group_id) DO UPDATE SET "
-                "version=excluded.version,config=excluded.config",
-                (account, group, old["version"] + 1 if old else 1, json.dumps(config)),
             )
             service.store.log(
                 db,

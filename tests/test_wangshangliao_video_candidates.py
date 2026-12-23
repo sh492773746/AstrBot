@@ -25,7 +25,12 @@ from tests.test_wangshangliao_video_delivery import flow as flow
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "reason",
-    ["video_duration_limit", "video_format_unsupported", "video_media_invalid"],
+    [
+        "video_duration_limit",
+        "video_format_unsupported",
+        "video_media_invalid",
+        "video_compression_timeout",
+    ],
 )
 async def test_bad_local_format_advances_to_next_candidate_in_same_round(
     monkeypatch, prepared, reason
@@ -64,7 +69,14 @@ async def test_bad_local_format_advances_to_next_candidate_in_same_round(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["video_duration_limit", "video_format_unsupported"])
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "video_duration_limit",
+        "video_format_unsupported",
+        "video_compression_timeout",
+    ],
+)
 async def test_all_candidates_rejected_preserve_actionable_reason(
     monkeypatch, prepared, reason
 ):
@@ -182,12 +194,12 @@ async def test_candidate_cooldown_isolates_account_group_source_version_and_expi
 ):
     now = time.time()
     rows = [
-        ("43506527", "1459282", video_relay.TMZYZ_CMS_URL, 1, 11, now + 300),
-        ("other", "1459282", video_relay.TMZYZ_CMS_URL, 1, 12, now + 300),
-        ("43506527", "other", video_relay.TMZYZ_CMS_URL, 1, 13, now + 300),
+        ("43506527", "1459282", video_relay.SEX8ZY_CMS_URL, 1, 11, now + 300),
+        ("other", "1459282", video_relay.SEX8ZY_CMS_URL, 1, 12, now + 300),
+        ("43506527", "other", video_relay.SEX8ZY_CMS_URL, 1, 13, now + 300),
         ("43506527", "1459282", "https://other.example.com/api", 1, 14, now + 300),
-        ("43506527", "1459282", video_relay.TMZYZ_CMS_URL, 2, 15, now + 300),
-        ("43506527", "1459282", video_relay.TMZYZ_CMS_URL, 1, 16, now - 1),
+        ("43506527", "1459282", video_relay.SEX8ZY_CMS_URL, 2, 15, now + 300),
+        ("43506527", "1459282", video_relay.SEX8ZY_CMS_URL, 1, 16, now - 1),
     ]
     with video_relay.database(flow.path) as db:
         db.executemany(
@@ -298,7 +310,7 @@ async def test_duration_limit_is_not_misreported_as_codec_failure(
             },
             {"codec_type": "audio", "codec_name": "aac"},
         ],
-        "format": {"duration": "1620.254331"},
+        "format": {"duration": str(native_video.VIDEO_DURATION_LIMIT + 1)},
     }
     process = AsyncMock(return_value=json.dumps(probe).encode())
     monkeypatch.setattr(native_video, "_media_process", process)
@@ -311,6 +323,8 @@ async def test_duration_limit_is_not_misreported_as_codec_failure(
 
 @pytest.mark.asyncio
 async def test_duration_failure_is_actionable_and_cleans_job_files(flow, monkeypatch):
+    segment = AsyncMock(side_effect=ProtocolError("video_duration_limit"))
+    monkeypatch.setattr(delivery, "prepare_video_segments", segment)
     monkeypatch.setattr(
         delivery,
         "prepare_video",
@@ -320,6 +334,7 @@ async def test_duration_failure_is_actionable_and_cleans_job_files(flow, monkeyp
 
     with pytest.raises(ApiError) as caught:
         await call(flow)
+    segment.assert_awaited_once()
     assert caught.value.data == {"code": "video_duration_limit"}
     with video_relay.database(flow.path) as db:
         assert tuple(

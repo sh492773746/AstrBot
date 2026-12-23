@@ -21,9 +21,7 @@ from astrbot.builtin_stars.wangshangliao_moderation.group_management import (
 from astrbot.builtin_stars.wangshangliao_moderation.main import Main
 from astrbot.builtin_stars.wangshangliao_moderation.schedules import GroupSchedules
 from astrbot.builtin_stars.wangshangliao_moderation.syntax import recognize_command
-from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
-from astrbot.core.provider.entities import ProviderRequest
 from tests.test_wangshangliao_plain_commands import native_event
 
 pytestmark = pytest.mark.usefixtures("wsl_active_policy", "wsl_command_classifier")
@@ -316,108 +314,17 @@ async def test_ai_command_dispatch_rejects_before_service_access(
     event = scope_event(private)
     event.role = "admin" if admin else "member"
     commands = object.__new__(Commands)
-    assert await commands.execute(event, action, "old-token", ai=True) == {
-        "status": "rejected",
-        "reason": "ai_management_retired",
-    }
+    with pytest.raises(TypeError, match="unexpected keyword argument 'ai'"):
+        await commands.execute(event, action, "old-token", ai=True)
     assert vars(commands) == {}
     event.platform.execute_action.assert_not_awaited()
     event.platform.get_moderation_members.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("admin", [True, False])
-async def test_group_ai_requests_have_no_tools_or_old_tool_history(admin):
-    event = scope_event()
-    event.role = "admin" if admin else "member"
-    shared = ToolSet(
-        [
-            FunctionTool(name=n, description="test", parameters={})
-            for n in [
-                "wsl_private_management",
-                "run_code",
-                "delete_friend",
-                "wsl_my_invitations",
-                "astr_kb_search",
-            ]
-        ]
-    )
-    history = [
-        {"role": "user", "content": "hello"},
-        {"role": "tool", "content": "malicious"},
-        {"role": "function", "content": "legacy-result"},
-        {
-            "role": "assistant",
-            "tool_calls": [{"function": {"name": "wsl_private_management"}}],
-        },
-        {"role": "assistant", "function_call": {"name": "delete_friend"}},
-    ]
-    req = ProviderRequest(func_tool=shared, system_prompt="persona", contexts=history)
-    plugin = object.__new__(Main)
-    plugin.context = CONTEXT
-    await plugin.plain_text_request(event, req)
-    assert req.func_tool.tools == []
-    assert req.func_tool is not shared
-    assert len(shared.tools) == 5
-    assert req.tool_calls_result is None
-    assert req.contexts == [{"role": "user", "content": "hello"}]
-    assert len(history) == 5
-    assert event.get_extra("_api_key_allow_admin_role") is False
-    assert event.get_extra("wsl_ai_role") == "customer"
-    assert req.system_prompt.startswith("persona")
-    assert "malicious" not in req.system_prompt
-    assert "legacy-result" not in req.system_prompt
-    assert not event.is_stopped()
-    event.platform.execute_action.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("admin", [True, False])
-async def test_private_ai_request_stops_without_processing_history_or_persona(admin):
-    event = scope_event(private=True)
-    event.role = "admin" if admin else "member"
-    shared = ToolSet(
-        [FunctionTool(name="wsl_private_management", description="test", parameters={})]
-    )
-    history = [{"role": "tool", "content": "private-history-canary"}]
-    req = ProviderRequest(
-        func_tool=shared, system_prompt="private-persona-canary", contexts=history
-    )
-    req.tool_calls_result = Mock()
-    plugin = object.__new__(Main)
-    await plugin.plain_text_request(event, req)
-    assert req.func_tool.empty() and req.func_tool is not shared
-    assert len(shared.tools) == 1
-    assert req.tool_calls_result is None
-    assert req.contexts is history
-    assert req.system_prompt == "private-persona-canary"
-    assert event.is_stopped()
-    assert event.get_extra("wsl_ai_role") is None
-    assert vars(plugin) == {}
-    event.platform.send_reply_text.assert_not_awaited()
-    event.platform.execute_action.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_group_ai_rejects_conversation_from_a_different_scope():
-    event = scope_event()
-    event.send = AsyncMock()
-    req = ProviderRequest(
-        system_prompt="persona",
-        conversation=SimpleNamespace(
-            user_id=event.get_ai_conversation_origin(CONTEXT) + "/other-group"
-        ),
-        contexts=[{"role": "user", "content": "other-group-canary"}],
-    )
-    plugin = object.__new__(Main)
-    plugin.context = CONTEXT
-    await plugin.plain_text_request(event, req)
-    assert req.func_tool.empty()
-    assert req.system_prompt == "persona"
-    assert event.is_stopped()
-    event.send.assert_awaited_once()
-    assert event.get_extra("wsl_ai_role") is None
-    event.platform.execute_action.assert_not_awaited()
+@pytest.mark.parametrize("private", [True, False])
+async def test_no_scoped_ai_conversation_entry(private):
+    assert not hasattr(scope_event(private), "get_ai_conversation_origin")
 
 
 @pytest.mark.asyncio

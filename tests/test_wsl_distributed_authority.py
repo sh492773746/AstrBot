@@ -8,10 +8,7 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 
-from astrbot.builtin_stars.wangshangliao_moderation.command_menu import (
-    CommandMenu,
-    Session,
-)
+from astrbot.builtin_stars.wangshangliao_moderation.command_menu import CommandMenu
 from astrbot.builtin_stars.wangshangliao_moderation.open_store import (
     DEFAULT_RULES,
     OpenError,
@@ -90,7 +87,7 @@ def test_pause_resume_revokes_old_manager_confirmation(
     )
     members = {"1": "1001", "2": "1002", "3": "1003"}
     settings = store.settings()
-    store.configure(settings["version"], True, 20, 1000, "offline:pause")
+    store.configure(settings["version"], True, "offline:pause")
     with pytest.raises(OpenError):
         store.confirm_manager(
             token,
@@ -102,7 +99,7 @@ def test_pause_resume_revokes_old_manager_confirmation(
             members,
             eligible_managers={"2"},
         )
-    store.configure(store.settings()["version"], False, 20, 1000, "offline:resume")
+    store.configure(store.settings()["version"], False, "offline:resume")
 
     # Reopening proves that revocation is durable, not just a menu/cache check.
     restored = OpenStore(store.path.parent)
@@ -136,8 +133,8 @@ def test_pause_revokes_manager_previews_across_accounts_and_groups(authority_sto
             "1002",
         )
         previews.append((row, token))
-    store.configure(store.settings()["version"], True, 20, 1000, "offline:pause")
-    store.configure(store.settings()["version"], False, 20, 1000, "offline:resume")
+    store.configure(store.settings()["version"], True, "offline:pause")
+    store.configure(store.settings()["version"], False, "offline:resume")
     for row, token in previews:
         with pytest.raises(OpenError, match="confirmation_invalid"):
             store.confirm_manager(
@@ -153,7 +150,7 @@ def test_pause_revokes_manager_previews_across_accounts_and_groups(authority_sto
         assert store.tenant(row["account"], row["group_id"]) == row
 
 
-def test_limit_only_update_preserves_preview_and_fresh_post_resume_preview_works(
+def test_unpaused_update_preserves_preview_and_fresh_post_resume_preview_works(
     authority_store,
 ):
     store = authority_store
@@ -169,7 +166,7 @@ def test_limit_only_update_preserves_preview_and_fresh_post_resume_preview_works
         "add",
         "1002",
     )
-    store.configure(store.settings()["version"], False, 20, 999, "offline:limits")
+    store.configure(store.settings()["version"], False, "offline:active")
     store.confirm_manager(
         token,
         "1",
@@ -180,8 +177,8 @@ def test_limit_only_update_preserves_preview_and_fresh_post_resume_preview_works
         {"1": "1001", "2": "1002"},
         eligible_managers={"2"},
     )
-    store.configure(store.settings()["version"], True, 20, 999, "offline:pause")
-    store.configure(store.settings()["version"], False, 20, 999, "offline:resume")
+    store.configure(store.settings()["version"], True, "offline:pause")
+    store.configure(store.settings()["version"], False, "offline:resume")
     row = store.tenant("99", "5")
     fresh = store.preview_manager(
         "99",
@@ -218,7 +215,7 @@ def test_pause_preserves_independently_authorized_control_recovery(authority_sto
         ["1", "2"],
         False,
     )
-    store.configure(store.settings()["version"], True, 20, 1000, "offline:pause")
+    store.configure(store.settings()["version"], True, "offline:pause")
     store.change(
         "99",
         "5",
@@ -258,7 +255,7 @@ def test_failed_pause_rolls_back_settings_and_token_revocation(
     with monkeypatch.context() as patch:
         patch.setattr(store, "log", fail_audit)
         with pytest.raises(RuntimeError, match="offline_audit_failure"):
-            store.configure(settings["version"], True, 20, 1000, "offline:pause")
+            store.configure(settings["version"], True, "offline:pause")
     assert store.settings() == settings
     store.confirm_manager(
         token,
@@ -338,7 +335,7 @@ def menu_event():
     """Build a transport-bound event without any live platform methods.
 
     Returns:
-        Synthetic group event suitable for billing-consent key checks.
+        Synthetic group event suitable for command scope checks.
     """
     return SimpleNamespace(
         platform=SimpleNamespace(account="99"),
@@ -355,9 +352,8 @@ def test_menu_state_isolated_from_other_transport_scopes(menu_event, scope):
     menu = CommandMenu(SimpleNamespace())
     original = menu.key(menu_event)
     assert original is not None
-    state = Session(expires=time.monotonic() + 60, confirm="确认本群扣费")
-    menu.sessions[original] = state
-    assert menu.accepts(menu_event, "1")
+    assert menu.accepts(menu_event, "取消")
+    assert not menu.accepts(menu_event, "1")
     if scope == "peer":
         menu_event.actor_identity = replace(
             menu_event.actor_identity, peer="other-peer"
@@ -372,7 +368,7 @@ def test_menu_state_isolated_from_other_transport_scopes(menu_event, scope):
     assert menu.key(menu_event) is not None
     assert menu.key(menu_event) != original
     assert not menu.accepts(menu_event, "1")
-    assert menu.sessions == {original: state}
+    assert not hasattr(menu, "sessions")
 
 
 @pytest.mark.parametrize("change", ["account", "sender", "missing_peer"])
@@ -393,10 +389,9 @@ def test_private_or_groupless_event_cannot_reuse_group_consent(
     menu = CommandMenu(SimpleNamespace())
     original = menu.key(menu_event)
     assert original is not None
-    state = Session(expires=time.monotonic() + 60, confirm="确认本群扣费")
-    menu.sessions[original] = state
+    assert menu.accepts(menu_event, "取消")
     menu_event.is_private_chat = lambda: private
     menu_event.get_group_id = lambda: group
     assert menu.key(menu_event) is None
     assert all(not menu.accepts(menu_event, text) for text in ("1", "取消", "0"))
-    assert menu.sessions == {original: state}
+    assert not hasattr(menu, "sessions")

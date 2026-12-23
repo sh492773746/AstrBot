@@ -129,7 +129,7 @@ def lifecycle(tmp_path, monkeypatch):
 
     adapter.business = SimpleNamespace(request=AsyncMock(side_effect=request))
 
-    async def refresh_members(group):
+    async def refresh_members(group, *, background=False):
         result = await module.member_directory(adapter.business, group)
         adapter.members[group] = {
             row["userId"]: row["nimId"] for row in result["groupMemberInfo"]
@@ -319,8 +319,8 @@ async def test_bot_without_native_admin_can_be_bound_but_never_punishes(lifecycl
     state["own_role"] = "GROUP_ROLE_MEMBER"
     await service.refresh()
     reply = await service.activate(module.ActivationContext(adapter, "1", 1), "5")
-    assert "本群已开通" in reply and "本群功能暂不可用" in reply
-    assert "设为群管理员" in reply and "广告拦截和防刷屏已开启" not in reply
+    assert "本群已开通" in reply and "未执行" in reply
+    assert "设为本群管理员" in reply and "广告拦截和防刷屏已开启" not in reply
     row = service.store.tenant("99", "5")
     assert row["active"] and row["managers"] == ["1"]
     policy = service.policy_values("99", {"enabled_groups": [], "moderation": {}})
@@ -633,7 +633,7 @@ async def test_delayed_kick_after_new_join_never_erases_current_group(lifecycle)
     assert row["epoch"] == old["epoch"]
 
 
-def test_departure_preserves_ownership_other_accounts_quotas_and_rejects_old_code(
+def test_departure_preserves_ownership_other_accounts_and_rejects_old_code(
     tmp_path,
 ):
     store = OpenStore(tmp_path)
@@ -656,7 +656,6 @@ def test_departure_preserves_ownership_other_accounts_quotas_and_rejects_old_cod
     other = copy.deepcopy(
         [t for t in store.tenants() if (t["account"], t["group_id"]) != ("99", "5")]
     )
-    store.reserve("peer/1", "quota-preserved")
     epoch = store.depart("99", "5", old["epoch"], "native/777")
     row = store.tenant("99", "5")
     assert (
@@ -678,7 +677,7 @@ def test_departure_preserves_ownership_other_accounts_quotas_and_rejects_old_cod
     assert [
         t for t in store.tenants() if (t["account"], t["group_id"]) != ("99", "5")
     ] == other
-    assert store.usage()["used"] == 1
+    assert not hasattr(store, "reserve") and not hasattr(store, "usage")
 
 
 @pytest.mark.asyncio

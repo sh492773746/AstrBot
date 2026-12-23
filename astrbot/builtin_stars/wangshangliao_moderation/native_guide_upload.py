@@ -143,7 +143,11 @@ async def upload_verified_image(
         account = client.fields[3]
         if type(account) is not int or not 0 < account < 1 << 30:
             raise BusinessError("reauth_required", 401)
-        async with client.lock:
+        # Serialize uploads per account without holding the signed business
+        # lane during the POST and both potentially slow CDN readbacks.
+        if not hasattr(client, "image_upload_lock"):
+            client.image_upload_lock = asyncio.Lock()
+        async with client.image_upload_lock:
             token = client.jwt
             if (
                 type(token) is not str
@@ -154,22 +158,23 @@ async def upload_verified_image(
                 raise BusinessError("reauth_required", 401)
 
             async def check():
-                previous = getattr(client, "_authorization_task", None)
-                client._authorization_task = asyncio.current_task()
-                try:
-                    checked = authorize()
-                    if inspect.isawaitable(checked):
-                        await checked
-                finally:
-                    client._authorization_task = previous
-                if (
-                    client.deployment is not deployment
-                    or deployment.origin.rstrip("/") != origin
-                    or client.fields[3] != account
-                    or client.jwt != token
-                    or REVIEWED_MEDIA_ENDPOINTS.get(origin) != endpoints
-                ):
-                    raise BusinessError("guide_upload_scope_changed")
+                async with client.lock:
+                    previous = getattr(client, "_authorization_task", None)
+                    client._authorization_task = asyncio.current_task()
+                    try:
+                        checked = authorize()
+                        if inspect.isawaitable(checked):
+                            await checked
+                    finally:
+                        client._authorization_task = previous
+                    if (
+                        client.deployment is not deployment
+                        or deployment.origin.rstrip("/") != origin
+                        or client.fields[3] != account
+                        or client.jwt != token
+                        or REVIEWED_MEDIA_ENDPOINTS.get(origin) != endpoints
+                    ):
+                        raise BusinessError("guide_upload_scope_changed")
 
             await check()
             form = aiohttp.FormData()

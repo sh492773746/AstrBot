@@ -8,6 +8,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from astrbot.core.platform.sources.wangshangliao.directory import member_account_ids
+
 from .custom_rules import normalize
 from .member_exemptions import read_exemptions, set_exemption
 from .open_store import OpenError
@@ -156,7 +158,10 @@ class MemberWhitelist:
             or tenant_version is not None
             and tenant_version != tenant["version"]
             or event is not None
-            and not service.management.allowed(event, group)
+            and (
+                group != event.get_group_id()
+                or not service.management.allowed(event, group)
+            )
             or event is None
             and not actor.startswith("dashboard/")
         ):
@@ -215,7 +220,7 @@ class MemberWhitelist:
             adapter.config.get("_business_revision"),
             service.management.versions.get(service.management.key(adapter, group), 0),
         )
-        if event is not None:
+        if event is not None and operation in {"search", "preview", "commit"}:
             choices = service.plugin.commands.selections.get(
                 (
                     id(adapter),
@@ -247,6 +252,13 @@ class MemberWhitelist:
             and str(row.get("nimId", "")).isascii()
             and str(row.get("nimId", "")).isdigit()
         }
+        numbers = member_account_ids(members.values()) if event is None else {}
+
+        def number_fields(uid, peer):
+            if uid in numbers and str(eligible.get(uid, {}).get("nimId", "")) == peer:
+                return {"account_id": numbers[uid]}
+            return {}
+
         visible = []
         for uid, entry in entries.items():
             live = eligible.get(uid, {})
@@ -259,6 +271,7 @@ class MemberWhitelist:
                 {
                     "id": uid,
                     "name": name,
+                    **number_fields(uid, entry["peer"]),
                     **(
                         {"source": entry["source"], "count": entry["count"]}
                         if entry.get("source") == "daily_top30"
@@ -415,7 +428,18 @@ class MemberWhitelist:
                 raise OpenError("member_whitelist_query")
             candidates = []
             source = eligible if mode == "add" else entries
-            if mode == "remove" and query in source:
+            exact = {
+                uid
+                for uid, number in numbers.items()
+                if number == query
+                and uid in source
+                and (mode == "add" or number_fields(uid, source[uid]["peer"]))
+            }
+            if event is None and query in source:
+                exact.add(query)
+            if exact:
+                source = {uid: source[uid] for uid in sorted(exact)}
+            elif mode == "remove" and query in source:
                 source = {query: source[query]}
             for uid, row in source.items():
                 if mode == "add" and uid in entries:
@@ -432,8 +456,10 @@ class MemberWhitelist:
                 )
                 if mode == "remove":
                     names.append(row["name"])
-                if any(normalize(query) in normalize(name) for name in names) or (
-                    mode == "remove" and query == uid
+                if (
+                    uid in exact
+                    or any(normalize(query) in normalize(name) for name in names)
+                    or (mode == "remove" and query == uid)
                 ):
                     candidates.append(
                         {
@@ -474,7 +500,12 @@ class MemberWhitelist:
                 "selection": selection if candidates else "",
                 "version": version,
                 "members": [
-                    {"id": row["id"], "name": row["name"]} for row in candidates
+                    {
+                        "id": row["id"],
+                        "name": row["name"],
+                        **number_fields(row["id"], row["peer"]),
+                    }
+                    for row in candidates
                 ],
             }
         saved = self.pending.get(selection if operation == "preview" else token)
@@ -529,7 +560,11 @@ class MemberWhitelist:
                 "token": token,
                 "version": version,
                 "mode": saved["mode"],
-                "member": {"id": candidate["id"], "name": candidate["name"]},
+                "member": {
+                    "id": candidate["id"],
+                    "name": candidate["name"],
+                    **number_fields(candidate["id"], candidate["peer"]),
+                },
             }
         self.pending.pop(token, None)
         await asyncio.to_thread(
@@ -564,10 +599,8 @@ class MemberWhitelist:
         session = self.service.navigation.key(event)
         if action == "添加白名单":
             self.cancel(event)
-            return "添加已简化：请到目标群，用客户端真正@一名成员并发送「白名单」，直接加入，无需搜索或确认。"
-        if action == "白名单" and argument and event.is_private_chat():
-            return "请到目标群，用客户端真正@一名成员并发送「白名单」，即可直接加入。"
-        group = self.service.navigation.stamp(event)[3]
+            return "请真正 @ 一名成员，发送「加白」。"
+        group = event.get_group_id()
         if not group:
             return "请先发送「群列表」「选择群 序号」，再搜索该群成员。"
         options = {}
@@ -581,10 +614,6 @@ class MemberWhitelist:
                 for peer in payload["mentions"]
             )
         ):
-            if event.is_private_chat():
-                return (
-                    "请到目标群，用客户端真正@一名成员并发送「白名单」，即可直接加入。"
-                )
             result = await self.run(
                 event.platform,
                 group,
@@ -594,13 +623,13 @@ class MemberWhitelist:
                 event=event,
             )
             return (
-                f"{result['member']}已在本群发言白名单，无需重复加入。"
+                f"已在白名单：{result['member']}。"
                 if result.get("already")
-                else f"已加入本群发言白名单：{result['member']}。已有禁言不会自动解除。"
+                else f"已加入白名单：{result['member']}。不自动解禁。"
             )
         if action == "移除白名单":
             if not argument:
-                return "请在本群真正@一名成员并发送「删白」，或发送「删白 对方名称」；收到搜索结果后选择并确认，当前尚未移出任何成员。"
+                return "请真正 @ 一人或发送「删白 名称」，再选择并确认。"
             operation = "search"
             options = {
                 "mode": "remove",
@@ -640,14 +669,7 @@ class MemberWhitelist:
                 return (
                     "【本群发言白名单】\n"
                     + ("\n".join(lines) or "暂无本群成员。")
-                    + (
-                        "\n添加：群内真正@一名成员＋「白名单」，直接加入，无需搜索或确认。"
-                        "\n移除：真正@一名成员＋「删白」，或发送「删白 名称」，收到搜索结果后选择并确认。"
-                        "\n仅豁免本群自动禁言、撤回；不授予管理权限，不会自动解除已有禁言。"
-                        "\n昨日前20名且昨日有效发言至少101条自动进入，"
-                        "每次有效文字聊天刷新7天保留期；连续7天未有效聊天退出。"
-                        "撤回消息不计数；手动移出不按历史资格加回，须重新达标。"
-                    )
+                    + "\n真正 @ 成员：加白／删白（删白须确认）。"
                 )
             return "【本群成员搜索结果】\n" + (
                 "\n".join(lines) + "\n发送「选择白名单 序号」，核对后再确认。"

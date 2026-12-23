@@ -51,6 +51,7 @@ def test_all_action_authorization_combinations(
         (True, True, True),
         (False, False, True),
         (False, True, False),
+        (False, True, True),
     ],
 )
 async def test_disabled_message_model_entry_count_zero(
@@ -97,9 +98,5 @@ async def test_disabled_message_model_entry_count_zero(
     event.is_at_or_wake_command = True
     async for _ in process.process(event):
         pass
-    if private:
-        counter.assert_not_awaited()
-    else:
-        # Positive control proves the group counter reaches the model entry.
-        counter.assert_awaited_once()
+    counter.assert_not_awaited()
     event.processing_completion.cancel()

@@ -231,15 +231,11 @@ def test_invalid_policy(value):
         validate_policy(value)
 
 
-def test_valid_semantic_and_automatic_kick_policy():
+def test_retired_semantic_and_valid_automatic_kick_policy():
+    with pytest.raises(ValueError, match="moderation_config"):
+        validate_policy({"semantic": {"enabled": True, "provider_id": "model"}})
     validate_policy(
         {
-            "semantic": {
-                "enabled": True,
-                "provider_id": "model",
-                "timeout_seconds": 12,
-                "context_limit": 20,
-            },
             "auto_kick": {"5": True},
             "card_suffix": {"5": "·员工👨‍👩‍👧‍👦", "6": ""},
         }

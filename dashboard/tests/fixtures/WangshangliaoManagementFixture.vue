@@ -12,39 +12,11 @@ const groups = ["5", "6"].map((group_id, index) => ({
   },
 }));
 const state: any = {
-  mode: "integrated", groups, group_ai: [{
-    account: "1", group_id: "5", version: 1, config: {
-      enabled: true, mentions: true, autonomous: false, idle: false,
-      interval_minutes: 15, daily_limit: 0, start_hour: 9, end_hour: 23,
-      topic: "友善、轻松的日常交流，不发布广告。",
-    },
-    readiness: { ready: false, reasons: [
-      "模型调用尚未开放：供应商硬预算未核验。",
-      "热群模型计费依据未配置、已失效或已暂停。",
-    ] },
-  }],
+  mode: "integrated", groups,
   accounts: [{ instance_id: "fixture", account: "1", nickname: "测试机器人", state: "online", enabled_groups: 0 }],
-  settings: { version: 1, paused: 0, global_limit: 100000 },
-  ai_budget: { confirmed: false, provider: "", version: 1 },
+  settings: { version: 1, paused: 0 },
   allocated_count: 2, operating_count: 0, group_limit: 20, queue_health: [],
-  usage: { used: 0, exempt_used: 0 }, admins: [], model: {}, ai_profiles: [
-    { kind: "group", account: "", group_id: "", version: 1, selection: {
-      config_id: "test", persona_id: "", provider_id: "", temperature: 0.8,
-      top_p: 1, max_tokens: 256, history_turns: 4,
-    } },
-  ],
-  ai_choices: {
-    configs: [
-      { id: "test", name: "测试配置", compatible: true },
-      { id: "unrelated", name: "无关Telegram配置", compatible: true },
-    ],
-    personas: [{ id: "unrelated", name: "无关人格" }],
-  },
-  providers: [], audit: [],
-  billing: {
-    settings: { version: 1, contact_name: "", contact: "", monthly_micro: 0 },
-    pools: [], payers: [], prices: [], notices: [], unknown: [],
-  },
+  audit: [],
 };
 const query = new URLSearchParams(location.search);
 const business = new Map<string, any>();
@@ -134,14 +106,12 @@ const bridge = {
     if (request.action === "page_schema") return {
       schema_version: 1, id: "fixture",
       fields: { properties: {
-        wording: { maxLength: 4000 }, style: { enum: ["简洁", "亲切", "正式"] },
-        length: { minimum: 50, maximum: 2000 }, knowledge: { maxItems: 100, items: { maxLength: 8192 } },
         keywords: { maxItems: 100 }, ads: { maxItems: 20 },
       } },
     };
     if (request.action === "command_capabilities") return { commands: [
       { command: "关键词回复", role: "group_manager", locations: ["group", "private"], preview: false },
-      { command: "开启自主接话", role: "server", locations: ["group", "private"], preview: false },
+      { command: "定时广告", role: "group_manager", locations: ["group"], preview: true },
     ] };
     if (request.action === "tenant_members") return {
       members: [

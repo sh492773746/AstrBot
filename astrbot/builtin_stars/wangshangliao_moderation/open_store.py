@@ -1,4 +1,4 @@
-"""Transactional open-service tenants, confirmations and model admission."""
+"""Transactional open-service tenants and confirmations."""
 
 import hashlib
 import json
@@ -6,9 +6,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 
 class OpenError(ValueError):
@@ -109,32 +107,10 @@ class OpenStore:
                     PRIMARY KEY(account,group_id,message));
                 CREATE TABLE IF NOT EXISTS settings(
                     id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,
-                    paused INTEGER NOT NULL,personal_limit INTEGER NOT NULL,
-                    global_limit INTEGER NOT NULL);
-                INSERT OR IGNORE INTO settings VALUES(1,1,0,20,1000);
-                CREATE TABLE IF NOT EXISTS calls(
-                    request TEXT PRIMARY KEY,sender TEXT,day TEXT,exempt INTEGER,
-                    created REAL,state TEXT);
-                CREATE INDEX IF NOT EXISTS calls_day ON calls(day,sender,exempt);
-                CREATE INDEX IF NOT EXISTS calls_sender_time ON calls(sender,created);
+                    paused INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS audit(
                     id INTEGER PRIMARY KEY,created REAL,actor TEXT,account TEXT,
                     group_id TEXT,action TEXT,detail TEXT);
-                CREATE TABLE IF NOT EXISTS quota_admins(uid TEXT PRIMARY KEY);
-                CREATE TABLE IF NOT EXISTS quota_aliases(
-                    principal TEXT PRIMARY KEY,uid TEXT UNIQUE);
-                CREATE TABLE IF NOT EXISTS manager_quotas(
-                    account TEXT,group_id TEXT,uid TEXT,daily_limit INTEGER NOT NULL,
-                    version INTEGER NOT NULL,PRIMARY KEY(account,group_id,uid));
-                CREATE TABLE IF NOT EXISTS group_ai(
-                    account TEXT,group_id TEXT,version INTEGER NOT NULL,
-                    config TEXT NOT NULL,owner TEXT NOT NULL DEFAULT '',
-                    last_attempt REAL NOT NULL DEFAULT 0,
-                    blocked TEXT NOT NULL DEFAULT '',
-                    PRIMARY KEY(account,group_id));
-                CREATE TABLE IF NOT EXISTS ai_profiles(
-                    kind TEXT,account TEXT,group_id TEXT,version INTEGER NOT NULL,
-                    selection TEXT NOT NULL,PRIMARY KEY(kind,account,group_id));
                 CREATE TABLE IF NOT EXISTS retired_groups(group_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS actor_bindings(
                     account TEXT,uid TEXT,peer TEXT,checked REAL,conflicted INTEGER DEFAULT 0,
@@ -143,17 +119,13 @@ class OpenStore:
                     ON actor_bindings(account,peer);
                 CREATE TABLE IF NOT EXISTS account_labels(
                     account TEXT PRIMARY KEY,peer TEXT,nickname TEXT,checked REAL);
-                CREATE TABLE IF NOT EXISTS ai_budget(
-                    id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,
-                    confirmed INTEGER NOT NULL,provider TEXT NOT NULL,evidence TEXT NOT NULL,
-                    checked REAL NOT NULL);
-                INSERT OR IGNORE INTO ai_budget(id,version,confirmed,provider,evidence,checked)
-                    VALUES(1,1,0,'','',0);
                 CREATE TABLE IF NOT EXISTS membership_notices(
                     account TEXT,team TEXT,message TEXT,kind TEXT,event_at REAL,
                     state TEXT NOT NULL DEFAULT 'pending',
                     PRIMARY KEY(account,team,message));
             """)
+            if not db.execute("SELECT 1 FROM settings WHERE id=1").fetchone():
+                db.execute("INSERT INTO settings(id,version,paused) VALUES(1,1,0)")
             columns = {r["name"] for r in db.execute("PRAGMA table_info(tenants)")}
             for name, definition in {
                 "admission": "TEXT NOT NULL DEFAULT 'legacy'",
@@ -171,12 +143,6 @@ class OpenStore:
                 db.execute(
                     "ALTER TABLE tenants ADD COLUMN auto_claim INTEGER NOT NULL DEFAULT 0"
                 )
-            if "binding" not in {
-                r["name"] for r in db.execute("PRAGMA table_info(ai_budget)")
-            }:
-                db.execute(
-                    "ALTER TABLE ai_budget ADD COLUMN binding TEXT NOT NULL DEFAULT ''"
-                )
         self.path.chmod(0o600)
 
     def remember_roster(self, account, rows, *, guard=None):
@@ -188,27 +154,49 @@ class OpenStore:
             guard: Account and operation revocation check.
         """
         with self.connect(write=True, guard=guard) as db:
-            for uid, member in rows.items():
-                peer = str(member["nimId"])
-                conflict = db.execute(
-                    "SELECT 1 FROM actor_bindings WHERE account=? AND uid=? AND peer<>? "
-                    "UNION ALL "
-                    "SELECT 1 FROM actor_bindings WHERE account=? AND peer=? AND uid<>? "
-                    "LIMIT 1",
-                    (account, uid, peer, account, peer, uid),
-                ).fetchone()
-                if conflict:
+            # A complete roster normally contains already verified bindings.
+            # Refresh only exact, unambiguous matches in bulk under the same
+            # writer lock. New and conflicting pairs keep the ordered path.
+            bindings = [(uid, str(row["nimId"])) for uid, row in rows.items()]
+            checked = time.time()
+            for offset in range(0, len(bindings), 400):
+                batch = bindings[offset : offset + 400]
+                uids = tuple(uid for uid, _ in batch)
+                marks = ",".join("?" for _ in uids)
+                known = dict(
                     db.execute(
-                        "UPDATE actor_bindings SET conflicted=1 WHERE account=? "
-                        "AND (uid=? OR peer=?)",
-                        (account, uid, peer),
+                        f"SELECT uid,peer FROM actor_bindings AS b WHERE account=? AND uid IN ({marks}) "
+                        "AND NOT EXISTS (SELECT 1 FROM actor_bindings AS other "
+                        "WHERE other.account=b.account AND other.peer=b.peer AND other.uid<>b.uid)",
+                        (account, *uids),
+                    )
+                )
+                if all(known.get(uid) == peer for uid, peer in batch):
+                    db.execute(
+                        f"UPDATE actor_bindings SET checked=? WHERE account=? AND uid IN ({marks})",
+                        (checked, account, *uids),
                     )
                     continue
-                db.execute(
-                    "INSERT INTO actor_bindings(account,uid,peer,checked) VALUES(?,?,?,?) "
-                    "ON CONFLICT(account,uid) DO UPDATE SET checked=excluded.checked",
-                    (account, uid, peer, time.time()),
-                )
+                for uid, peer in batch:
+                    conflict = db.execute(
+                        "SELECT 1 FROM actor_bindings WHERE account=? AND uid=? AND peer<>? "
+                        "UNION ALL "
+                        "SELECT 1 FROM actor_bindings WHERE account=? AND peer=? AND uid<>? "
+                        "LIMIT 1",
+                        (account, uid, peer, account, peer, uid),
+                    ).fetchone()
+                    if conflict:
+                        db.execute(
+                            "UPDATE actor_bindings SET conflicted=1 WHERE account=? "
+                            "AND (uid=? OR peer=?)",
+                            (account, uid, peer),
+                        )
+                        continue
+                    db.execute(
+                        "INSERT INTO actor_bindings(account,uid,peer,checked) VALUES(?,?,?,?) "
+                        "ON CONFLICT(account,uid) DO UPDATE SET checked=excluded.checked",
+                        (account, uid, peer, checked),
+                    )
 
     def verified_actor(self, account, uid, peer):
         """Read only recent, unambiguous bindings produced by complete rosters."""
@@ -248,45 +236,6 @@ class OpenStore:
                 if binding["uid"] in users and binding["peer"]
             }
 
-    def budget(self):
-        """Read the default-deny provider hard-budget gate."""
-        with self.connect() as db:
-            return dict(db.execute("SELECT * FROM ai_budget WHERE id=1").fetchone())
-
-    def confirm_budget(
-        self, version, confirmed, provider, evidence, actor, *, binding=""
-    ):
-        """Record authenticated total-control verification of a provider hard cap."""
-        if (
-            type(version) is not int
-            or type(confirmed) is not bool
-            or not isinstance(provider, str)
-            or not 0 < len(provider) <= 256
-            or not isinstance(evidence, str)
-            or len(evidence) > 500
-            or confirmed
-            and not evidence.strip()
-        ):
-            raise OpenError("budget_invalid")
-        with self.connect(write=True) as db:
-            if (
-                db.execute(
-                    "UPDATE ai_budget SET version=version+1,confirmed=?,provider=?,evidence=?,checked=?,binding=? "
-                    "WHERE id=1 AND version=?",
-                    (
-                        confirmed,
-                        provider,
-                        evidence.strip(),
-                        time.time(),
-                        binding,
-                        version,
-                    ),
-                ).rowcount
-                != 1
-            ):
-                raise OpenError("budget_changed")
-            self.log(db, actor, "", "", "budget_verified", {"confirmed": confirmed})
-
     @contextmanager
     def connect(self, *, write=False, guard=None):
         """Own a short connection and optionally a serializable write transaction."""
@@ -312,114 +261,21 @@ class OpenStore:
         )
 
     def settings(self):
-        """Return the current versioned service limits."""
+        """Return only service controls, also for pre-migration databases."""
         with self.connect() as db:
-            return dict(db.execute("SELECT * FROM settings").fetchone())
-
-    def usage(self):
-        """Return current Beijing-day usage without exposing prompts or model replies."""
-        day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-        with self.connect() as db:
-            row = db.execute(
-                "SELECT SUM(exempt=0),SUM(exempt=1) FROM calls WHERE day=? AND state<>'not_sent'",
-                (day,),
-            ).fetchone()
-        return {"day": day, "used": row[0] or 0, "exempt_used": row[1] or 0}
-
-    def quota_admins(self):
-        """Read local quota exemptions without changing AstrBot's global roles.
-
-        Returns:
-            Durable account identifiers configured by total control.
-        """
-        with self.connect() as db:
-            return [
-                r[0] for r in db.execute("SELECT uid FROM quota_admins ORDER BY uid")
-            ]
-
-    def manager_quotas(self):
-        """Return total-control quota overrides, never chat authority."""
-        with self.connect() as db:
-            return [
-                dict(r)
-                for r in db.execute(
-                    "SELECT * FROM manager_quotas ORDER BY account,group_id,uid"
-                )
-            ]
-
-    def set_manager_quota(
-        self, account, group, uid, limit, version, tenant_version, actor, *, guard
-    ):
-        """Set a daily override only for an existing manager in the exact tenant."""
-        if (
-            type(version) is not int
-            or type(tenant_version) is not int
-            or type(limit) is not int
-            or not 0 <= limit <= 1000
-        ):
-            raise OpenError("manager_quota_invalid")
-        with self.connect(write=True, guard=guard) as db:
-            tenant = db.execute(
-                "SELECT * FROM tenants WHERE account=? AND group_id=?",
-                (account, group),
-            ).fetchone()
-            if not tenant or tenant["version"] != tenant_version:
-                raise OpenError("tenant_changed")
-            self.management_guard(db, tenant, actor, control=True)
-            if uid not in json.loads(tenant["managers"]):
-                raise OpenError("manager_required")
-            default = db.execute("SELECT personal_limit FROM settings").fetchone()[0]
-            if limit and limit < default:
-                raise OpenError("manager_quota_invalid")
-            current = db.execute(
-                "SELECT version FROM manager_quotas WHERE account=? AND group_id=? AND uid=?",
-                (account, group, uid),
-            ).fetchone()
-            if (current["version"] if current else 0) != version:
-                raise OpenError("quota_changed")
-            # Keep a tombstone version so deleting/recreating an override cannot
-            # make an old browser confirmation current again.
-            db.execute(
-                "INSERT INTO manager_quotas VALUES(?,?,?,?,?) "
-                "ON CONFLICT(account,group_id,uid) DO UPDATE SET "
-                "daily_limit=excluded.daily_limit,version=excluded.version",
-                (account, group, uid, limit, version + 1),
-            )
-            self.log(
-                db, actor, account, group, "manager_quota", {"uid": uid, "limit": limit}
+            return dict(
+                db.execute("SELECT version,paused FROM settings WHERE id=1").fetchone()
             )
 
-    def configure(
-        self, version, paused, personal_limit, global_limit, actor, *, admins=None
-    ):
-        """Change bounded quotas and revoke chat manager previews when paused."""
-        if (
-            type(version) is not int
-            or type(paused) is not bool
-            or type(personal_limit) is not int
-            or not 1 <= personal_limit <= 1000
-            or type(global_limit) is not int
-            or not 1 <= global_limit <= 100000
-        ):
+    def configure(self, version, paused, actor):
+        """Change service state and revoke manager previews when paused."""
+        if type(version) is not int or type(paused) is not bool:
             raise OpenError("settings_invalid")
         with self.connect(write=True) as db:
-            if admins is not None and (
-                not isinstance(admins, list)
-                or len(admins) > 20
-                or any(
-                    not isinstance(u, str)
-                    or not u.isascii()
-                    or not u.isdigit()
-                    or not 0 < int(u) < 1 << 30
-                    for u in admins
-                )
-            ):
-                raise OpenError("admins_invalid")
             if (
                 db.execute(
-                    "UPDATE settings SET version=version+1,paused=?,personal_limit=?,global_limit=? "
-                    "WHERE version=?",
-                    (paused, personal_limit, global_limit, version),
+                    "UPDATE settings SET version=version+1,paused=? WHERE version=?",
+                    (paused, version),
                 ).rowcount
                 != 1
             ):
@@ -427,12 +283,6 @@ class OpenStore:
             if paused:
                 db.execute(
                     "UPDATE capabilities SET used=1 WHERE kind='manager' AND used=0"
-                )
-            if admins is not None:
-                db.execute("DELETE FROM quota_admins")
-                db.executemany(
-                    "INSERT INTO quota_admins VALUES(?)",
-                    [(u,) for u in dict.fromkeys(admins)],
                 )
             self.log(db, actor, "", "", "configure")
 
@@ -500,9 +350,6 @@ class OpenStore:
                 "capabilities",
                 "audit",
                 "tenants",
-                "manager_quotas",
-                "group_ai",
-                "ai_profiles",
             ):
                 db.execute(f"DELETE FROM {table} WHERE group_id=?", (group,))
             tables = {
@@ -874,11 +721,6 @@ class OpenStore:
                 "DELETE FROM capabilities WHERE account=? AND group_id=?",
                 (account, group),
             )
-            for table in ("manager_quotas", "group_ai", "ai_profiles"):
-                db.execute(
-                    f"DELETE FROM {table} WHERE account=? AND group_id=?",
-                    (account, group),
-                )
             tables = {
                 r[0]
                 for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -1519,73 +1361,6 @@ class OpenStore:
         ):
             raise OpenError("permission_denied")
 
-    def reserve(
-        self, sender, request, *, exempt=False, now=None, account="", verified_uid=""
-    ):
-        """Reserve a billable call once; unknown outcomes remain counted on restart."""
-        now = time.time() if now is None else now
-        with self.connect(write=True) as db:
-            limits = [
-                row["daily_limit"]
-                for row in db.execute(
-                    "SELECT q.daily_limit,t.managers FROM manager_quotas q "
-                    "JOIN tenants t USING(account,group_id) "
-                    "WHERE q.account=? AND q.uid=? AND t.active=1 AND t.present=1 "
-                    "AND t.paused=0 AND t.admission IN ('legacy','verified') "
-                    "AND t.native_role IN ('GROUP_ROLE_ADMIN','GROUP_ROLE_OWNER') "
-                    "AND t.cleanup_epoch<=t.cleanup_done "
-                    "AND NOT EXISTS(SELECT 1 FROM membership_notices n "
-                    "WHERE n.account=t.account AND n.team=t.team AND n.state='pending' "
-                    "AND n.kind IN ('kick','leave','role_lost'))",
-                    (account, verified_uid),
-                )
-                if verified_uid and verified_uid in json.loads(row["managers"])
-            ]
-            self._reserve(
-                db, sender, request, exempt, now, personal_limit=max(limits, default=0)
-            )
-
-    @staticmethod
-    def _reserve(db, sender, request, exempt, now, *, personal_limit=0):
-        """Enforce the shared atomic public AI budget."""
-        day = datetime.fromtimestamp(now, ZoneInfo("Asia/Shanghai")).date().isoformat()
-        settings = db.execute("SELECT * FROM settings").fetchone()
-        if settings["paused"]:
-            raise OpenError("service_paused")
-        if db.execute("SELECT 1 FROM calls WHERE request=?", (request,)).fetchone():
-            raise OpenError("request_duplicate")
-        recent = db.execute(
-            "SELECT MAX(created) FROM calls WHERE sender=? AND state<>'not_sent'",
-            (sender,),
-        ).fetchone()[0]
-        if recent is not None and now - recent < 5:
-            raise OpenError("chat_cooldown")
-        if not exempt:
-            personal = db.execute(
-                "SELECT COUNT(*) FROM calls WHERE day=? AND sender=? AND exempt=0 AND state<>'not_sent'",
-                (day, sender),
-            ).fetchone()[0]
-            total = db.execute(
-                "SELECT COUNT(*) FROM calls WHERE day=? AND exempt=0 AND state<>'not_sent'",
-                (day,),
-            ).fetchone()[0]
-            limit = max(settings["personal_limit"], personal_limit)
-            if personal >= limit:
-                raise OpenError("personal_quota")
-            if total >= settings["global_limit"]:
-                raise OpenError("global_quota")
-        db.execute(
-            "INSERT INTO calls VALUES(?,?,?,?,?,'reserved')",
-            (request, sender, day, exempt, now),
-        )
-
-    def finish(self, request, state):
-        """Record outcomes without refunding calls that may have reached the provider."""
-        if state not in {"completed", "unknown", "rejected", "not_sent"}:
-            raise OpenError("call_state_invalid")
-        with self.connect(write=True) as db:
-            db.execute("UPDATE calls SET state=? WHERE request=?", (state, request))
-
     def audit(self):
         """Return bounded recent administrative events without any capabilities."""
         with self.connect() as db:
@@ -1593,21 +1368,6 @@ class OpenStore:
                 dict(r)
                 for r in db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 100")
             ]
-
-    def link_principal(self, uid, principal):
-        """Preserve legacy daily usage when a verified sender adopts its transport key."""
-        with self.connect(write=True) as db:
-            conflict = db.execute(
-                "SELECT 1 FROM quota_aliases WHERE (uid=? AND principal<>?) "
-                "OR (principal=? AND uid<>?)",
-                (uid, principal, principal, uid),
-            ).fetchone()
-            if conflict:
-                raise OpenError("private_identity_unverified")
-            db.execute(
-                "INSERT OR IGNORE INTO quota_aliases VALUES(?,?)", (principal, uid)
-            )
-            db.execute("UPDATE calls SET sender=? WHERE sender=?", (principal, uid))
 
     def save_label(self, account, peer, nickname):
         """Save only the bot's global nickname from its verified own member record."""
@@ -1627,32 +1387,12 @@ class OpenStore:
             ).fetchone()
             return row[0] if row else ""
 
-    @staticmethod
-    def model_binding(model):
-        """Fingerprint an exact server-owned model credential without exposing it."""
-        return hashlib.sha256(
-            json.dumps(
-                [model.get(k, "") for k in ("base_url", "model", "api_key")],
-            ).encode()
-        ).hexdigest()
-
     def prune(self, *, now=None):
         """Bound completed metadata retention without deleting uncertain operations."""
         now = time.time() if now is None else now
         with self.connect(write=True) as db:
-            db.execute(
-                "DELETE FROM calls WHERE created<? AND state IN ('completed','rejected','not_sent')",
-                (now - 90 * 86400,),
-            )
             db.execute("DELETE FROM capabilities WHERE expires<?", (now - 90 * 86400,))
             db.execute("DELETE FROM audit WHERE created<?", (now - 90 * 86400,))
-            if db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_operations'"
-            ).fetchone():
-                db.execute(
-                    "DELETE FROM knowledge_operations WHERE created<?",
-                    (now - 90 * 86400,),
-                )
             db.execute(
                 "DELETE FROM membership_notices WHERE event_at<? AND state<>'pending'",
                 (now - 90 * 86400,),

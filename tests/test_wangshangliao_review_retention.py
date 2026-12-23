@@ -34,12 +34,6 @@ def content(store, mid, status="muted", warning="accepted", *, account="1", stam
     """Seed one complete or uncertain message and associated audit context."""
     assert store.observe(account, "5", mid, "2", "external_promotion", stamp, 0)
     store.finish(account, "5", mid, status, warning, error="transport")
-    store.save_review(account, "5", mid, {"decision": "violation"}, "fixture")
-    with store.connect() as db:
-        db.execute(
-            "UPDATE semantic_reviews SET created=? WHERE account=? AND message=?",
-            (stamp, account, mid),
-        )
 
 
 def flood(
@@ -146,7 +140,7 @@ def test_only_expired_complete_content_and_owned_errors_are_removed(store, statu
     result = store.prune("1", now=NOW)
     assert result["content_violations"] == 1
     assert result["content_rule_errors"] == 1
-    assert result["semantic_reviews"] == 1
+    assert "semantic_reviews" not in snapshot(store)
     assert all(type(count) is int for count in result.values())
     assert store.content_outcome("1", "5", "expired") == "not_applied"
     assert store.content_outcome("1", "5", "yesterday") == "muted"
@@ -403,7 +397,6 @@ def test_retired_flood_watermark_never_moves_backwards(store):
     "table,clock,index",
     [
         ("content_violations", "observed", "content_retention"),
-        ("semantic_reviews", "created", "semantic_retention"),
         ("moderation_action_audit", "created", "action_retention"),
         ("flood_batches", "last_seen", "flood_retention"),
     ],
@@ -501,7 +494,7 @@ async def test_competing_maintenance_is_skipped_without_waiting(store):
 def test_sql_time_budget_rolls_back_instead_of_partially_cleaning(store, monkeypatch):
     with store.connect() as db:
         db.executemany(
-            "INSERT INTO semantic_reviews VALUES('1','5',?,'{}','fixture',?)",
+            "INSERT INTO content_violations VALUES('1','5',?,'2','message_flood',?,0,'muted','none')",
             [(str(n), OLD) for n in range(1000)],
         )
     before = snapshot(store)

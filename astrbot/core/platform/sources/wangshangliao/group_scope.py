@@ -29,7 +29,6 @@ def group_config(config, group):
         "image_digits_recall": rules.get("image_digits_recall", False),
         "mute_keywords": list(rules["keywords"]),
         "kick_keywords": [],
-        "semantic": {"enabled": False},
         "progressive_mute": True,
         "recall_enabled": True,
         "manual_kick_only": True,

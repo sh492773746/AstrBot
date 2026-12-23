@@ -10,6 +10,7 @@ import sqlite3
 import time
 import uuid
 from datetime import datetime, timezone
+from typing import NamedTuple
 
 import aiohttp
 
@@ -26,8 +27,15 @@ from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.platform import PlatformStatus
 
 from . import wire
-from .business import SECURITY_ERRORS, BusinessClient, BusinessError, Deployment
-from .diagnostics import Diagnostics
+from .business import (
+    SECURITY_ERRORS,
+    UNAVAILABLE_GROUP_REASONS,
+    BusinessClient,
+    BusinessError,
+    Deployment,
+)
+from .business_http import DIRECTORY_WAIT_SECONDS, lookup_seconds, mute_lookup_window
+from .diagnostics import Diagnostics, failure_evidence
 from .directory import member_directory
 from .event import (
     WangshangliaoEvent,
@@ -42,6 +50,33 @@ from .storage import Ledger, Vault, instance_dir
 from .text import plain_text, redact_reply
 
 ACTIVE_ACCOUNTS: set[str] = set()
+
+
+class _RosterFailure(NamedTuple):
+    """Negative evidence only. A refusal never authorizes use of cached members."""
+
+    account: str
+    business: BusinessClient
+    failed_at: float
+    attempts: int
+    binding: tuple
+    code: int
+    reason: str
+    error: str = "business_rejected"
+
+    def delay(self, *, automatic: bool) -> int:
+        """Keep manual checks responsive while slowing scheduled recovery probes."""
+        if self.error in {"transport_timeout", "business_queue_timeout"}:
+            return min(4, 2 ** (self.attempts - 1))
+        if self.code == -1:
+            return min(30, 2 ** (self.attempts - 1))
+        if not automatic and self.reason != "rate_limited":
+            return 3
+        if self.reason in UNAVAILABLE_GROUP_REASONS:
+            # A stale catalog may keep listing a missing or dissolved group.
+            # Manual checks and changes of binding still bypass the long delay.
+            return min(24, 6 * 2 ** (self.attempts - 1)) * 3600
+        return min(300, 60 * 2 ** (self.attempts - 1))
 
 
 def _text_message(
@@ -116,39 +151,64 @@ def _notification_peer(value) -> str:
     return text
 
 
-def team_invite_notification(outer: dict) -> dict | None:
-    """Extract a native normal-team invitation notification without routing text.
+def team_invite_notification(outer: dict, *, include_notices=False) -> dict | None:
+    """Extract native invitation evidence or bounded diagnostic metadata.
 
     A type-5 NIM notification is provider metadata, not a group message.  It is
     kept separately as join evidence. Its sender is the join operator, possibly
     the approving owner, and is not proof of the business recruiter.
+
+    Args:
+        outer: Authenticated group transport envelope.
+        include_notices: Include archive-only non-invitation subtype metadata.
+
+    Returns:
+        Validated invitation, metadata without a body, or None for malformed data.
     """
     if outer.get(0) != "1" or outer.get(8) != "5":
         return None
     encoded = outer.get(10)
-    if not isinstance(encoded, str) or not 0 < len(encoded.encode()) <= 16384:
-        return None
     try:
+        if not isinstance(encoded, str) or not 0 < len(encoded.encode()) <= 16384:
+            return None
         notice = json.loads(encoded)
-        if not isinstance(notice, dict) or notice.get("id") != 0:
+        if not isinstance(notice, dict) or type(notice.get("id")) is not int:
+            return None
+        subtype = notice["id"]
+        if not 0 <= subtype <= 65535 or (subtype and not include_notices):
             return None
         data = notice.get("data")
         if isinstance(data, str):
             if not 0 < len(data.encode()) <= 16384:
                 return None
             data = json.loads(data)
-        if not isinstance(data, dict) or not isinstance(data.get("ids"), list):
+        if not isinstance(data, dict):
             return None
-        members = [_notification_peer(item) for item in data["ids"]]
-    except (TypeError, ValueError, json.JSONDecodeError):
+        ids = data.get("ids", [])
+        if not isinstance(ids, list) or len(ids) > 200:
+            return None
+        members = [_notification_peer(item) for item in ids]
+    except (TypeError, ValueError, RecursionError):
         return None
     inviter = _notification_peer(outer.get(2))
-    if (
-        not inviter
-        or not members
-        or len(members) > 200
-        or any(not item for item in members)
-    ):
+    if not inviter or not all(members):
+        return None
+    if subtype:
+        # The same membership shapes as self_membership_notice, but never
+        # synthesize trusted joins, role changes or penalties for other users.
+        known = (
+            subtype in {2, 403}
+            or (subtype in {1, 7, 8, 402, 407, 408} and bool(members))
+            or (
+                subtype in {5, 9, 401, 410, 411}
+                and bool(members or _notification_peer(data.get("id")))
+            )
+        )
+        return {
+            "kind": "team_notice" if known else "unknown_team_notice",
+            "notice_id": subtype,
+        }
+    if not members:
         return None
     return {
         "kind": "team_invite",
@@ -163,6 +223,8 @@ class WangshangliaoAdapter(Platform):
 
     supports_operation_ids = True
     supports_welcome_recall = True
+    supports_signup_snapshot = True
+    supports_recall_directory_check = True
 
     @property
     def config(self):
@@ -237,6 +299,8 @@ class WangshangliaoAdapter(Platform):
             "invalid_packets": 0,
             "decode_failures": 0,
             "unsupported_formats": 0,
+            "unsupported_transport_messages": 0,
+            "team_notices": 0,
             "plaintext_notices": 0,
             "unverified_messages": 0,
         }
@@ -312,6 +376,7 @@ class WangshangliaoAdapter(Platform):
         """Restore a saved session and reconnect transport without password retries."""
         self.runner = asyncio.current_task()
         claimed = False
+        phase = "startup"
         try:
             if not self.account or self.account in ACTIVE_ACCOUNTS:
                 raise wire.ProtocolError("account_already_active")
@@ -349,14 +414,23 @@ class WangshangliaoAdapter(Platform):
                 self.connection_state = "reconnecting"
                 self.next_retry_at = None
                 consumer = None
+                warmup = None
+                phase = "im_token"
+                phase_start = time.monotonic()
                 retry_wait = min(30, delay * (1 + secrets.randbelow(251) / 1000))
                 try:
                     token = await self.business.refresh_nim_token()
                     saved["nim_token"] = token
                     self.vault.save(saved)
-                    await self.load_groups()
+                    phase = "group_list"
+                    phase_start = time.monotonic()
+                    await self.load_groups(preload=False)
+                    phase = "connect"
+                    phase_start = time.monotonic()
                     self.nim = NimClient(self.http)
                     await self.nim.connect(deployment, saved["nim_id"], token)
+                    phase = "initial_sync"
+                    phase_start = time.monotonic()
                     async with self.ledger.db.execute(
                         "SELECT cursor FROM sync WHERE account=?", (self.account,)
                     ) as cursor:
@@ -391,12 +465,22 @@ class WangshangliaoAdapter(Platform):
                         raise wire.ProtocolError("nim_push_backpressure") from None
                     self.heartbeat_task = asyncio.create_task(self.keep_alive())
                     self.diagnostics.emit("connection", "online")
+                    phase = "stream"
+                    phase_start = time.monotonic()
                     self.connection_state = "online"
                     self.current_error = ""
                     self.last_connected_at = time.time()
                     self.status = PlatformStatus.RUNNING
                     delay = 1
                     self.dispatch_wakeup.set()
+                    # Cold groups must not delay the first sync. The push reader
+                    # verifies missing identities through the same per-group lock.
+                    warmup = asyncio.create_task(self._warm_group_members())
+                    done, _ = await asyncio.wait(
+                        (consumer, warmup), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if warmup in done:
+                        await warmup
                     await consumer
                 except asyncio.CancelledError:
                     raise
@@ -406,6 +490,10 @@ class WangshangliaoAdapter(Platform):
                         if isinstance(exc, wire.ProtocolError)
                         else "connection_failed"
                     )
+                    if phase == "initial_sync" and isinstance(
+                        exc, asyncio.TimeoutError
+                    ):
+                        label = "nim_sync_timeout"
                     self.current_error = label
                     if label in {
                         "reauth_required",
@@ -420,7 +508,7 @@ class WangshangliaoAdapter(Platform):
                         "client_check_failed",
                         "client_upgrade_required",
                     }:
-                        raise wire.ProtocolError(label) from None
+                        raise
                     self.diagnostics.emit(
                         "connection",
                         "rate_limited"
@@ -428,12 +516,22 @@ class WangshangliaoAdapter(Platform):
                         else "retry_scheduled",
                         failed=True,
                         error=label,
+                        action=phase,
+                        duration_ms=int((time.monotonic() - phase_start) * 1000),
+                        provider_code=getattr(
+                            getattr(self.nim, "socket", None), "close_code", None
+                        )
+                        if phase in {"initial_sync", "stream"}
+                        else getattr(exc, "number", None),
                     )
                     self.connection_state = "reconnecting"
                     if isinstance(exc, BusinessError) and label == "rate_limited":
                         self.connection_state = "rate_limited"
                         retry_wait = max(retry_wait, exc.retry_after)
                 finally:
+                    if warmup is not None:
+                        warmup.cancel()
+                        await asyncio.gather(warmup, return_exceptions=True)
                     if consumer:
                         consumer.cancel()
                         await asyncio.gather(consumer, return_exceptions=True)
@@ -469,6 +567,8 @@ class WangshangliaoAdapter(Platform):
                 failed=True,
                 terminal=True,
                 error=self.current_error,
+                action=phase,
+                provider_code=getattr(exc, "number", None),
             )
             self.record_error(
                 str(exc) if isinstance(exc, wire.ProtocolError) else "startup_failed"
@@ -512,7 +612,15 @@ class WangshangliaoAdapter(Platform):
                 await self.nim.heartbeat()
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            if not self.stopping.is_set() and not self.nim.closed.is_set():
+                self.diagnostics.emit(
+                    "connection",
+                    "heartbeat_failed",
+                    failed=True,
+                    action="stream",
+                    error=failure_evidence(exc)["error"],
+                )
             await self.nim.close()
 
     async def consume_nim_pushes(self, nim) -> None:
@@ -591,8 +699,12 @@ class WangshangliaoAdapter(Platform):
         if nim.closed.is_set():
             raise wire.ProtocolError(nim.error)
 
-    async def load_groups(self) -> None:
-        """Discover all groups but fetch member identities only in policy scope."""
+    async def load_groups(self, *, preload: bool = True) -> None:
+        """Discover groups and reset membership before a new connection.
+
+        Args:
+            preload: Load member identities now for explicit directory refreshes.
+        """
         data = await self.business.request("/v1/group/get-group-list", {"v": "0"})
         if not isinstance(data, dict) or any(
             not isinstance(data.get(key), list) for key in ("owner", "member")
@@ -627,9 +739,24 @@ class WangshangliaoAdapter(Platform):
         self.group_catalog = catalog
         self.members = {}
         self.group_directory_state = {}
-        for group_id in groups:
+        self.member_refresh_at.clear()
+        if preload:
+            await self._warm_group_members()
+
+    async def _warm_group_members(self) -> None:
+        """Populate missing rosters sequentially for this catalog only."""
+        catalog = self.groups
+        for group_id, team in tuple(catalog.items()):
+            if self.groups is not catalog or self.stopping.is_set():
+                return
+            if (
+                group_id not in self.enabled_groups
+                or catalog.get(group_id) != team
+                or self.group_directory_state.get(group_id, {}).get("complete")
+            ):
+                continue
             try:
-                await self.refresh_member_mapping(group_id)
+                await self.refresh_member_mapping(group_id, background=True)
             except (wire.ProtocolError, aiohttp.ClientError, TimeoutError) as exc:
                 if str(exc) in {
                     "reauth_required",
@@ -638,16 +765,25 @@ class WangshangliaoAdapter(Platform):
                     *SECURITY_ERRORS.values(),
                 }:
                     raise
+                if isinstance(exc, BusinessError) and exc.number == 1001:
+                    # The shared reader already recorded the scoped refusal.
+                    continue
                 self.diagnostics.emit(
                     "directory",
                     "unavailable",
-                    group_id,
+                    group=group_id,
                     failed=True,
                     error="member_directory_unavailable",
+                    provider_code=getattr(exc, "number", None),
                 )
 
     async def refresh_member_mapping(
-        self, group: str, *, bounded: bool = False, max_age: float = 0
+        self,
+        group: str,
+        *,
+        bounded: bool = False,
+        max_age: float = 0,
+        background: bool = False,
     ) -> dict | None:
         """Publish a complete roster atomically, coalescing overlapping reads.
 
@@ -655,6 +791,7 @@ class WangshangliaoAdapter(Platform):
             group: Enabled business group ID.
             bounded: Limit mismatch-triggered requests to one per thirty seconds.
             max_age: Maximum snapshot age for non-executing reads; zero disables TTL.
+            background: Apply the longer automatic roster polling backoff.
 
         Returns:
             Validated roster, or None when a bounded refresh is throttled.
@@ -662,7 +799,7 @@ class WangshangliaoAdapter(Platform):
         Raises:
             ProtocolError: If the roster cannot establish consistent identities.
         """
-        from contextlib import nullcontext
+        from contextlib import AsyncExitStack
 
         account, business = self.account, self.business
         nim = getattr(self, "nim", None)
@@ -673,7 +810,17 @@ class WangshangliaoAdapter(Platform):
         if failures is None:
             failures = self.member_refresh_failures = {}
 
-        def identity():
+        # A push can arrive before the initial sync reply. Only its bounded
+        # identity lookup may span the same socket becoming online.
+        initial_push = (
+            bounded
+            and nim is not None
+            and getattr(self, "connection_state", None) == "reconnecting"
+            and getattr(business, "_authorization_task", None)
+            is not asyncio.current_task()
+        )
+
+        def identity(*, include_connection=True):
             """Capture the account, transport and policy generation.
 
             Returns:
@@ -685,13 +832,16 @@ class WangshangliaoAdapter(Platform):
                 enabled = self.enabled_groups
             stopping = getattr(self, "stopping", None)
             fields = getattr(self.business, "fields", None)
+            state = getattr(self, "connection_state", None)
+            if initial_push and state == "reconnecting":
+                state = "online"
             return (
                 self.account,
                 id(self.business),
-                id(getattr(self, "nim", None)),
+                id(getattr(self, "nim", None)) if include_connection else None,
                 self.nim_account,
                 self.groups.get(group),
-                getattr(self, "connection_state", None),
+                state if include_connection else None,
                 group in enabled,
                 config.get("enable", True),
                 config.get("_business_active"),
@@ -730,6 +880,9 @@ class WangshangliaoAdapter(Platform):
             return None
 
         original_identity = identity()
+        # Missing-group backoff survives reconnects; positive evidence remains
+        # bound to the socket, account, team, and policy generation.
+        group_identity = identity(include_connection=False)
         requested_snapshot = self.member_snapshots.get(group)
         # Authorization already owns HTTP. Never wait for a member lock held by
         # a reader waiting for that HTTP lock, and never reuse its cached roster.
@@ -746,26 +899,42 @@ class WangshangliaoAdapter(Platform):
         ):
             return copy.deepcopy(cached[2])
         lock = self.member_refresh_locks.setdefault(group, asyncio.Lock())
-        async with nullcontext() if authorizing else lock:
+        async with AsyncExitStack() as locks:
+            if not authorizing:
+                try:
+                    async with asyncio.timeout(lookup_seconds(DIRECTORY_WAIT_SECONDS)):
+                        await locks.enter_async_context(lock)
+                except TimeoutError:
+                    # The current owner can still publish its complete result.
+                    raise BusinessError("business_queue_timeout") from None
             now = time.monotonic()
             rejection_count = 0
+            previous_code = 0
             fetch_attempted = False
             try:
                 if identity() != original_identity:
                     raise wire.ProtocolError("member_identity")
                 failure = failures.get(group)
                 if (
-                    failure
-                    and failure[0] == account
-                    and failure[1] is business
-                    and (len(failure) < 5 or failure[4] == original_identity)
+                    isinstance(failure, _RosterFailure)
+                    and failure.account == account
+                    and failure.business is business
+                    and failure.binding in (original_identity, group_identity)
                 ):
-                    rejection_count = failure[3] if len(failure) > 3 else 1
-                    delay = min(30, 2 ** (rejection_count - 1))
-                    remaining = delay - (now - failure[2])
+                    rejection_count = failure.attempts
+                    previous_code = failure.code
+                    delay = failure.delay(automatic=background or bounded)
+                    remaining = delay - (now - failure.failed_at)
                     if remaining > 0:
-                        raise BusinessError("business_rejected", -1, remaining)
-                    if now - failure[2] > delay + 60:
+                        raise BusinessError(
+                            failure.error,
+                            previous_code,
+                            remaining,
+                            directory_reason=failure.reason,
+                        )
+                    if now - failure.failed_at > delay + (
+                        180 if previous_code == 1001 else 60
+                    ):
                         rejection_count = 0
                 cached = reusable_snapshot()
                 if (
@@ -825,11 +994,18 @@ class WangshangliaoAdapter(Platform):
                         }
                         state_before = dict(directory_state)
                         if (
-                            not attempt
+                            not authorizing
+                            and not attempt
                             and str(exc) == "business_rejected"
-                            and exc.number == -1
+                            and (
+                                exc.number == -1
+                                or (
+                                    exc.number == 1001
+                                    and exc.directory_reason == "temporary"
+                                )
+                            )
                         ):
-                            await asyncio.sleep(1)
+                            await asyncio.sleep(lookup_seconds(1))
                             continue
                         raise
                     break
@@ -859,18 +1035,46 @@ class WangshangliaoAdapter(Platform):
                 asyncio.CancelledError,
             ) as exc:
                 if (
+                    not fetch_attempted
+                    and isinstance(exc, BusinessError)
+                    and group in self.group_directory_state
+                ):
+                    # A local cooldown is not another response from the provider.
+                    raise
+                if (
                     fetch_attempted
                     and isinstance(exc, BusinessError)
-                    and str(exc) == "business_rejected"
-                    and exc.number == -1
+                    and (
+                        (str(exc) == "business_rejected" and exc.number in {-1, 1001})
+                        or str(exc) in {"transport_timeout", "business_queue_timeout"}
+                    )
                 ):
-                    failures[group] = (
+                    if previous_code != exc.number:
+                        rejection_count = 0
+                    failures[group] = _RosterFailure(
                         account,
                         business,
                         time.monotonic(),
                         min(rejection_count + 1, 6),
-                        original_identity,
+                        group_identity
+                        if exc.directory_reason in UNAVAILABLE_GROUP_REASONS
+                        else original_identity,
+                        exc.number,
+                        exc.directory_reason,
+                        str(exc),
                     )
+                    if exc.number == 1001:
+                        self.diagnostics.emit(
+                            "member_directory",
+                            "rejected",
+                            group=group,
+                            route="get_group_members",
+                            action=exc.directory_reason,
+                            failed=True,
+                            aggregate=False,
+                            error="business_rejected",
+                            provider_code=exc.number,
+                        )
                 self.member_snapshots.pop(group, None)
                 bindings.pop(group, None)
                 self.group_directory_state[group] = {
@@ -878,8 +1082,14 @@ class WangshangliaoAdapter(Platform):
                     "error": "member_directory_unavailable",
                     "updated_at": time.time(),
                 }
+                if isinstance(exc, BusinessError) and exc.number == 1001:
+                    self.group_directory_state[group].update(
+                        provider_code=1001, reason=exc.directory_reason
+                    )
                 raise
             failures.pop(group, None)
+            if previous_code == 1001:
+                self.diagnostics.emit("member_directory", "recovered", group=group)
             self.members[group] = mapping
             self.member_snapshots[group] = (
                 self.account,
@@ -902,7 +1112,7 @@ class WangshangliaoAdapter(Platform):
             return page
 
     async def ingest(self, outer: dict) -> None:
-        """Authenticate custom group text, commit its inbox, then ACK its NIM ID."""
+        """Authenticate custom group messages and commit before acknowledging them."""
         if outer.get(0) == "0":
             peer = outer.get(2)
             if (
@@ -951,7 +1161,7 @@ class WangshangliaoAdapter(Platform):
                         else None
                     )
                     notice = group is not None and format_id in {7, 8}
-                    await self.ledger.ingest(
+                    created = await self.ledger.ingest(
                         self.account,
                         group
                         if group is not None
@@ -960,6 +1170,9 @@ class WangshangliaoAdapter(Platform):
                         unverified,
                         state="plaintext_notice" if notice else "unverified_message",
                     )
+                    if not created:
+                        await self.nim.acknowledge(int(outer[0]), outer[12])
+                        return
                     key = str(format_id) if 0 <= format_id <= 40 else "other"
                     self.unverified_formats[key] = (
                         self.unverified_formats.get(key, 0) + 1
@@ -1073,8 +1286,8 @@ class WangshangliaoAdapter(Platform):
                 service.admit_candidate(self, group, outer, inner)
                 await self.nim.acknowledge(1, outer[12])
                 return
-        notification = team_invite_notification(outer)
-        if notification is not None:
+        notification = team_invite_notification(outer, include_notices=True)
+        if notification is not None and notification["kind"] == "team_invite":
             notification["business_revision"] = self.config.get(
                 "_business_revision", ""
             )
@@ -1109,7 +1322,8 @@ class WangshangliaoAdapter(Platform):
             return
         state = "unsupported"
         payload = {}
-        if outer[8] == "100":
+        transport_type = outer[8]
+        if transport_type == "100":
             if (
                 inner.session == 2
                 and str(inner.target.id) == group
@@ -1140,22 +1354,16 @@ class WangshangliaoAdapter(Platform):
                 )
                 await self.nim.acknowledge(1, outer[12])
                 return
+            media = wire.GROUP_NON_TEXT_FORMATS.get(inner.format)
             if str(inner.sender.id) == self.account:
                 state = "self"
             elif (
-                inner.format in (1, 3, 9, 39)
+                media
                 or inner.format == 0
                 and (inner.HasField("content") or inner.mentions.HasField("content"))
             ):
                 state = "pending"
-                # Only authenticated identities/types enter moderation; game
-                # bodies are never interpreted as text, commands or AI input.
-                media = {
-                    1: "image",
-                    3: "video",
-                    9: "forward",
-                    39: "game",
-                }.get(inner.format)
+                # Non-text bodies never become commands or AI input.
                 payload = {
                     "text": ""
                     if media
@@ -1204,9 +1412,8 @@ class WangshangliaoAdapter(Platform):
                         "client": str(inner.reply.client_id),
                     }
             else:
-                # Preserve type-only evidence, not an empty unexplained record.
                 # Application notices are never authoritative membership events.
-                notice = inner.format in {7, 8}
+                notice = inner.format in {7, 8, 14}
                 state = "application_notice" if notice else "unsupported"
                 payload = {
                     "format": inner.format if 0 <= inner.format <= 65535 else -1,
@@ -1215,6 +1422,24 @@ class WangshangliaoAdapter(Platform):
                 if not notice:
                     self.receive_health["unsupported_formats"] += 1
                     self.unsupported_pushes += 1
+        else:
+            type_id = (
+                int(transport_type)
+                if isinstance(transport_type, str)
+                and len(transport_type) <= 5
+                and transport_type.isascii()
+                and transport_type.isdigit()
+                else -1
+            )
+            payload = {
+                "transport_type": type_id if type_id <= 65535 else -1,
+                "reason": "unsupported_transport_type",
+            }
+            if notification is not None:
+                payload["notice_id"] = notification["notice_id"]
+                if notification["kind"] == "team_notice":
+                    state = "application_notice"
+                    payload["reason"] = "team_notice"
         from .runtime_policy import runtime
 
         if state == "pending" and not self.config.get("_business_active"):
@@ -1241,6 +1466,20 @@ class WangshangliaoAdapter(Platform):
             state=state,
             observe=observe_group,
         )
+        if created and transport_type == "5" and state == "application_notice":
+            self.receive_health["team_notices"] += 1
+        elif created and transport_type != "100":
+            self.receive_health["unsupported_transport_messages"] += 1
+            self.unsupported_pushes += 1
+            self.diagnostics.emit(
+                "receive",
+                "unsupported_transport_type",
+                outer[12],
+                failed=True,
+                action="archive_only",
+                group=group,
+                provider_code=payload["transport_type"],
+            )
         await self.nim.acknowledge(1, outer[12])
         if state == "pending" and (admitted or not created):
             self.dispatch_wakeup.set()
@@ -2025,6 +2264,9 @@ class WangshangliaoAdapter(Platform):
         """
         from .actions import dispatch
 
+        if getattr(request, "action", None) == "mute":
+            with mute_lookup_window():
+                return await dispatch(self, request, authorize=authorize)
         return await dispatch(self, request, authorize=authorize)
 
     async def execute_moderation(
@@ -2041,6 +2283,7 @@ class WangshangliaoAdapter(Platform):
         blacklist_intent=None,
         blacklist_fixture=None,
         blacklist_guard=None,
+        blacklist_command_check=None,
         raid_intent=None,
         delegated_mute: bool = False,
         expected_nim: str | None = None,
@@ -2057,6 +2300,7 @@ class WangshangliaoAdapter(Platform):
             scheduled_check: Internal asynchronous schedule authorization callback.
             action_check: Versioned action identity and business authority callback.
             blacklist_intent: Durable canonical-join authority for blacklist actions.
+            blacklist_command_check: Recheck a direct command against the final native roster.
             delegated_mute: Trusted mute-only grant with a three-day maximum.
             expected_nim: Frozen delegation target identity, rechecked before sending.
 
@@ -2080,11 +2324,16 @@ class WangshangliaoAdapter(Platform):
                 blacklist_intent=blacklist_intent,
                 blacklist_fixture=blacklist_fixture,
                 blacklist_guard=blacklist_guard,
+                blacklist_command_check=blacklist_command_check,
                 raid_intent=raid_intent,
                 delegated_mute=delegated_mute,
                 expected_nim=expected_nim,
             )
-        if blacklist_intent is not None or operation.startswith("blacklist/"):
+        if (
+            blacklist_intent is not None
+            or operation.startswith("blacklist/")
+            or blacklist_command_check is not None
+        ):
             raise wire.ProtocolError("blacklist_intent_invalid")
         from .database import AsyncDatabase, account_guard
         from .policy import authorize_action
@@ -2144,6 +2393,7 @@ class WangshangliaoAdapter(Platform):
         blacklist_intent=None,
         blacklist_fixture=None,
         blacklist_guard=None,
+        blacklist_command_check=None,
         raid_intent=None,
         delegated_mute: bool = False,
         expected_nim: str | None = None,
@@ -2160,6 +2410,7 @@ class WangshangliaoAdapter(Platform):
             scheduled_check: Recheck a fixed schedule immediately before submission.
             action_check: Recheck the versioned action before submission.
             blacklist_intent: Stored blacklist capability, independently rechecked.
+            blacklist_command_check: Recheck a direct command against the final native roster.
             delegated_mute: Trusted mute-only grant with a three-day maximum.
             expected_nim: Frozen real-mention identity for delegation only.
 
@@ -2244,6 +2495,12 @@ class WangshangliaoAdapter(Platform):
         progressive_mute = action == "mute" and operation.startswith(
             ("progressive/", "flood/")
         )
+        numeric_mute = (
+            action == "mute"
+            and operation.startswith("numeric/")
+            and callable(action_check)
+            and minutes == 1
+        )
         expected_peer = self.members.get(str(group), {}).get(str(member))
         if delegated_mute and expected_peer != expected_nim:
             raise wire.ProtocolError("delegated_mute_target_changed")
@@ -2287,14 +2544,19 @@ class WangshangliaoAdapter(Platform):
             if not row or row != (self.account, str(group), str(member), 1):
                 raise wire.ProtocolError("private_confirmation_required")
         authorize_action(self.config, str(group), action)
-        ordinary_progressive_mute = progressive_mute and not (
+        ordinary_automatic_mute = (progressive_mute or numeric_mute) and not (
             blacklist_action
             or raid_action
             or delegated_mute
             or is_managed_account(str(member))
         )
-        if ordinary_progressive_mute:
-            # Native execution checks a fresh roster against the frozen peer.
+        if (
+            ordinary_automatic_mute
+            or delegated_mute
+            or blacklist_command_check is not None
+        ):
+            # Delegates already verified the mention. Native execution still
+            # reads the roster and rechecks authority under the HTTP lock.
             client = self.business
             if self.connection_state != "online":
                 raise wire.ProtocolError("moderation_identity")
@@ -2311,7 +2573,7 @@ class WangshangliaoAdapter(Platform):
                 checked = action_check()
                 if inspect.isawaitable(checked):
                     await checked
-            if ordinary_progressive_mute and (
+            if (ordinary_automatic_mute or delegated_mute) and (
                 self.connection_state != "online" or self.business is not client
             ):
                 raise wire.ProtocolError("moderation_identity")
@@ -2389,6 +2651,8 @@ class WangshangliaoAdapter(Platform):
         parameters = {}
         if delegated_mute:
             parameters["delegated_mute"] = True
+            if isinstance(client, BusinessClient):
+                parameters["delegated_members"] = self.get_moderation_members
         if progressive_mute:
             from .test_rules import flood_fixture
 
@@ -2415,6 +2679,8 @@ class WangshangliaoAdapter(Platform):
             parameters["blacklist_intent"] = blacklist_intent
             parameters["blacklist_fixture"] = blacklist_fixture
             parameters["submission_guard"] = submission_guard
+        if blacklist_command_check is not None:
+            parameters["blacklist_command_check"] = blacklist_command_check
         if raid_action:
             parameters["raid_intent"] = raid_intent
 
@@ -2447,7 +2713,11 @@ class WangshangliaoAdapter(Platform):
             text,
             minutes=minutes,
             expected_nim=expected_peer
-            if progressive_mute or blacklist_action or raid_action or delegated_mute
+            if progressive_mute
+            or numeric_mute
+            or blacklist_action
+            or raid_action
+            or delegated_mute
             else None,
             authorize=authorize,
             **parameters,
@@ -2582,6 +2852,7 @@ class WangshangliaoAdapter(Platform):
         *,
         authorize=None,
         departed_peer: str | None = None,
+        directory_check=None,
     ) -> str:
         """Recall a stored violation once, without retrying ambiguous results.
 
@@ -2592,6 +2863,7 @@ class WangshangliaoAdapter(Platform):
             authorize: Optional trusted business authority check.
             departed_peer: Preview-bound native peer for explicit manual recall
                 after departure; requires a trusted reauthorization callback.
+            directory_check: Optional business check using this recall's fresh roster.
 
         Returns:
             Accepted, rejected, or unknown transport status.
@@ -2693,6 +2965,9 @@ class WangshangliaoAdapter(Platform):
             return existing[1]
         directory = await self.get_moderation_members(group)
         membership_checked = True
+        if directory_check is not None:
+            # Never accept a caller-supplied directory or a cross-message cache.
+            await directory_check(await asyncio.to_thread(copy.deepcopy, directory))
         await check()
         roster = directory["groupMemberInfo"]
         roles = {str(m["userId"]): m.get("groupRole") for m in roster}
@@ -2827,7 +3102,7 @@ class WangshangliaoAdapter(Platform):
             mentions: Native UTF-16 mention descriptors.
             test_mid: Optional developer-window correlation.
             proactive: Require a saved proactive-send grant.
-            auto_recall: Persist a twelve-second self-recall after acceptance.
+            auto_recall: Persist a self-recall after acceptance, normally in 12 seconds.
             retain_recall: Retain the accepted native route without a recall timer.
             welcome_recall: Recall this welcome after twenty seconds and supersede
                 previous accepted welcomes in this exact account/group.
@@ -3020,6 +3295,11 @@ class WangshangliaoAdapter(Platform):
                         or own_peer != str(nim_account)
                     ):
                         raise wire.ProtocolError("reply_recall_identity")
+                    deadline = time.time()
+                    if welcome_recall:
+                        deadline += 20
+                    elif auto_recall is True:
+                        deadline += 12
                     recall = (
                         account,
                         group,
@@ -3027,9 +3307,7 @@ class WangshangliaoAdapter(Platform):
                         str(nim_account),
                         client_id,
                         receipt[7].decode(),
-                        time.time() + (20 if welcome_recall else 12)
-                        if auto_recall is True or welcome_recall
-                        else time.time(),
+                        deadline,
                     )
                 await ledger.finish(
                     key,
@@ -3073,7 +3351,7 @@ class WangshangliaoAdapter(Platform):
             mentions: UTF-16 mention ranges.
             test_mid: Correlated developer-window inbound message.
             proactive: Require explicit target authorization.
-            auto_recall: Recall each accepted group segment after twelve seconds.
+            auto_recall: Recall each accepted group segment on its applicable timer.
             retain_recall: Retain every accepted segment for explicit later recall.
             authorize: Synchronous or asynchronous original business authority.
             reply_to: Received group message quoted by the first segment only.
@@ -3132,6 +3410,9 @@ class WangshangliaoAdapter(Platform):
         offset = 0
         accepted_parts = 0
         child_key = None
+        lottery_notice = key.startswith(
+            ("lottery-start/", "lottery-reminder/", "lottery-result/")
+        ) or ("已参与人数：" in text and "群内发送“" in text)
         try:
             if not text:
                 raise wire.ProtocolError("text_limit")
@@ -3161,6 +3442,17 @@ class WangshangliaoAdapter(Platform):
                         unit_offsets[-1] + (2 if ord(char) > 0xFFFF else 1)
                     )
                 low, high = 0, len(unit_offsets) - 1
+                # Keep multiline lottery notices small on mobile. Never split
+                # a signup phrase or a winner row just to meet the soft limit.
+                if lottery_notice:
+                    size = boundary = 0
+                    for line in text[:high].splitlines(keepends=True):
+                        size += len(line.encode())
+                        if size > 480 and boundary and text[:boundary].strip():
+                            if text[boundary:].strip():
+                                high = boundary
+                            break
+                        boundary += len(line)
                 part_key = f"{key}/part/{offset}"
                 while low < high:
                     candidate = (low + high + 1) // 2

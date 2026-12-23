@@ -398,7 +398,7 @@ async def test_cpu_helpers_are_bounded_workers_and_caches_stay_on_loop(
             if _name in {"_decode_batch", "_message_batch"}:
                 assert len(args[0]) <= 32
             elif _name == "_digest_batch":
-                assert len(args[1]) <= 32
+                assert len(args[1]) <= rankings.READ_BATCH_SIZE
             calls.append(_name)
             return _original(*args)
 
@@ -580,6 +580,18 @@ async def test_fixture_revoked_during_cpu_work_is_rechecked_on_loop(case, monkey
         release.set()
         assert await asyncio.to_thread(finished.wait, 2)
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_live_ranking_does_not_wait_for_settled_scan(case):
+    insert(case, [row(case, "one")])
+    async with case.runtime.settled_lock:
+        scan = asyncio.create_task(case.runtime.snapshot(case.adapter, "5", settled=True))
+        await asyncio.sleep(0)
+        assert not scan.done()
+        result = await asyncio.wait_for(case.runtime.snapshot(case.adapter, "5"), timeout=2)
+        assert len(result[2]) == 1
+    await scan
 
 
 @pytest.mark.asyncio

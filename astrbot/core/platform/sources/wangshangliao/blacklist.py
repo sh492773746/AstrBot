@@ -15,6 +15,7 @@ from .storage import instance_dir
 from .wire import ProtocolError
 
 BLACKLIST_MUTE_MINUTES = 41760
+PREFIX_MUTE_MINUTES = 10080
 # Membership writers acquire this in workers before either store's SQLite locks.
 MEMBER_LIST_WRITE_LOCK = threading.RLock()
 
@@ -111,7 +112,7 @@ class BlacklistIntent:
         version: Enrollment's policy version.
         join_id: Canonical native membership application ID, not a wakeup message.
         action: Mute-only action selected by the store.
-        minutes: Group-configured blacklist mute duration.
+        minutes: Group-configured duration, or the fixed nickname-rule duration.
         policy_version: Duration policy generation, invalidating unsubmitted work.
         trigger: Trusted rejoin, native command, prefix or keyword enrollment.
     """
@@ -942,10 +943,13 @@ class BlacklistStore:
             ).fetchone()
             if policy and event_at < policy["effective_at"]:
                 return None
-            if trigger == "prefix" and (
-                policy is None or policy["mute_minutes"] != 10080
-            ):
-                return None
+            minutes = (
+                PREFIX_MUTE_MINUTES
+                if trigger == "prefix"
+                else policy["mute_minutes"]
+                if policy
+                else BLACKLIST_MUTE_MINUTES
+            )
             intent = BlacklistIntent(
                 secrets.token_hex(16),
                 self.instance,
@@ -958,7 +962,7 @@ class BlacklistStore:
                 entry["version"],
                 join_id,
                 "mute",
-                policy["mute_minutes"] if policy else BLACKLIST_MUTE_MINUTES,
+                minutes,
                 policy["policy_version"] if policy else 0,
                 trigger,
             )
@@ -1119,7 +1123,9 @@ def authorize_intent(
         or (intent.trigger == "prefix") != intent.join_id.startswith("prefix/")
         or (intent.trigger == "keyword") != intent.join_id.startswith("keyword/")
         or intent.trigger == "prefix"
-        and (intent.join_id != "prefix/" + intent.entry or minutes != 10080)
+        and (
+            intent.join_id != "prefix/" + intent.entry or minutes != PREFIX_MUTE_MINUTES
+        )
     ):
         raise ProtocolError("blacklist_intent_invalid")
     store = BlacklistStore(instance)
@@ -1153,7 +1159,8 @@ def authorize_intent(
                 row["group_id" if key == "group" else key] != value
                 for key, value in asdict(intent).items()
             )
-            or intent.minutes
+            or intent.trigger != "prefix"
+            and intent.minutes
             != (policy["mute_minutes"] if policy else BLACKLIST_MUTE_MINUTES)
             or intent.policy_version != (policy["policy_version"] if policy else 0)
         ):

@@ -8,7 +8,14 @@ import shutil
 import sqlite3
 import time
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import (
+    parse_qs,
+    parse_qsl,
+    urlencode,
+    urljoin,
+    urlsplit,
+    urlunsplit,
+)
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -18,6 +25,10 @@ from astrbot.dashboard.responses import ApiError
 TMZYZ_FEATURED_SOURCE = "tmzyz_featured_short_video"
 TMZYZ_CMS_URL = "https://tmzyz.com/api.php/provide/vod/"
 TMZYZ_LIST_URL = TMZYZ_CMS_URL + "?ac=list"
+SEX8ZY_CMS_URL = "https://sex8zy.com/api.php/provide/vod/"
+XINGBAZY_CMS_URL = "https://xingbazy.com/api.php/provide/vod/"
+S8M3U8_PLAYER = "s8m3u8"
+NEW_CMS_URLS = (SEX8ZY_CMS_URL, XINGBAZY_CMS_URL)
 
 
 class CmsItem(BaseModel):
@@ -30,6 +41,7 @@ class CmsItem(BaseModel):
     category_name: str = Field(default="", max_length=64)
     media_url: str = ""
     resource_id: str = ""
+    media_kind: str = "mp4"
 
 
 class CmsMediaRange(BaseModel):
@@ -151,6 +163,16 @@ def cms_detail(item: object) -> CmsItem | None:
                     category_id=category_id,
                     category_name=category_name,
                     media_url=address,
+                    media_kind="mp4",
+                )
+            if public_url(address) and urlsplit(address).path.lower().endswith(".m3u8"):
+                return CmsItem(
+                    vod_id=item["vod_id"],
+                    title=title,
+                    category_id=category_id,
+                    category_name=category_name,
+                    media_url=address,
+                    media_kind="hls",
                 )
             if _cms_text(item.get("vod_play_from")) == "bkplayer" and re.fullmatch(
                 r"[0-9a-f]{32}", address
@@ -161,6 +183,20 @@ def cms_detail(item: object) -> CmsItem | None:
                     category_id=category_id,
                     category_name=category_name,
                     resource_id=address,
+                    media_kind="fmp4",
+                )
+            if _cms_text(item.get("vod_play_from")) == S8M3U8_PLAYER and public_url(
+                address
+            ):
+                return CmsItem(
+                    vod_id=item["vod_id"],
+                    title=title,
+                    category_id=category_id,
+                    category_name=category_name,
+                    media_url=address,
+                    media_kind="hls"
+                    if urlsplit(address).path.lower().endswith(".m3u8")
+                    else "mp4",
                 )
     return None
 
@@ -236,7 +272,17 @@ def tmzyz_manifest_id(player_page: object) -> str | None:
     """Extract one fixed-host manifest identifier from the reviewed player page."""
     if type(player_page) is not str or not 0 < len(player_page.encode()) <= 65536:
         return None
-    matches = set(re.findall(r"api\.php\?mpd=([0-9a-f]{32})", player_page))
+    matches = set()
+    for query in re.findall(r"api\.php\?([^\"'<>\\\s]{1,1024})", player_page):
+        parameters = parse_qs(
+            query.replace("&amp;", "&").replace("&#38;", "&"),
+            keep_blank_values=True,
+        )
+        matches.update(
+            value
+            for value in parameters.get("mpd", [])
+            if re.fullmatch(r"[0-9a-f]{32}", value)
+        )
     return next(iter(matches)) if len(matches) == 1 else None
 
 
@@ -268,10 +314,55 @@ def _tmzyz_media_url(value: str) -> bool:
         return False
 
 
+def _hls_attributes(value: str) -> dict[str, str] | None:
+    """Parse a bounded HLS attribute list without splitting quoted commas."""
+    attributes = {}
+    parts = []
+    start = 0
+    quoted = False
+    for index, char in enumerate(value):
+        if char == '"':
+            quoted = not quoted
+        elif char == "," and not quoted:
+            parts.append(value[start:index])
+            start = index + 1
+    if quoted:
+        return None
+    parts.append(value[start:])
+    for part in parts:
+        key, separator, raw = part.partition("=")
+        key, raw = key.strip(), raw.strip()
+        if (
+            not separator
+            or not re.fullmatch(r"[A-Z0-9-]{1,32}", key)
+            or key in attributes
+            or not raw
+        ):
+            return None
+        if raw.startswith('"'):
+            if len(raw) < 2 or not raw.endswith('"') or '"' in raw[1:-1]:
+                return None
+            raw = raw[1:-1]
+        elif '"' in raw:
+            return None
+        attributes[key] = raw
+    return attributes
+
+
 def tmzyz_media_plan(
-    playlist: object, manifest_id: str, *, max_bytes: int
+    playlist: object,
+    manifest_id: str,
+    *,
+    max_bytes: int,
+    diagnostics: list[str] | None = None,
 ) -> CmsMediaPlan | None:
     """Parse the provider's bounded fMP4 byte-range playlist without fetching it."""
+
+    def reject(reason: str) -> None:
+        if diagnostics is not None:
+            diagnostics.append(reason)
+        return None
+
     if (
         type(playlist) is not str
         or type(manifest_id) is not str
@@ -280,63 +371,255 @@ def tmzyz_media_plan(
         or not 1 <= max_bytes <= 1024 * 1024 * 1024
         or not 0 < len(playlist.encode()) <= 1024 * 1024
     ):
-        return None
-    lines = [line.strip() for line in playlist.splitlines() if line.strip()]
-    if not lines or lines[0] != "#EXTM3U" or lines[-1] != "#EXT-X-ENDLIST":
-        return None
+        return reject("input")
+    lines = [
+        line.strip() for line in playlist.lstrip("\ufeff").splitlines() if line.strip()
+    ]
+    end_markers = [
+        index for index, line in enumerate(lines) if line == "#EXT-X-ENDLIST"
+    ]
+    if (
+        not lines
+        or lines[0] != "#EXTM3U"
+        or len(end_markers) != 1
+        or any(not line.startswith("#") for line in lines[end_markers[0] + 1 :])
+    ):
+        return reject("playlist_termination")
     map_rows = [line for line in lines if line.startswith("#EXT-X-MAP:")]
     if len(map_rows) != 1:
-        return None
-    mapped = re.fullmatch(
-        r'#EXT-X-MAP:URI="([^"]+)",BYTERANGE="([1-9][0-9]{0,9})@([0-9]{1,10})"',
-        map_rows[0],
+        return reject("init_map_count")
+    attributes = _hls_attributes(map_rows[0][len("#EXT-X-MAP:") :])
+    byte_range = (
+        re.fullmatch(r"([1-9][0-9]{0,9})(?:@([0-9]{1,10}))?", attributes["BYTERANGE"])
+        if attributes and set(attributes) == {"URI", "BYTERANGE"}
+        else None
     )
-    if not mapped or not _tmzyz_media_url(mapped.group(1)):
-        return None
+    if not attributes or not byte_range:
+        return reject("init_map_attributes")
+    if not _tmzyz_media_url(attributes["URI"]):
+        return reject("media_host")
+    map_offset = int(byte_range.group(2)) if byte_range.group(2) else 0
+    map_length = int(byte_range.group(1))
+    if map_offset + map_length > max_bytes:
+        return reject("init_map_bounds")
     ranges = [
         CmsMediaRange(
-            url=mapped.group(1),
-            offset=int(mapped.group(3)),
-            length=int(mapped.group(2)),
+            url=attributes["URI"],
+            offset=map_offset,
+            length=map_length,
         )
     ]
-    for index, line in enumerate(lines):
-        if not line.startswith("#EXT-X-BYTERANGE:"):
+    previous_end: dict[str, int] = {}
+    pending_segment = False
+    pending_range: tuple[int, int | None] | None = None
+    for line in lines[1 : end_markers[0]]:
+        if line.startswith("#EXT-X-MAP:"):
             continue
-        if (
-            index == 0
-            or index + 1 >= len(lines)
-            or not lines[index - 1].startswith("#EXTINF:")
-        ):
-            return None
-        match = re.fullmatch(r"#EXT-X-BYTERANGE:([1-9][0-9]{0,9})@([0-9]{1,10})", line)
-        media_url = lines[index + 1]
-        if not match or not _tmzyz_media_url(media_url):
-            return None
-        ranges.append(
-            CmsMediaRange(
-                url=media_url, offset=int(match.group(2)), length=int(match.group(1))
+        if line.startswith("#EXT-X-KEY:") or line.startswith("#EXT-X-SESSION-KEY:"):
+            attributes = _hls_attributes(line.split(":", 1)[1])
+            if not attributes or attributes.get("METHOD") != "NONE":
+                return reject("encrypted_media")
+            continue
+        if line == "#EXT-X-DISCONTINUITY" or line.startswith("#EXT-X-STREAM-INF:"):
+            return reject("unsupported_playlist_type")
+        if line.startswith("#EXTINF:"):
+            if pending_segment or not re.match(
+                r"#EXTINF:[0-9]{1,9}(?:\.[0-9]{1,9})?,", line
+            ):
+                return reject("segment_duration")
+            pending_segment = True
+            continue
+        if line.startswith("#EXT-X-BYTERANGE:"):
+            if not pending_segment or pending_range is not None:
+                return reject("range_order")
+            match = re.fullmatch(
+                r"#EXT-X-BYTERANGE:([1-9][0-9]{0,9})(?:@([0-9]{1,10}))?",
+                line,
             )
-        )
+            if not match:
+                return reject("range_format")
+            pending_range = (
+                int(match.group(1)),
+                int(match.group(2)) if match.group(2) else None,
+            )
+            continue
+        if line.startswith("#"):
+            continue
+        if not pending_segment or pending_range is None:
+            return reject("segment_range_missing")
+        if not _tmzyz_media_url(line):
+            return reject("media_host")
+        length, offset = pending_range
+        if offset is None:
+            offset = previous_end.get(line)
+            if offset is None:
+                return reject("range_offset_missing")
+        if offset + length > max_bytes:
+            return reject("range_bounds")
+        ranges.append(CmsMediaRange(url=line, offset=offset, length=length))
+        previous_end[line] = offset + length
+        pending_segment = False
+        pending_range = None
+    if pending_segment or pending_range is not None:
+        return reject("unfinished_segment")
     if not 2 <= len(ranges) <= 4096:
-        return None
+        return reject("segment_count")
     total = sum(item.length for item in ranges)
     if total > max_bytes:
-        return None
+        return reject("total_bytes")
     return CmsMediaPlan(manifest_id=manifest_id, ranges=ranges, total_bytes=total)
 
 
+HLS_DURATION = re.compile(r"#EXTINF:[ \t]*([0-9]{1,9}(?:\.[0-9]{1,16})?)[ \t]*(?:,.*)?")
+
+
+def hls_requires_key(playlist: str) -> bool:
+    for raw in playlist.splitlines():
+        line = raw.strip()
+        if line.startswith(("#EXT-X-KEY:", "#EXT-X-SESSION-KEY:")):
+            attrs = _hls_attributes(line.split(":", 1)[1])
+            if attrs and attrs.get("METHOD") not in (None, "NONE"):
+                return True
+    return False
+
+
+def hls_segments(playlist: object, *, base_url: str) -> list[str] | None:
+    """Return bounded, ordered segments from one public HLS media playlist.
+
+    Args:
+        playlist: HLS media-playlist text returned by the configured CMS source.
+        base_url: The playlist URL used to resolve relative segment URLs.
+
+    Returns:
+        Ordered absolute segment URLs, or None for encrypted, incomplete,
+        multiplexed or unsupported playlists.
+    """
+    if (
+        type(playlist) is not str
+        or not 0 < len(playlist.encode("utf-8")) <= 1024 * 1024
+        or not public_url(base_url)
+    ):
+        return None
+    lines = [
+        line.strip() for line in playlist.lstrip("\ufeff").splitlines() if line.strip()
+    ]
+    if (
+        not lines
+        or lines[0] != "#EXTM3U"
+        or "#EXT-X-STREAM-INF:" in playlist
+        or lines.count("#EXT-X-ENDLIST") != 1
+        or any(
+            not line.startswith("#")
+            for line in lines[lines.index("#EXT-X-ENDLIST") + 1 :]
+        )
+    ):
+        return None
+    segments: list[str] = []
+    pending_duration = False
+    for line in lines[1:]:
+        if line == "#EXT-X-ENDLIST":
+            break
+        if line.startswith("#EXT-X-KEY:") or line.startswith("#EXT-X-SESSION-KEY:"):
+            attributes = _hls_attributes(line.split(":", 1)[1])
+            if not attributes or attributes.get("METHOD") != "NONE":
+                return None
+            continue
+        if line.startswith("#EXTINF:"):
+            if pending_duration or not HLS_DURATION.fullmatch(line):
+                return None
+            pending_duration = True
+            continue
+        if line.startswith("#"):
+            continue
+        if not pending_duration:
+            return None
+        address = urljoin(base_url, line)
+        if not public_url(address):
+            return None
+        segments.append(address)
+        pending_duration = False
+        if len(segments) > 4096:
+            return None
+    if pending_duration or len(segments) < 2:
+        return None
+    return segments
+
+
+def hls_master_variant(playlist: object, *, base_url: str) -> str | None:
+    """Choose one bounded stream from an HLS master playlist.
+
+    Args:
+        playlist: HLS master-playlist text.
+        base_url: Master playlist URL for resolving a relative variant.
+
+    Returns:
+        A public HTTPS media-playlist URL, or None for an unsupported master.
+    """
+    if (
+        type(playlist) is not str
+        or not 0 < len(playlist.encode("utf-8")) <= 1024 * 1024
+        or not public_url(base_url)
+    ):
+        return None
+    lines = [
+        line.strip() for line in playlist.lstrip("\ufeff").splitlines() if line.strip()
+    ]
+    if not lines or lines[0] != "#EXTM3U":
+        return None
+    variants: list[tuple[int, str]] = []
+    pending_bandwidth: int | None = None
+    for line in lines[1:]:
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            attributes = _hls_attributes(line.split(":", 1)[1])
+            bandwidth = attributes.get("BANDWIDTH") if attributes else None
+            if type(bandwidth) is str and re.fullmatch(r"[0-9]{1,10}", bandwidth):
+                pending_bandwidth = int(bandwidth)
+            else:
+                pending_bandwidth = 0
+            continue
+        if not line.startswith("#") and pending_bandwidth is not None:
+            address = urljoin(base_url, line)
+            if public_url(address):
+                variants.append((pending_bandwidth, address))
+            pending_bandwidth = None
+    if not variants:
+        return None
+    return max(variants, key=lambda item: item[0])[1]
+
+
 class RelayConfig(BaseModel):
-    """Explicit CMS destination schedule, disabled until confirmed by an operator."""
+    """Group-scoped CMS source, trigger keywords and bounded resource limits."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
     cms_url: str = ""
     category_id: int = Field(default=0, ge=0, le=2147483647)
     enabled: bool = False
+    trigger_enabled: bool = False
     interval_minutes: int = Field(default=20, ge=1, le=1440)
     max_video_mb: int = Field(default=32, ge=1, le=112)
     min_free_gb: int = Field(default=2, ge=1, le=20)
     follow_group_id: str = Field(default="", pattern=r"^(?:[1-9][0-9]{0,9})?$")
+    trigger_keywords: list[str] = Field(
+        default_factory=lambda: ["看片", "发片"], max_length=10
+    )
+    skip_intro_seconds: int = Field(default=0, ge=0, le=600)
+
+    @field_validator("trigger_keywords")
+    @classmethod
+    def normalize_keywords(cls, value):
+        """Keep trigger keywords literal, bounded and de-duplicated."""
+        result = []
+        for term in value:
+            if type(term) is not str:
+                raise ValueError("invalid_trigger_keyword")
+            normalized = re.sub(r"\s+", "", term).casefold()
+            if not 1 <= len(term.strip()) <= 32 or not normalized:
+                raise ValueError("invalid_trigger_keyword")
+            if normalized not in {
+                re.sub(r"\s+", "", item).casefold() for item in result
+            }:
+                result.append(term.strip())
+        return result
 
     @field_validator("cms_url")
     @classmethod
@@ -373,7 +656,9 @@ class RelayConfig(BaseModel):
         Raises:
             ValueError: If scheduling has no source.
         """
-        if self.enabled and not self.cms_url:
+        if self.trigger_enabled and not self.trigger_keywords:
+            raise ValueError("trigger_keywords_required")
+        if (self.trigger_enabled or self.enabled) and not self.cms_url:
             raise ValueError("cms_source_required")
         return self
 
@@ -399,7 +684,43 @@ def saved_config(raw: str) -> RelayConfig:
             "max_video_mb": min(32, value.get("max_video_mb", 32)),
             "min_free_gb": value.get("min_free_gb", 2),
         }
+    value.setdefault(
+        "trigger_enabled", bool(value.get("enabled") and value.get("cms_url"))
+    )
+    value.update(enabled=False, follow_group_id="")
+    if value.get("cms_url") in {
+        "https://tmzyz.com/api.php/provide/vod/",
+        TMZYZ_LIST_URL,
+    }:
+        value = {
+            **value,
+            "cms_url": SEX8ZY_CMS_URL,
+            "enabled": False,
+            "category_id": 0,
+        }
+    value.setdefault("trigger_keywords", ["看片", "发片"])
+    value.setdefault("skip_intro_seconds", 0)
     return RelayConfig.model_validate(value)
+
+
+def configured_sources(config: RelayConfig) -> list[str]:
+    """Return a bounded primary/backup CMS sequence for the current source."""
+    if config.cms_url == SEX8ZY_CMS_URL:
+        return [SEX8ZY_CMS_URL, XINGBAZY_CMS_URL]
+    if config.cms_url == XINGBAZY_CMS_URL:
+        return [XINGBAZY_CMS_URL, SEX8ZY_CMS_URL]
+    return [config.cms_url] if config.cms_url else []
+
+
+def select_cms_url(config: RelayConfig) -> str:
+    """Select the primary or documented backup CMS endpoint."""
+    if urlsplit(config.cms_url).hostname in {"sex8zy.com", "xingbazy.com"}:
+        return (
+            SEX8ZY_CMS_URL
+            if urlsplit(config.cms_url).hostname == "sex8zy.com"
+            else XINGBAZY_CMS_URL
+        )
+    return config.cms_url
 
 
 async def follow_source(db, account, group, config):
@@ -458,14 +779,24 @@ def database(path: Path):
         Connection owned by the existing asynchronous database worker.
     """
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    db = sqlite3.connect(path, timeout=0.25)
+    db = sqlite3.connect(path, timeout=1.0)
     try:
         path.chmod(0o600)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("PRAGMA foreign_keys=ON")
+        if (
+            db.execute("PRAGMA user_version").fetchone()[0] >= 1
+            and db.execute(
+                "SELECT 1 FROM relay_metadata WHERE key='publication_migration'"
+            ).fetchone()
+        ):
+            return db
+        # DDL is needed only for new or legacy databases. Hold the writer
+        # across the migration so concurrent openers cannot race an ALTER.
         db.executescript("""
             PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=FULL;
-            PRAGMA foreign_keys=ON;
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS relay_configs(
                 account TEXT NOT NULL,group_id TEXT NOT NULL,
                 version INTEGER NOT NULL,config TEXT NOT NULL,
@@ -554,7 +885,8 @@ def database(path: Path):
                         ),
                     )
             db.execute("INSERT INTO relay_metadata VALUES('publication_migration','1')")
-            db.commit()
+        db.execute("PRAGMA user_version=1")
+        db.commit()
         return db
     except BaseException:
         db.close()
@@ -596,17 +928,16 @@ async def control(path, account, group, actor, revision, body, guard):
             configuration = (
                 saved_config(row["config"]).model_dump()
                 if row
-                else RelayConfig().model_dump()
+                else RelayConfig(cms_url=SEX8ZY_CMS_URL).model_dump()
             )
             latest = await db.fetchone(
-                "SELECT id,state,metadata,error,cleanup_state,created,updated FROM relay_video_jobs "
+                "SELECT id,version,state,metadata,error,cleanup_state,created,updated FROM relay_video_jobs "
                 "WHERE account=? AND group_id=? ORDER BY created DESC LIMIT 1",
                 (account, group),
             )
-            schedule = await db.fetchone(
-                "SELECT next_at,state,error FROM relay_schedules WHERE account=? AND group_id=?",
-                (account, group),
-            )
+            # Old scheduled failures are historical, not current request status.
+            active = bool(configuration["trigger_enabled"] and configuration["cms_url"])
+            current_job = latest and latest["version"] == version
             return {
                 "version": version,
                 "revision": revision,
@@ -618,9 +949,9 @@ async def control(path, account, group, actor, revision, body, guard):
                     "group_id": group,
                 },
                 "runtime": {
-                    "state": schedule["state"] if schedule else "stopped",
-                    "next_at": schedule["next_at"] if schedule else None,
-                    "error": schedule["error"] if schedule else "",
+                    "state": "ready" if active else "stopped",
+                    "next_at": None,
+                    "error": latest["error"] if current_job and active else "",
                     "video_sender": "single_video_ready"
                     if shutil.which("ffmpeg") and shutil.which("ffprobe")
                     else "tools_missing",
@@ -638,8 +969,8 @@ async def control(path, account, group, actor, revision, body, guard):
         if body["revision"] != revision or body["version"] != version:
             raise ApiError("配置版本已变化，请刷新后重新预览。", status_code=409)
         if operation == "preview":
-            if draft.enabled:
-                await follow_source(db, account, group, draft)
+            if draft.enabled or draft.follow_group_id:
+                raise ApiError("仅支持本群点播，请刷新配置。", status_code=409)
             await db.execute("DELETE FROM relay_previews WHERE expires<=?", (now,))
             count = await db.fetchone("SELECT COUNT(*) FROM relay_previews")
             if count[0] >= 128:
@@ -681,7 +1012,9 @@ async def control(path, account, group, actor, revision, body, guard):
             raise ApiError(
                 "预览已过期、已使用或不属于当前账号和群，请重新预览。", status_code=409
             )
-        confirmed = saved_config(preview["config"])
+        confirmed = RelayConfig.model_validate_json(preview["config"])
+        if confirmed.enabled or confirmed.follow_group_id:
+            raise ApiError("旧定时预览已失效，请刷新配置。", status_code=409)
         if confirmed.enabled:
             await follow_source(db, account, group, confirmed)
         previous = saved_config(row["config"]) if row else RelayConfig()

@@ -133,6 +133,33 @@ async def test_multiple_readback_identities_must_match_before_native_query():
 
 
 @pytest.mark.asyncio
+async def test_verified_directory_can_be_reused_without_reusing_mute_state():
+    adapter = SimpleNamespace(
+        account="1",
+        nim_account="901",
+        groups={"5": "905"},
+        nim=SimpleNamespace(
+            get_team_muted_members=AsyncMock(side_effect=[set(), {"902"}])
+        ),
+        business=SimpleNamespace(request=AsyncMock()),
+    )
+    directory = {
+        "complete": True,
+        "groupMemberInfo": [
+            {"userId": "1", "nimId": "901", "groupRole": "GROUP_ROLE_ADMIN"},
+            {"userId": "2", "nimId": "902", "groupRole": "GROUP_ROLE_MEMBER"},
+        ],
+    }
+    kwargs = {"directory": directory, "expected_member": ("2", "902")}
+    assert await muted_member_ids(adapter, "5", **kwargs) == set()
+    assert await muted_member_ids(adapter, "5", **kwargs) == {"2"}
+    with pytest.raises(wire.ProtocolError, match="mute_list_incomplete"):
+        await muted_member_ids(adapter, "5", directory={**directory, "complete": False})
+    adapter.business.request.assert_not_awaited()
+    assert adapter.nim.get_team_muted_members.await_count == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change", ["self_absent", "extra", "reconnect", "revoke", "mapping"]
 )

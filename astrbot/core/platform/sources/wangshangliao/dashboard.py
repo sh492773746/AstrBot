@@ -45,7 +45,6 @@ async def save_configuration(
         "nickname",
         "enabled_groups",
         "reply_groups",
-        "ai_routes",
         "proactive_send",
         "moderation",
         "developer_test",
@@ -58,7 +57,6 @@ async def save_configuration(
     group_config = copy.deepcopy(config)
     strip_private_settings(group_config)
     for field, error in (
-        ("ai_routes", "ai_routes_invalid"),
         ("developer_test", "developer_test_invalid"),
         ("proactive_send", "proactive_targets_invalid"),
     ):
@@ -92,33 +90,10 @@ async def save_configuration(
         for group, enabled in replies.items()
     ):
         raise ValueError("reply_groups_invalid")
-    if current and "ai_routes" in current:
-        group_current = copy.deepcopy(current)
-        strip_private_settings(group_current)
-        config.setdefault("ai_routes", group_current["ai_routes"])
-    routes = config.get("ai_routes", {})
-    if (
-        not isinstance(routes, dict)
-        or set(routes) - {"groups"}
-        or not isinstance(routes.get("groups", {}), dict)
-        or len(routes.get("groups", {})) > 100
-        or any(
-            not isinstance(group, str)
-            or group not in groups
-            or not isinstance(provider_id, str)
-            or len(provider_id) > 256
-            for group, provider_id in routes.get("groups", {}).items()
-        )
-    ):
-        raise ValueError("ai_routes_invalid")
-    config["ai_routes"] = {
-        "groups": dict(routes.get("groups", {})),
-    }
     # Preserve opt-ins when an older dashboard omits newer policy fields.
     if current:
         for field in (
             "content_rules_since",
-            "semantic",
             "auto_kick",
             "card_auto",
             "card_suffix",
@@ -152,7 +127,6 @@ async def save_configuration(
             s
             not in (
                 "group_commands",
-                "group_ai",
                 "group_rules",
             )
             for s in draft.get("scopes", [])

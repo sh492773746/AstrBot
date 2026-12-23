@@ -56,10 +56,8 @@ test("the command directory drops private-only rows even from a legacy backend",
   await new Promise(setImmediate);
   state().all = true;
   await nextTick();
-  assert.deepEqual(Object.keys(state().places), ["group", "server"]);
+  assert.equal("places" in state(), false);
   assert.deepEqual(state().commands.map(row => row.command), ["规则"]);
-  state().place = "server";
-  assert.deepEqual(state().commands.map(row => row.command), ["群模型"]);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].request.action, "command_capabilities");
 });

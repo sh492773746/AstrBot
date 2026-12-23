@@ -27,7 +27,7 @@ from astrbot.builtin_stars.wangshangliao_moderation.syntax import (
     recognize_command,
 )
 from astrbot.core.platform.sources.wangshangliao.identity import ActorIdentity
-from tests.test_wangshangliao_group_ai import model_scope, tenant
+from tests.fixtures.wsl_tenant import tenant
 from tests.test_wangshangliao_open_rpc_guards import rpc_scope as rpc_scope
 
 
@@ -37,7 +37,6 @@ def rules(tmp_path):
     tenant(store)
     service = SimpleNamespace(
         store=store,
-        group_ai=SimpleNamespace(activity={}),
         member_evidence={},
         capabilities={},
         roster=AsyncMock(return_value={}),
@@ -436,19 +435,18 @@ async def test_native_demotion_revokes_rule_commit_and_pending_confirmation(rpc_
     event = group_event(adapter)
     _, _, guard = await value.rule_replies.context(event)
     value.member_evidence[("99", "5")]["1"]["groupRole"] = "GROUP_ROLE_MEMBER"
-    with pytest.raises(OpenError, match="business_owner_revoked"):
+    with pytest.raises(OpenError, match="command_actor_not_native_admin"):
         guard()
-    with pytest.raises(OpenError, match="business_owner_revoked"):
+    with pytest.raises(OpenError, match="command_actor_not_native_admin"):
         event.get_extra("_wsl_management_delivery_guard")()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["mention", "cooldown", "send_failure", "disabled"])
-async def test_complete_ingress_marks_keyword_consumed_before_group_ai(
+async def test_complete_ingress_consumes_keyword_without_model(
     rpc_scope, monkeypatch, case
 ):
     value, adapter, _ = rpc_scope
-    await model_scope(value, adapter)
     adapter.send_reply_text = AsyncMock(return_value="accepted")
     save_rules(value.rule_replies, {"keywords": [keyword()]})
     event = group_event(adapter)
@@ -467,11 +465,8 @@ async def test_complete_ingress_marks_keyword_consumed_before_group_ai(
     if case == "cooldown":
         await value.rule_replies.observe(event)
         event.message_obj.message_id = "second"
-    value.group_ai.observe = AsyncMock()
     await value.on_event(event)
-    value.group_ai.observe.assert_awaited_once()
-    assert value.group_ai.observe.await_args.args == (event,)
-    assert value.group_ai.observe.await_args.kwargs["consumed"] is True
+    assert not hasattr(value, "group_ai")
     assert adapter.send_reply_text.await_count == (0 if case == "disabled" else 1)
     if case != "disabled":
         assert adapter.send_reply_text.await_args.args[0] == "5"
@@ -494,7 +489,7 @@ async def test_complete_ingress_marks_keyword_consumed_before_group_ai(
             "disabled": {},
         }[case]
     )
-    assert value.store.usage()["used"] == 0
+    assert not hasattr(value.store, "usage")
 
 
 @pytest.mark.parametrize("command", sorted(BUSINESS_COMMANDS))

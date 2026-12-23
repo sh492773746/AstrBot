@@ -95,9 +95,8 @@ test("login saves group policy and account transport without retired DM fields",
   assert.deepEqual(calls[0], {
     id: "fixture", type: "wangshangliao", enable: false, login_method: "password",
     enabled_groups: ["34"], reply_groups: { "34": false },
-    ai_routes: { groups: { "34": "group-model" } },
     proactive_send: { enabled: true, targets: ["34"] },
-    developer_test: { groups: ["34"], scopes: ["group_commands", "group_ai", "group_rules"] },
+    developer_test: { groups: ["34"], scopes: ["group_commands", "group_rules"] },
     moderation: config.moderation,
     session_ref: "verified-ref", account_id: "42", nickname: "Fixture",
   });

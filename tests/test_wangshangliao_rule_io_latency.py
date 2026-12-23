@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from astrbot.core.platform.sources.wangshangliao import advertisement_recall
+from astrbot.core.platform.sources.wangshangliao.storage import Ledger
 from tests.test_wangshangliao_business_rules import (
     event_for,
     keyword,
@@ -29,36 +30,40 @@ HEARTBEAT_LIMIT_SECONDS = 0.25
         ("rejected", "rejected"),
         ("unknown", "unknown"),
         ("sending", "unknown"),
-        ("accepted", "partial"),
+        ("accepted", "accepted"),
     ],
 )
 async def test_failed_scheduled_image_uses_native_evidence_not_exception_text(
-    scope, receipt, expected
+    scope, tmp_path, receipt, expected
 ):
     from astrbot.core.platform.sources.wangshangliao.wire import ProtocolError
 
-    async def evidence(key):
-        if key.endswith("/image") and receipt is not None:
-            return {"status": receipt, "server_id": ""}
-        return None
-
-    scope.adapter.ledger = SimpleNamespace(receipt=AsyncMock(side_effect=evidence))
-    scope.rules.media.send.side_effect = ProtocolError(
-        "advertisement_image_scope_changed"
-    )
-    await scope.rules._send_ad(scope.adapter, scope.cursor)
+    ledger = Ledger(tmp_path / "native.sqlite3")
+    await ledger.open()
+    try:
+        if receipt is not None:
+            planned = int(scope.cursor["next_at"])
+            await ledger.db.execute(
+                "INSERT INTO outbox(key,state,server_id) VALUES(?,?,?)",
+                (
+                    f"advertisement/99/5/a/{planned}/image",
+                    receipt,
+                    "201" if receipt == "accepted" else "",
+                ),
+            )
+            await ledger.db.commit()
+        scope.adapter.ledger = ledger
+        scope.rules.media.send.side_effect = ProtocolError(
+            "advertisement_image_scope_changed"
+        )
+        await scope.rules._send_ad(scope.adapter, scope.cursor)
+    finally:
+        await ledger.close()
     with scope.rules.store.connect() as db:
         row = db.execute("SELECT state FROM business_rule_sends").fetchone()
         cursor = db.execute("SELECT blocked FROM business_ad_cursors").fetchone()
     assert row["state"] == expected
-    assert (
-        cursor["blocked"]
-        == {
-            "rejected": "",
-            "unknown": "delivery_unknown",
-            "partial": "partial_delivery",
-        }[expected]
-    )
+    assert cursor["blocked"] == ("delivery_unknown" if expected == "unknown" else "")
     scope.adapter.send_reply_text.assert_not_awaited()
     scope.rules.media.send.assert_awaited_once()
 
@@ -445,14 +450,7 @@ async def test_losing_slot_claim_cannot_advance_the_senders_cursor(scope, outcom
         ).fetchone()
         receipt = db.execute("SELECT state FROM business_rule_sends").fetchone()
     assert cursor["next_at"] > time.time()
-    assert (
-        cursor["blocked"]
-        == {
-            "accepted": "",
-            "unknown": "delivery_unknown",
-            "partial": "partial_delivery",
-        }[outcome]
-    )
+    assert cursor["blocked"] == ("delivery_unknown" if outcome == "unknown" else "")
     assert receipt["state"] == outcome
     rules.media.send.assert_awaited_once()
 

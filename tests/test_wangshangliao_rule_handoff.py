@@ -106,7 +106,7 @@ async def test_open_pipeline_defers_only_to_a_healthy_native_worker(
     value.navigation.key = lambda _: "fixture-menu"
     value.navigation.accepts = lambda *_: False
     value.navigation.handle = AsyncMock(return_value=False)
-    value.group_ai.observe = AsyncMock()
+    assert not hasattr(value, "group_ai")
     value.rule_replies.observe = AsyncMock(return_value=False)
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -141,7 +141,6 @@ async def test_open_pipeline_defers_only_to_a_healthy_native_worker(
             await asyncio.wait_for(job, 1)
             handler.assert_not_awaited()
             assert extras["_component_claimed"] is True
-            value.group_ai.observe.assert_awaited_once_with(event, consumed=True)
             # Deferring is not a punishment receipt: the durable worker still
             # processes the original inbox row through all native guards.
             assert not bot.calls
@@ -157,7 +156,6 @@ async def test_open_pipeline_defers_only_to_a_healthy_native_worker(
             assert not runtime.assigned
             if poller_state in {"exempt", "native_admin", "role_unknown"}:
                 value.rule_replies.observe.assert_awaited_once_with(event)
-                value.group_ai.observe.assert_awaited_once_with(event, consumed=False)
     finally:
         release.set()
         poller.cancel()
@@ -190,7 +188,8 @@ async def test_handoff_is_bounded_deduplicated_and_acknowledges_admission(bot):
         await runtime.step()
         await entered.wait()
         assert await runtime.handoff(bot, "5", "100", first)
-        assert not runtime.pending
+        # Early dispatch frees one queued slot for the durable-inbox fallback.
+        assert sum(map(len, runtime.pending.values())) == 1
         assert await runtime.handoff(bot, "5", "101", second)
         await runtime.step()
         assert executed == ["100"]

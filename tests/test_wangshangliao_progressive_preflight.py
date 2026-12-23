@@ -214,6 +214,48 @@ async def test_non_progressive_paths_keep_adapter_preflight(
 
 
 @pytest.mark.asyncio
+async def test_fixed_numeric_mute_avoids_duplicate_adapter_preflight(native_case):
+    adapter, _, mutations, _ = native_case
+    check = AsyncMock()
+    result = await adapter.execute_moderation(
+        "numeric/1/5/100", "mute", 5, 2, minutes=1, action_check=check
+    )
+    assert result["status"] == "accepted"
+    adapter.get_moderation_members.assert_not_awaited()
+    assert [call.args[0] for call in adapter.business.request.await_args_list] == [
+        "/v1/group/get-group-list",
+        "/v1/group/get-group-members",
+        "/v1/group/set-member-mute",
+    ]
+    assert len(mutations) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["peer", "promotion", "departed", "incomplete"])
+async def test_fixed_numeric_native_checks_remain_required(
+    native_case, monkeypatch, change
+):
+    adapter, evidence, mutations, _ = native_case
+    if change == "peer":
+        evidence["members"]["groupMemberInfo"][0]["nimId"] = "different"
+    elif change == "promotion":
+        evidence["members"]["groupMemberInfo"][0]["groupRole"] = "GROUP_ROLE_ADMIN"
+    elif change == "departed":
+        evidence["members"]["groupMemberInfo"] = []
+    else:
+        monkeypatch.setattr(
+            moderation,
+            "member_directory",
+            AsyncMock(return_value={"complete": False, **evidence["members"]}),
+        )
+    with pytest.raises(ProtocolError):
+        await adapter.execute_moderation(
+            "numeric/1/5/100", "mute", 5, 2, minutes=1, action_check=AsyncMock()
+        )
+    assert mutations == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", ["progressive/", "flood/"])
 async def test_offline_progressive_mute_stops_before_native_io(native_case, prefix):
     adapter, _, mutations, _ = native_case

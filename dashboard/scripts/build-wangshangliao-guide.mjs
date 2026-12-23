@@ -10,8 +10,8 @@ export const guides = [
   ['docs/wangshangliao-ai-index.md', 'wangshangliao-ai-index.html', 'zh', '旺商聊 AI 阅读与主题索引', 'current', 'index architecture permissions operations testing'],
   ['docs/zh/platform/wangshangliao-component-runtime.md', 'wangshangliao-component-runtime.html', 'zh', '组件治理与旺商聊试点', 'current', 'components lifecycle batches'],
   ['docs/en/platform/wangshangliao-component-runtime.md', 'wangshangliao-component-runtime-en.html', 'en', 'Component governance and pilot', 'current', 'components lifecycle batches'],
-  ['docs/zh/platform/wangshangliao-rules-ai.md', 'wangshangliao-rules-ai.html', 'zh', '规则与AI分权', 'current', 'rules ai permissions whitelist pc28'],
-  ['docs/en/platform/wangshangliao-rules-ai.md', 'wangshangliao-rules-ai-en.html', 'en', 'Rules and AI ownership', 'current', 'rules ai permissions whitelist pc28'],
+  ['docs/zh/platform/wangshangliao-rules-ai.md', 'wangshangliao-rules-ai.html', 'zh', '历史规则与AI分权', 'history', 'rules permissions'],
+  ['docs/en/platform/wangshangliao-rules-ai.md', 'wangshangliao-rules-ai-en.html', 'en', 'Former rules and AI ownership', 'history', 'rules permissions'],
   ['docs/wangshangliao.md', 'wangshangliao-index.html', 'zh', '旺商聊文档目录', 'current', 'index'],
   ['docs/zh/platform/wangshangliao.md', 'wangshangliao.html', 'zh', '旺商聊接入器', 'current', 'adapter login transport configuration'],
   ['docs/en/platform/wangshangliao.md', 'wangshangliao-en.html', 'en', 'Wangshangliao adapter', 'current', 'adapter login transport configuration'],
@@ -39,7 +39,6 @@ export const guides = [
   ['docs/zh/platform/wangshangliao-remediation-20261015.md', 'wangshangliao-remediation-20261015.html', 'zh', '旺商聊问题补齐', 'history', 'testing remediation'],
   ['docs/en/platform/wangshangliao-remediation-20261015.md', 'wangshangliao-remediation-20261015-en.html', 'en', 'Wangshangliao remediation', 'history', 'testing remediation'],
   ['astrbot/builtin_stars/wangshangliao_moderation/README.md', 'wangshangliao-plugin.html', 'zh', '旺商聊插件参考', 'current', 'commands permissions business'],
-  ['astrbot/builtin_stars/wangshangliao_moderation/assets/xiaoman-group-persona.md', 'wangshangliao-xiaoman-persona.html', 'zh', '小满热群人格', 'example', 'persona ai'],
   ['astrbot/core/platform/sources/wangshangliao/README.md', 'wangshangliao-development.html', 'zh', '旺商聊开发说明', 'reference', 'adapter development transport'],
   ['astrbot/core/platform/sources/wangshangliao/_solver_vendor/README.md', 'wangshangliao-solver.html', 'en', 'Bundled captcha runtime', 'reference', 'captcha login runtime'],
   ['docs/zh/platform/wangshangliao-testing.md', 'wangshangliao-testing.html', 'zh', '旺商聊测试与验收', 'operations', 'testing acceptance'],
@@ -61,8 +60,6 @@ export const guides = [
   kind, topics: topics.split(' '),
 }));
 const bySource = new Map(guides.map(guide => [guide.source, guide.filename]));
-const dialogAsset = join(root, 'astrbot/builtin_stars/wangshangliao_moderation/assets/xiaoman-group-dialogs.json');
-bySource.set(dialogAsset, 'xiaoman-group-dialogs.json');
 bySource.set(join(root, 'llms.txt'), 'llms.txt');
 for (const filename of ['llms.txt', 'llms-full.txt', 'llms-history.txt', 'docs-index.json']) {
   bySource.set(join(output, filename), filename);
@@ -198,7 +195,6 @@ export function buildGuides(destination = output) {
     ...['architecture.svg', 'architecture-layers.svg'].map(name => [
       name, join(root, 'docs/public/images/wangshangliao', name),
     ]),
-    ['xiaoman-group-dialogs.json', dialogAsset],
   ]);
   for (const guide of guides) {
     const content = renderGuide(guide, assets);

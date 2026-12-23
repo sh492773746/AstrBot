@@ -32,12 +32,11 @@ def configuration(monkeypatch):
         "account_id": "1",
         "enabled_groups": ["5"],
         "reply_groups": {"5": True},
-        "ai_routes": {"groups": {"5": "group-model"}},
         "proactive_send": {"enabled": True, "targets": ["5"]},
         "developer_test": {
             "sender_instance": "sender",
             "groups": ["5"],
-            "scopes": ["group_commands", "group_ai", "group_rules"],
+            "scopes": ["group_commands", "group_rules"],
             "keywords": ["WSL_TEST_GROUP"],
             "seconds": 60,
             "budget": 2,
@@ -76,9 +75,9 @@ def configuration(monkeypatch):
     [
         ({"reply_private": True}, "platform_config_fields"),
         ({"reply_private": False}, "platform_config_fields"),
-        ({"ai_routes": {"admin_provider_id": ""}}, "ai_routes_invalid"),
-        ({"ai_routes": {"admin_provider_id": "old-model"}}, "ai_routes_invalid"),
-        ({"ai_routes": {"customer_provider_id": "old-model"}}, "ai_routes_invalid"),
+        ({"ai_routes": {"admin_provider_id": ""}}, "platform_config_fields"),
+        ({"ai_routes": {"admin_provider_id": "old-model"}}, "platform_config_fields"),
+        ({"ai_routes": {"customer_provider_id": "old-model"}}, "platform_config_fields"),
         (
             {"developer_test": {"scopes": ["private_commands"]}},
             "developer_test_invalid",
@@ -140,7 +139,7 @@ async def test_group_save_preserves_group_settings_without_inheriting_private_ro
 ):
     fixture = configuration
     fixture.current["reply_private"] = True
-    fixture.current["ai_routes"]["admin_provider_id"] = "old-private-model"
+    fixture.current["ai_routes"] = {"admin_provider_id": "old-private-model"}
     original = copy.deepcopy(fixture.current)
     candidate = copy.deepcopy(fixture.current)
     candidate.pop("reply_private")
@@ -156,7 +155,7 @@ async def test_group_save_preserves_group_settings_without_inheriting_private_ro
     saved = fixture.service.config["platform"][0]
     expected = copy.deepcopy(original)
     expected.pop("reply_private")
-    expected["ai_routes"].pop("admin_provider_id")
+    expected.pop("ai_routes")
     expected["nickname"] = "group bot"
     assert saved == expected
     assert fixture.current == original
@@ -174,7 +173,7 @@ async def test_managed_group_roundtrip_does_not_restart_or_rewrite_snapshot(
         key: value for key, value in fixture.current.items() if key in BUSINESS_FIELDS
     }
     values["reply_private"] = True
-    values["ai_routes"]["admin_provider_id"] = "old-private-model"
+    values["ai_routes"] = {"admin_provider_id": "old-private-model"}
     values["developer_test"]["scopes"].append("private_ai")
     values["proactive_send"]["targets"].append("private/2")
     snapshot = PolicySnapshot("1", "revision", json.dumps(values), 1)
@@ -208,7 +207,7 @@ def test_runtime_exposes_only_group_settings_without_modifying_saved_values(
 ):
     values = copy.deepcopy(configuration.current)
     values["reply_private"] = True
-    values["ai_routes"].update(
+    values.setdefault("ai_routes", {"groups": {"5": "group-model"}}).update(
         admin_provider_id="old-admin", customer_provider_id="old-customer"
     )
     values["developer_test"]["scopes"].extend(["private_commands", "private_ai"])
@@ -231,12 +230,11 @@ def test_runtime_exposes_only_group_settings_without_modifying_saved_values(
     assert "reply_private" not in view
     assert view["enabled_groups"] == ["5"]
     if public or source != "transport":
-        assert view["ai_routes"] == {"groups": {"5": "group-model"}}
+        assert "ai_routes" not in view
         assert view["reply_groups"] == {"5": True}
         assert view["proactive_send"] == {"enabled": True, "targets": ["5"]}
         assert view["developer_test"]["scopes"] == [
             "group_commands",
-            "group_ai",
             "group_rules",
         ]
         assert view["moderation"] == configuration.current["moderation"]
@@ -248,13 +246,13 @@ def test_runtime_exposes_only_group_settings_without_modifying_saved_values(
         snapshot = policy.snapshot(values)
         assert json.loads(snapshot.payload) == original
         assert "reply_private" not in snapshot.values()
-        assert snapshot.values()["ai_routes"] == {"groups": {"5": "group-model"}}
+        assert "ai_routes" not in snapshot.values()
 
 
 def test_adapter_retains_no_private_configuration_fields(configuration):
     values = copy.deepcopy(configuration.current)
     values["reply_private"] = True
-    values["ai_routes"]["admin_provider_id"] = "old-private-model"
+    values["ai_routes"] = {"admin_provider_id": "old-private-model"}
     values["developer_test"]["scopes"].append("private_ai")
     values["proactive_send"]["targets"].append("private/2")
     original = copy.deepcopy(values)
@@ -286,7 +284,7 @@ async def test_open_policy_drops_inherited_private_flag_without_republishing_it(
     )
     value.context.platform_manager.platform_insts.append(adapter)
     value.delegated_mutes.refresh = AsyncMock()
-    value.group_ai.refresh = AsyncMock()
+    assert not hasattr(value, "group_ai")
     value.raid_defense.refresh = AsyncMock()
     base = copy.deepcopy(configuration.current)
     base["reply_private"] = True
@@ -299,7 +297,7 @@ async def test_open_policy_drops_inherited_private_flag_without_republishing_it(
     assert "reply_private" not in policy
     assert base == original
     assert policy["enabled_groups"] == ["5"]
-    assert policy["ai_routes"] == base["ai_routes"]
+    assert "ai_routes" not in policy
     assert policy["reply_groups"] == {"5": True}
     assert policy["moderation"]["permissions"]["5"] == ["mute", "recall", "rename"]
     assert adapter.dispatch_wakeup.is_set()
@@ -352,7 +350,7 @@ async def test_core_window_supports_groups_without_private_sender_state(
         "seconds": 60,
         "budget": 2,
     }
-    if scope.startswith("private_"):
+    if scope.startswith("private_") or scope == "group_ai":
         with pytest.raises(
             PlatformServiceError, match="test_window_arguments"
         ) as caught:

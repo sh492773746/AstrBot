@@ -40,6 +40,10 @@ def matches(text):
         return False
     return bool(
         re.search(
+            r"(?<![\d@])888[/-]{0,4}569正在大[锈秀]",
+            text.replace("\u20e3", ""),
+        )
+        or re.search(
             r"(?<!\d)[1-9][0-9]{4,11}(?!\d)旺旺[+➕]|"
             r"正在开会打(?:🐶|狗)|红了发[0-9]{1,7}(?:元)?口令",
             text,

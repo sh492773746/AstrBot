@@ -14,7 +14,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ (event: "dirty", value: boolean): void }>();
 const t = (zh: string, en: string) => props.locale.startsWith("zh") ? zh : en;
-const members = ref<Array<{ id: string; name: string }>>([]);
+const members = ref<Array<{ id: string; name: string; account_id?: string }>>([]);
 const selected = ref<string[]>([]);
 const original = ref("[]");
 const search = ref("");
@@ -27,7 +27,8 @@ const notice = ref("");
 let sequence = 0;
 const dirty = computed(() => JSON.stringify([...selected.value].sort()) !== original.value);
 const visible = computed(() => members.value.filter(m =>
-  selected.value.includes(m.id) || `${m.name} ${m.id}`.toLowerCase().includes(search.value.toLowerCase())
+  selected.value.includes(m.id) || m.account_id === search.value.trim()
+    || `${m.name} ${m.id}`.toLowerCase().includes(search.value.trim().toLowerCase())
 ));
 const invalid = computed(() => ready.value ? selected.value.filter(
   uid => !members.value.some(m => m.id === uid),
@@ -108,12 +109,12 @@ onBeforeUnmount(() => { sequence++; emit("dirty", false); });
     </div>
     <label class="manager-search">
       {{ t("查找群主或管理员", "Find Owner or Administrator") }}
-      <input v-model="search" type="search" :disabled="busy || disabled || !ready" />
+      <input v-model="search" type="search" :placeholder="t('昵称、旺商号或内部 UID', 'Nickname, account number or UID')" :disabled="busy || disabled || !ready" />
     </label>
     <div class="manager-members" :aria-busy="busy">
       <label v-for="member in visible" :key="member.id">
         <input v-model="selected" type="checkbox" :value="member.id" :disabled="busy || disabled || !ready || (!selected.includes(member.id) && selected.length >= 20)" />
-        <span>{{ member.name }}<small>{{ member.id }}</small></span>
+        <span>{{ member.name }}<small v-if="member.account_id">{{ t('旺商号', 'Account') }} {{ member.account_id }}</small><small>{{ t('内部 UID', 'Internal UID') }} {{ member.id }}</small></span>
       </label>
       <p v-if="!visible.length && !busy">{{ t("暂无匹配成员", "No Matching Members") }}</p>
     </div>

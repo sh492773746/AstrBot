@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -25,7 +26,7 @@ from astrbot.core.platform.sources.wangshangliao import wire
 from astrbot.core.platform.sources.wangshangliao.group_scope import group_config, scoped
 from astrbot.core.platform.sources.wangshangliao.runtime_policy import PolicySnapshot
 from tests.test_wangshangliao_content_fastlane import runtime_for
-from tests.test_wangshangliao_flood import fresh_bot, ingest
+from tests.test_wangshangliao_flood import drain_recalls, fresh_bot, ingest
 from tests.test_wangshangliao_image_intake import image_message
 from tests.test_wangshangliao_open_service import activate
 from tests.test_wangshangliao_open_service import store as store
@@ -33,6 +34,11 @@ from tests.test_wangshangliao_open_service import store as store
 bot = fresh_bot
 WORKER = Path(media_moderation.__file__).with_name("media_worker.py")
 METADATA = {"asset": "123456789", "width": 400, "height": 160, "size": 200}
+
+
+def worker_env():
+    """Mirror the native worker's CPU limits when launching it directly."""
+    return {**os.environ, "OMP_THREAD_LIMIT": "1", "OPENBLAS_NUM_THREADS": "1"}
 
 
 @pytest.mark.parametrize(
@@ -87,6 +93,7 @@ async def test_forward_recall_has_no_warning_mute_or_nested_target(bot):
         assert payload["_ingress_content"]["category"] == "restricted_forward"
         await runtime.step()
         await asyncio.gather(*runtime.workers.values())
+        await drain_recalls(runtime)
         assert bot.calls == [("recall", "100", "22")]
         bot.execute_moderation.assert_not_awaited()
         await policy.handle(bot, "5", "100", payload)
@@ -380,11 +387,12 @@ def test_real_local_digit_worker(text, expected, format, dimensions):
     bitmap.save(buffer, format)
     result = subprocess.run(
         [sys.executable, str(WORKER), *dimensions, "0", "1"],
+        env=worker_env(),
         input=buffer.getvalue(),
         capture_output=True,
         timeout=12,
-        check=True,
     )
+    assert result.returncode == 0, json.loads(result.stdout).get("error")
     assert json.loads(result.stdout) == {"qr": False, "digits": expected}
     assert text.encode() not in result.stdout
 
@@ -397,6 +405,7 @@ def test_real_local_qr_worker_does_not_disclose_destination():
     _, data = cv2.imencode(".png", code)
     result = subprocess.run(
         [sys.executable, str(WORKER), "400", "400", "1", "0"],
+        env=worker_env(),
         input=data.tobytes(),
         capture_output=True,
         timeout=12,
@@ -485,6 +494,7 @@ def test_actual_worker_still_rejects_invalid_image_bytes(invalid):
             "0",
             "1",
         ],
+        env=worker_env(),
         input=b"not-an-image" if invalid == "corrupt" else buffer.getvalue(),
         capture_output=True,
         timeout=12,
@@ -494,14 +504,14 @@ def test_actual_worker_still_rejects_invalid_image_bytes(invalid):
     assert error == (
         "media_image_unsupported_format"
         if invalid == "format"
-        else "media_image_invalid"
+        else "media_image_dimensions_mismatch"
         if invalid == "dimensions"
-        else "media_recognizer_failed"
+        else "media_image_decode_failed"
     )
     assert not result.stderr
 
 
-def test_animated_gif_is_unchecked_not_clear():
+def test_small_animated_gif_is_checked_without_disclosing_frames():
     pytest.importorskip("cv2")
     first = Image.new("RGB", (400, 160), "white")
     second = Image.new("RGB", (400, 160), "black")
@@ -510,13 +520,14 @@ def test_animated_gif_is_unchecked_not_clear():
         buffer, "GIF", save_all=True, append_images=[second], duration=100, loop=0
     )
     result = subprocess.run(
-        [sys.executable, str(WORKER), "400", "160", "0", "1"],
+        [sys.executable, str(WORKER), "400", "160", "1", "0"],
+        env=worker_env(),
         input=buffer.getvalue(),
         capture_output=True,
         timeout=12,
     )
-    assert result.returncode != 0
-    assert json.loads(result.stdout) == {"error": "media_image_unsupported_animation"}
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {"qr": False, "digits": False}
 
 
 @pytest.mark.asyncio

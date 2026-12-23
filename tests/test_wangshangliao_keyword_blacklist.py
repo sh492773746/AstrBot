@@ -26,6 +26,7 @@ from tests.test_wangshangliao_sanction_cleanup import process
 
 fresh_bot = fixtures.fresh_bot
 TEXT = "888569旺旺➕ 正在开会打🐶 红了发888口令🧧"
+KEYCAP_AD = "8️⃣8️⃣8️⃣//-5️⃣6️⃣9️⃣正在大锈"
 
 
 @pytest.mark.parametrize(
@@ -39,6 +40,9 @@ TEXT = "888569旺旺➕ 正在开会打🐶 红了发888口令🧧"
         "正\u200b在 开 会 打 🐶️",
         "红了发８８８口令",
         "123456旺旺+",
+        KEYCAP_AD,
+        "８８８／／－５６９ 正在大秀",
+        "888 - 569 正\u200b在大锈",
     ],
 )
 def test_fixed_phrases_match_without_a_bare_common_word(text):
@@ -69,6 +73,13 @@ def test_fixed_phrases_match_without_a_bare_common_word(text):
         "引用：" + TEXT,
         "“" + TEXT + "”",
         "不要相信" + TEXT,
+        "举报：" + KEYCAP_AD,
+        "“" + KEYCAP_AD + "”",
+        "@888//-569正在大锈 你好",
+        "888//-568正在大锈",
+        "1888//-569正在大锈",
+        "888//-569",
+        "正在大锈",
     ],
 )
 def test_reports_and_unrelated_terms_never_authorize_a_blacklist(text):
@@ -119,11 +130,12 @@ def target(fresh_bot, monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_first_violation_enrolls_then_mutes_then_recalls(target):
+@pytest.mark.parametrize("text", [TEXT, KEYCAP_AD])
+async def test_first_violation_enrolls_then_mutes_then_recalls(target, text):
     bot, store = target
     runtime = runtime_for(bot)
     try:
-        payload = await ingest(bot, "100", TEXT)
+        payload = await ingest(bot, "100", text)
         assert payload["_ingress_content"]["category"] == "blacklist_keyword"
         await process(runtime)
         assert bot.calls == [("mute", "2", 10080)]

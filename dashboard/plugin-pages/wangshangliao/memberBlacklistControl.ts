@@ -1,4 +1,4 @@
-export type BlacklistMember = { id: string; name: string; conflict?: boolean };
+export type BlacklistMember = { id: string; name: string; account_id?: string; conflict?: boolean };
 export type BlacklistMode = "add" | "remove";
 export type BlacklistEntry = BlacklistMember & {
   peer: string;

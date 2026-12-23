@@ -32,7 +32,6 @@ from astrbot.builtin_stars.wangshangliao_moderation.open_store import OpenError
 from astrbot.builtin_stars.wangshangliao_moderation.rule_replies import RuleReplies
 from astrbot.builtin_stars.wangshangliao_moderation.settings import BusinessSettings
 from astrbot.builtin_stars.wangshangliao_moderation.syntax import recognize_command
-from astrbot.core.agent.tool import ToolSet
 from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.platform.sources.wangshangliao import wire
@@ -248,20 +247,6 @@ async def test_private_plugin_entry_stops_before_service(entry):
     await getattr(plugin, entry)(event, *args)
     event.stop_event.assert_called_once()
     plugin.open_service.on_event.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_private_model_request_stops_before_conversation_work():
-    plugin = object.__new__(Main)
-    event = SimpleNamespace(
-        get_platform_name=lambda: "wangshangliao",
-        is_private_chat=lambda: True,
-        stop_event=Mock(),
-    )
-    request = SimpleNamespace(func_tool="old-tools", tool_calls_result="old-result")
-    await plugin.plain_text_request(event, request)
-    assert isinstance(request.func_tool, ToolSet) and request.tool_calls_result is None
-    event.stop_event.assert_called_once()
 
 
 @pytest.mark.asyncio

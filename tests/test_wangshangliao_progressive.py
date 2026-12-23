@@ -103,6 +103,27 @@ def payload(text="badword"):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "进来观看每人送18🧧",
+        "开会了 进来观看每人送18🧧",
+        "三个8，569大海团队正在开会 进来看的送18🧧",
+    ],
+)
+async def test_meeting_reward_ad_uses_existing_mute_after_warnings(bot, tmp_path, text):
+    assert await content_rules.enforce(bot, "5", "meeting-ad", payload(text))
+    call = bot.execute_moderation.await_args
+    assert call.args[1] == "mute"
+    assert call.kwargs["minutes"] == 1
+    bot.recall_violation.assert_awaited_once()
+    with sqlite3.connect(tmp_path / "moderation.sqlite3") as db:
+        assert db.execute(
+            "SELECT category,status FROM content_violations WHERE message='meeting-ad'"
+        ).fetchone() == ("external_promotion", "muted")
+
+
+@pytest.mark.asyncio
 async def test_busy_progression_ledger_does_not_block_loop_or_bypass_revocation(
     bot, tmp_path
 ):
@@ -192,10 +213,12 @@ def test_flood_thresholds_dedup_identity_and_freshness(bot):
 
     for n in range(4):
         assert not observe(str(n), payload("重复"))
-    assert observe("4", payload("重复")) == "message_flood"
-    # Processing is now pure: native inbox dedup prevents a second action,
-    # while reading the same persisted evidence returns the same decision.
-    assert observe("4", payload("重复")) == "message_flood"
+    trigger = payload("重复")
+    assert observe("4", trigger) == "message_flood"
+    # A redelivery is not a new burst. Reading the original evidence stays pure.
+    assert not observe("4", payload("重复"))
+    assert content_rules.flood_category(bot, "5", "4", trigger) == "message_flood"
+    assert trigger["_ingress_flood"]["rapid"] == 5
     assert not observe("other", {**payload("重复"), "sender": "3"})
     assert not observe("old", {**payload("重复"), "recall_route": {"time": 0}})
     for n in (5, 6):

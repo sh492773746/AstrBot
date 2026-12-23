@@ -68,7 +68,7 @@ def test_private_test_admission_rejects_even_original_transport_peer(peer):
     sender = SimpleNamespace(account="2", nim_account="902", stopping=asyncio.Event())
     with pytest.raises(wire.ProtocolError, match="^test_window_arguments$"):
         Window(receiver, sender, ["5"], ["private_ai"], [], 300, 1)
-    window = Window(receiver, sender, ["5"], ["group_ai"], [], 300, 1)
+    window = Window(receiver, sender, ["5"], ["group_commands"], [], 300, 1)
     receiver.test_window = window
     route = "private/2/" + wire.b64(peer.encode())
     scope = window.admit(
@@ -109,6 +109,7 @@ async def test_private_send_rejected_before_authorization_storage_or_transport(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("revocation", ["closed", "expired"])
+@pytest.mark.usefixtures("wsl_command_classifier")
 async def test_group_test_reply_revocation_fences_submission(
     tmp_path, monkeypatch, revocation
 ):
@@ -155,7 +156,7 @@ async def test_group_test_reply_revocation_fences_submission(
     for method in ("send_reply_text", "send_text"):
         setattr(bot, method, getattr(WangshangliaoAdapter, method).__get__(bot))
     sender = SimpleNamespace(account="2", nim_account="902", stopping=asyncio.Event())
-    window = Window(bot, sender, ["5"], ["group_ai"], [], 300, 1)
+    window = Window(bot, sender, ["5"], ["group_commands"], [], 300, 1)
     bot.test_window = window
     reply_admitted = asyncio.Event()
     original_reply = window.reply
@@ -167,10 +168,7 @@ async def test_group_test_reply_revocation_fences_submission(
         return allowed
 
     monkeypatch.setattr(window, "reply", reserve_reply)
-    assert (
-        window.admit("5", "10", {"sender": "2", "text": "hello", "mentions": ["901"]})
-        == "group_ai"
-    )
+    assert window.admit("5", "10", {"sender": "2", "text": "排名"}) == "group_commands"
     message = AstrBotMessage()
     message.type = MessageType.GROUP_MESSAGE
     message.self_id = "1"
@@ -178,11 +176,12 @@ async def test_group_test_reply_revocation_fences_submission(
     message.group_id = "5"
     message.message_id = "10"
     message.sender = MessageMember("2", "Controlled")
-    message.message_str = "hello"
-    message.message = [Plain("hello")]
+    message.message_str = "排名"
+    message.message = [Plain("排名")]
     message.raw_message = {"_transport_peer": "902"}
     event = WangshangliaoEvent(message, bot, True)
-    event.set_extra("wsl_test_scope", "group_ai")
+    event.set_extra("wsl_test_scope", "group_commands")
+    event.set_extra("wsl_command_result", True)
     task = None
     await bot.send_lock.acquire()
     try:
@@ -487,12 +486,15 @@ async def test_roster_account_errors_reach_connection_state_machine(error, numbe
             )
         ),
         refresh_member_mapping=AsyncMock(side_effect=failure),
+        member_refresh_at={},
+        stopping=asyncio.Event(),
     )
+    bot._warm_group_members = WangshangliaoAdapter._warm_group_members.__get__(bot)
     with pytest.raises(BusinessError, match=error) as caught:
         await WangshangliaoAdapter.load_groups(bot)
     assert caught.value is failure
     assert caught.value.retry_after == 60
-    bot.refresh_member_mapping.assert_awaited_once_with("5")
+    bot.refresh_member_mapping.assert_awaited_once_with("5", background=True)
 
 
 @pytest.mark.asyncio
@@ -527,7 +529,10 @@ async def test_roster_local_failure_does_not_take_other_groups_offline(failure):
             )
         ),
         refresh_member_mapping=AsyncMock(side_effect=[failure, {}]),
+        member_refresh_at={},
+        stopping=asyncio.Event(),
     )
+    bot._warm_group_members = WangshangliaoAdapter._warm_group_members.__get__(bot)
     await WangshangliaoAdapter.load_groups(bot)
     assert bot.groups == {"5": "55", "6": "66"}
     assert bot.refresh_member_mapping.await_count == 2
@@ -538,9 +543,10 @@ async def test_roster_local_failure_does_not_take_other_groups_offline(failure):
     bot.diagnostics.emit.assert_called_once_with(
         "directory",
         "unavailable",
-        "5",
+        group="5",
         failed=True,
         error="member_directory_unavailable",
+        provider_code=getattr(failure, "number", None),
     )
 
 

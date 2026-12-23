@@ -263,6 +263,31 @@ async def test_current_login_release_metadata_cannot_be_overridden(current_http)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("该群已解散", "group_dissolved"),
+        ("该群不存在", "group_missing"),
+        ("你不在该群", "membership_required"),
+        ("操作频繁，请稍后再试", "rate_limited"),
+        ("系统繁忙", "temporary"),
+        ("无权限查看名单", "permission_denied"),
+        ("private fixture detail", "unspecified"),
+        ({"msg": "private fixture detail"}, "unspecified"),
+    ],
+)
+async def test_roster_default_code_is_sanitized(current_http, message, reason):
+    client, seen, replies = current_http
+    client.jwt = "fixture-jwt"
+    replies.append(({"code": 1001, "msg": message}, {}))
+    with pytest.raises(BusinessError, match="business_rejected") as caught:
+        await client.request("/v1/group/get-group-members", {"groupId": 5, "v": "0"})
+    assert caught.value.number == 1001 and caught.value.directory_reason == reason
+    assert "private fixture" not in repr(vars(caught.value))
+    assert len(seen) == 1 and client.jwt == "fixture-jwt"
+
+
+@pytest.mark.asyncio
 async def test_generic_login_rejection_preserves_code_without_retry_or_secrets(
     current_http,
 ):

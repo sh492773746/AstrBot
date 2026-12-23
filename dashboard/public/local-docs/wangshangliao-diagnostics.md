@@ -62,12 +62,21 @@ AstrBot侧前缀为`Cashier standalone`。旧公共`control.sock`已停用，这
 直接当成已验证的群管命令。`/api/platform/stats`的`receive_health`现区分：
 
 - `decoded_messages`：通过应用层认证及路由校验的消息。
+- `team_notices`：识别出的传输类型5的非邀请群通知，按`application_notice`归档。
+  只记录类型、子类型和分类原因，不据此处罚。未知子类型仍计入`unsupported_transport_messages`。
 - `plaintext_notices`：由已知群的真实传输路由归档、格式为7／8的明文群通知／公告。
   收件状态为`plaintext_notice`，只保留未验证的格式号及原因，不保存正文、昵称或声称的身份。
 - `unverified_messages`：其他可解析的无认证明文，状态为`unverified_message`，
   以`error=message_unverified`告警，不进入关键词、AI、排行榜、处罚或财务处理。
 - `unverified_formats`：有界格式计数，未知大格式号统一计入`other`，不能作为权限依据。
 - `decode_failures`：损坏封包、认证失败等真正解码失败；不与上述两类重复累计。
+
+禁言延迟分看`business_lock_wait`（请求排队）、`mute_authorization`（提交前核权，包含其嵌套查询）
+和`mute_http`（已提交的禁言请求），不要把重叠指标相加。禁言路径的查询和锁等待共享8秒预算，
+单次目录请求和锁等待各最多4秒，禁言名单读取最多3秒。同群目录暂时超时后退避1至4秒，不用旧角色放行。
+已提交禁言仍按原回执超时处理，结果未知不重试。定时图片传输不占用群管请求锁。
+图片审核下载遇到临时连接错误或无退避指示的502、503、504时，在原5秒预算内最多再试一次；
+`media_download_retries`记录额外尝试，权限变化、限流、证书异常或超限不重试。
 
 已认证但不支持的群消息也记录有界`format`和`reason`，不再保存无解释的空对象。
 已认证7／8格式仅归档为`application_notice`。这些应用层提示均不等于可信入群事件，

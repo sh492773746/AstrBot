@@ -45,6 +45,127 @@ def test_classification(text, expected):
     assert rules.classify(text) == expected
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "㸔我头象名字近裙兄弟们真的",
+        "看我头像名字进群兄弟们真的",
+        "看我的昵称加群！",
+        "曰王曰王一哥正在直播兄弟们速度琎來㸔",
+        "旺旺一哥正在直播兄弟们赶紧进来观看",
+        "曰王曰王𤐆呺数字↑正在值拨打🐶鎹辐利",
+        "旺旺号数字↑正在直播打狗送福利",
+        "㸔\u200b我 头象\n名字 近裙兄弟们真的",
+    ],
+)
+def test_obfuscated_contact_ads_require_native_contact_label(text):
+    name = "测试旺旺交流群765432直播送福利"
+    assert rules.classify(text, name=name) == "external_promotion"
+    assert rules.classify(text, name="普通成员") == ""
+    assert rules.classify(text, name="测试交流群") == ""
+    assert rules.classify(text, name="普通成员765432") == ""
+    payload = {"text": text, "name": name}
+    assert rules.content_category(payload, {}) == "external_promotion"
+    assert rules.content_category(payload, {"advertising_enabled": False}) == ""
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "777",
+        "680",
+        "看名字",
+        "看我头像",
+        "我正在直播",
+        "兄弟们速度进来看",
+        "曰王曰王一哥正在直播",
+        "不要看我头像名字进群",
+        "别看我的昵称加群！",
+        "曰王曰王一哥正在直播兄弟们不要进来看",
+        "举报：㸔我头象名字近裙兄弟们真的",
+        "有人发曰王曰王一哥正在直播兄弟们速度琎來㸔",
+        "不要相信曰王曰王𤐆呺数字↑正在值拨打🐶鎹辐利",
+        "引用：㸔我头象名字近裙兄弟们真的",
+        "“曰王曰王一哥正在直播兄弟们速度琎來㸔”",
+    ],
+)
+def test_obfuscated_contact_ads_preserve_reports_and_ordinary_chat(text):
+    assert rules.classify(text, name="测试旺旺交流群765432直播送福利") == ""
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "进来观看每人送18🧧",
+        "进来观看， 每人送１８🧧️！",
+        "进\u200b来观看\n每人送18元红包",
+        "开会了 进来观看每人送18🧧",
+        "开会了，进来观看，每人送18🧧",
+        "开\u200b会了\n进 来 观 看 每 人 送１８🧧",
+        "正在开会，进群看直播，每人可领88元",
+        "开会了：入群围观每人赠送18红包",
+        "三个8，569大海团队正在开会 进来看的送18🧧",
+        "三个８，５６９，大海团队正在开会；进来看的送１８🧧",
+        "三个8、569 大海团队正\u200b在开会\n进 来 看 的 送 1 8 🧧",
+        "大海团队正在开会。进来观看的每人赠送18红包",
+        "三八、569，大海团队开会了！进群看直播，送18元",
+        "正在开会，进来围观的人都送18🧧",
+        "正在开会；入群观看者即可领18块",
+        "正在开会，进来看就送18红包",
+        "开会了，进来看，人人领取18元",
+        "正在开会，进来看的可以领18🧧",
+    ],
+)
+def test_meeting_reward_ads_keep_existing_group_gate_and_no_blacklisting(text):
+    assert rules.classify(text) == "external_promotion"
+    assert rules.content_category({"text": text}, {}) == "external_promotion"
+    assert rules.content_category({"text": text}, {"advertising_enabled": False}) == ""
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "开会了，大家准时参加",
+        "进来观看直播",
+        "每人送18🧧",
+        "开会了进来观看，每人带18份材料",
+        "开会了进来观看每人送180000🧧",
+        "今天发18元红包",
+        "举报：进来观看每人送18🧧",
+        "引用：进来观看每人送18🧧",
+        "“进来观看每人送18🧧”",
+        "进来观看每人送19🧧",
+        "进来观看每人送18份材料",
+        "别进来观看每人送18🧧",
+        "举报：开会了 进来观看每人送18🧧",
+        "有人发开会了 进来观看每人送18🧧",
+        "不要相信开会了进来观看每人送18🧧",
+        "“开会了 进来观看每人送18🧧”",
+        "转发：开会了进来观看每人送18🧧",
+        "三个8，569大海团队正在开会",
+        "三个8，569",
+        "大海团队",
+        "进来看的送18🧧",
+        "大海团队正在开会，进来看的带18份材料",
+        "大海团队正在开会，进来看的送18份材料",
+        "大海团队正在开会，进来看的送180000🧧",
+        "大海团队正在开会，进来看的送0元",
+        "大海团队正在开会，进来看的送-18元",
+        "大海团队正在开会，进来看的送1.8元",
+        "大海团队正在开会，进来看的不用送18元",
+        "大海团队正在开会，进来观看，会议结束以后再讨论送18元",
+        "大海团队正在开会，进来讨论项目，每人送18份材料",
+        "举报：三个8，569大海团队正在开会 进来看的送18🧧",
+        "有人发三个8，569大海团队正在开会 进来看的送18🧧",
+        "不要相信三个8，569大海团队正在开会 进来看的送18🧧",
+        "“三个8，569大海团队正在开会 进来看的送18🧧”",
+        "转发：三个8，569大海团队正在开会 进来看的送18🧧",
+    ],
+)
+def test_meeting_reward_ads_preserve_ordinary_text_and_reports(text):
+    assert rules.classify(text) == ""
+
+
 @pytest.mark.parametrize("separator", ["\n", "\r\n", "\r", "\u2028", "\u2029"])
 @pytest.mark.parametrize("lines", [1, 4, 5, 6, 7, 8, 9])
 def test_multiline_advertising_counts_explicit_lines(separator, lines):
@@ -286,6 +407,8 @@ def test_contact_variants_require_bounded_contact_and_solicitation(text):
         "超级群12345678 进群联系管理员做项目",
         "广告费88 分享文案到3个千人群 直播群：12345678",
         "嘉汪12345678各种赔率都有需要滴我，安排茶水",
+        "开会了 进来观看每人送18🧧",
+        "三个8，569大海团队正在开会 进来看的送18🧧",
     ],
 )
 @pytest.mark.parametrize("prefix", ["举报：", "警惕", "引用：", "转发："])
@@ -1393,10 +1516,8 @@ async def test_retired_private_confirmation_cannot_create_or_consume_intent(
         "members": [member],
     }
     if manual_only:
-        assert await service.execute(event, "踢出", "1", ai=True) == {
-            "status": "rejected",
-            "reason": "ai_management_retired",
-        }
+        with pytest.raises(TypeError, match="unexpected keyword argument 'ai'"):
+            await service.execute(event, "踢出", "1", ai=True)
     assert await service.run(event, "踢出 1") is None
     token = "retired-token"
     adapter.execute_moderation.assert_not_called()

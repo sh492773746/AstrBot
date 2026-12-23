@@ -70,7 +70,6 @@ def validate_policy(policy: dict) -> None:
         "card_auto",
         "card_suffix",
         "content_rules_since",
-        "semantic",
         "auto_kick",
         "progressive_mute",
         "manual_kick_only",
@@ -86,20 +85,6 @@ def validate_policy(policy: dict) -> None:
         raise ValueError("moderation_config")
     if policy.get("progressive_mute") and not policy.get("recall_enabled"):
         raise ValueError("progressive_mute_requires_recall")
-    semantic = policy.get("semantic", {})
-    if (
-        not isinstance(semantic, dict)
-        or set(semantic)
-        - {"enabled", "provider_id", "timeout_seconds", "context_limit"}
-        or type(semantic.get("enabled", False)) is not bool
-        or not isinstance(semantic.get("provider_id", ""), str)
-        or len(semantic.get("provider_id", "")) > 256
-        or type(semantic.get("timeout_seconds", 12)) is not int
-        or not 1 <= semantic.get("timeout_seconds", 12) <= 30
-        or type(semantic.get("context_limit", 20)) is not int
-        or not 1 <= semantic.get("context_limit", 20) <= 50
-    ):
-        raise ValueError("moderation_semantic")
     auto_kick = policy.get("auto_kick", {})
     if (
         not isinstance(auto_kick, dict)

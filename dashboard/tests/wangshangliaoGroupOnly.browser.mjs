@@ -64,7 +64,7 @@ try {
           ? route.continue() : route.abort();
       });
       await page.goto(`${origin}/tests/fixtures/wangshangliao-management.html?locale=${locale}`);
-      await page.locator("#section-ai").waitFor();
+      await page.locator("#section-groups").waitFor();
       await page.evaluate(() => {
         window.groupOnlyCalls = [];
         for (const key of ["apiGet", "apiPost"]) {
@@ -91,27 +91,18 @@ try {
         });
         for (const content of assets.styles) await page.addStyleTag({ content });
         await page.addScriptTag({ content: assets.scripts[0] });
-        await page.locator("#section-ai").waitFor();
+        await page.locator("#section-groups").waitFor();
       }
-      for (const section of ["groups", "ai"]) {
-        await page.locator(`#section-${section}`).click();
-        for (const retired of ["friend-approval", "consultation", "admin-guidance"]) {
-          assert.equal(await page.locator(`#tab-${retired}`).count(), 0);
-        }
+      assert.equal(await page.locator("#section-ai").count(), 0);
+      for (const retired of ["friend-approval", "consultation", "admin-guidance", "group-ai", "ai-plans"]) {
+        assert.equal(await page.locator(`#tab-${retired}`).count(), 0);
       }
-      await page.locator("#tab-group-ai").click();
-      await page.getByLabel("群聊", { exact: true }).selectOption("1/5");
-      await page.getByLabel("普通聊天自主接话", { exact: true }).waitFor();
-      assert.equal(await page.getByLabel("普通聊天自主接话", { exact: true }).isChecked(), false);
-      await page.getByLabel("全天可接话", { exact: true }).check();
-      assert.equal(await page.getByLabel("开始时间（北京时间，小时）", { exact: true }).count(), 0);
-      await page.getByLabel("全天可接话", { exact: true }).uncheck();
-      assert.equal(await page.getByLabel("群聊默认 · 聊天上下文", { exact: true }).inputValue(), "1");
-      await page.screenshot({ path: join(output, `ai-${locale}-${width}.png`), fullPage: true });
+      await page.screenshot({ path: join(output, `groups-${locale}-${width}.png`), fullPage: true });
       await inspectLayout(page);
 
       await page.locator("#section-groups").click();
       await page.locator("#tab-open").click();
+      await page.getByLabel("群聊", { exact: true }).selectOption("1/5");
       await page.locator(".member-grants .member-list").getByText("管理甲", { exact: false }).waitFor();
       assert.equal(await page.locator(".member-grants .member-list").getByText("成员乙", { exact: false }).count(), 0);
       await page.locator("#section-finance").click();
@@ -123,7 +114,9 @@ try {
       await page.locator("#section-help").click();
       await page.locator("#tab-commands").click();
       const help = page.getByRole("region", { name: "命令能力目录" });
-      assert.equal(await help.getByRole("tab").count(), 2);
+      assert.equal(await help.getByRole("tab").count(), 0);
+      await help.getByRole("checkbox").check();
+      await help.getByText("关键词回复", { exact: true }).waitFor();
       assert.doesNotMatch(await help.innerText(), /私信|私聊|客服|Private commands|guidance/i);
       await page.locator("#tab-examples").click();
       const examples = page.locator("#panel-examples");
@@ -175,7 +168,7 @@ try {
     await page.locator("#panel-business").getByText("测试窗口", { exact: true }).waitFor();
     assert.doesNotMatch(await page.locator("#panel-business").innerText(), /私聊|私信|private\/42|退役目标/i);
     assert.equal(await page.locator('input[value="group_commands"]').count(), 1);
-    assert.equal(await page.locator('input[value="group_ai"]').count(), 1);
+    assert.equal(await page.locator('input[value="group_ai"]').count(), 0);
     assert.equal(await page.locator('input[value="group_rules"]').count(), 1);
     await inspectLayout(page);
     await page.screenshot({ path: join(output, `legacy-${width}.png`), fullPage: true });

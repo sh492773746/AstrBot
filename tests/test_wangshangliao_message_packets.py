@@ -6,8 +6,8 @@ import struct
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import nacl.bindings
 import lz4.block
+import nacl.bindings
 import pytest
 
 from astrbot.core.platform.sources.wangshangliao import wire
@@ -22,7 +22,7 @@ def application():
         sender=wire.Source(id=1002, name="fixture"),
         target=wire.Source(id=1000),
         device=1,
-        session=1,
+        session=2,
         version=2,
         format=0,
         content=wire.Content(data="menu"),
@@ -39,7 +39,7 @@ def inner_message(*, compressed=True, key=KEY):
         plain, struct.pack("<Q", aad), struct.pack("<Q", 123), key
     )
     envelope = wire.Envelope(
-        header=1002 << 34 | 1000 << 4 | 1 << 2 | 1,
+        header=1002 << 34 | 1000 << 4 | 2 << 2 | 1,
         timestamp=1000,
         nonce=123,
         aad=aad,
@@ -150,7 +150,7 @@ def test_conflicting_scalar_encodings_never_reach_dispatch(number):
 def test_unsigned_provider_content_is_not_treated_as_authenticated_plaintext():
     message = application()
     unsigned = wire.Envelope(
-        header=1002 << 34 | 1000 << 4 | 1 << 2 | 1,
+        header=1002 << 34 | 1000 << 4 | 2 << 2 | 1,
         body=message.SerializeToString(),
     )
     with pytest.raises(wire.ProtocolError, match="^message_decode$") as caught:
@@ -174,11 +174,13 @@ async def test_private_packet_is_acknowledged_without_decoding_or_storage(
     tmp_path,
 ):
     adapter = WangshangliaoAdapter(
-        {"id": "current-packet", "account_id": "1000", "enabled_groups": []},
+        {"id": "current-packet", "account_id": "1001", "enabled_groups": ["1000"]},
         {},
         asyncio.Queue(),
     )
-    adapter.nim_account = "9000"
+    adapter.nim_account = "9001"
+    adapter.groups = {"1000": "9000"}
+    adapter.members = {"1000": {"1002": "9002"}}
     adapter.ledger = Ledger(tmp_path / "messages.sqlite3")
     await adapter.ledger.open()
     adapter.business = SimpleNamespace(deployment=SimpleNamespace(key=lambda _: KEY))
@@ -187,7 +189,7 @@ async def test_private_packet_is_acknowledged_without_decoding_or_storage(
     try:
         await adapter.ingest(
             {
-                0: "0",
+                0: "1",
                 1: "9000",
                 2: "9002",
                 7: "1000",
@@ -196,11 +198,16 @@ async def test_private_packet_is_acknowledged_without_decoding_or_storage(
                 12: "77",
             }
         )
-        adapter.nim.acknowledge.assert_awaited_once_with(0, "77")
+        adapter.nim.acknowledge.assert_awaited_once_with(1, "77")
         assert adapter.receive_health["decode_failures"] == 0
-        assert adapter.receive_health["decoded_messages"] == 0
-        async with adapter.ledger.db.execute("SELECT COUNT(*) FROM inbox") as cursor:
-            assert (await cursor.fetchone())[0] == 0
+        assert adapter.receive_health["decoded_messages"] == 1
+        async with adapter.ledger.db.execute(
+            "SELECT payload,state FROM inbox WHERE account='1001' AND team='1000' AND message='77'"
+        ) as cursor:
+            payload, state = await cursor.fetchone()
+        assert json.loads(payload)["sender"] == "1002"
+        assert json.loads(payload)["recall_route"]["peer"] == "9002"
+        assert state == "business_suspended"
         assert adapter._event_queue.empty()
     finally:
         await adapter.ledger.close()

@@ -80,6 +80,27 @@ async def search_preview(value, event):
 
 
 @pytest.mark.asyncio
+async def test_whitelist_number_search_uses_only_the_dashboard_roster(whitelist):
+    value, event, rows = whitelist
+    rows["3"].update(userId="3", accountId=123456789)
+    args = {
+        "actor": "dashboard/fixture",
+        "session": ("dashboard", "fixture", "5"),
+        "event": None,
+        "tenant_version": value.tenants[(str(event.platform.account), "5")]["version"],
+    }
+    searched = await value.member_whitelist.run(
+        event.platform, "5", "search", mode="add", query="123456789", **args
+    )
+    assert searched["members"] == [{"id": "3", "name": "Target", "account_id": "123456789"}]
+    preview = await value.member_whitelist.run(
+        event.platform, "5", "preview", selection=searched["selection"], index=1, **args
+    )
+    assert preview["member"] == searched["members"][0]
+    await search_preview(value, event)
+
+
+@pytest.mark.asyncio
 async def test_history_is_dashboard_only_and_rechecks_saved_membership(whitelist):
     value, event, _ = whitelist
     token = await search_preview(value, event)
@@ -289,7 +310,7 @@ async def test_names_not_uid_and_homonyms_are_selected_individually(whitelist):
 async def test_add_command_explains_native_mention_without_opening_a_draft(whitelist):
     value, event, _ = whitelist
     reply = await step(value, event, "添加白名单 Target", native=True)
-    assert "真正@" in reply and "无需搜索或确认" in reply
+    assert reply == "请真正 @ 一名成员，发送「加白」。"
     assert not value.member_whitelist.pending
     assert not member_exemptions.is_exempt(
         event.platform.config["id"], "1", "5", "3", "903"
@@ -312,7 +333,7 @@ async def test_whitelist_add_alias_uses_the_same_native_mention(
     }[source]
     mention(event, text=text)
     reply = await value.member_whitelist.command(event, recognize_command(text))
-    assert "已加入本群发言白名单：Target" in reply
+    assert reply == "已加入白名单：Target。不自动解禁。"
     instance = event.platform.config["id"]
     assert member_exemptions.is_exempt(instance, "1", "5", "3", "903")
     assert not member_exemptions.is_exempt(instance, "1", "6", "3", "903")

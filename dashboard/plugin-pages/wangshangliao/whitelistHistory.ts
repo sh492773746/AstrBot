@@ -1,5 +1,5 @@
 export type WhitelistMember = {
-  id: string; name: string; conflict?: boolean; source?: "daily_top30"; count?: number;
+  id: string; name: string; account_id?: string; conflict?: boolean; source?: "daily_top30"; count?: number;
 };
 export type HistoryPeriod = "recent" | "today" | "yesterday";
 export type HistoryMember = {

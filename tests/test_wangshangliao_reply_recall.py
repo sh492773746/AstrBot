@@ -498,6 +498,91 @@ async def jobs(adapter):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["参加抽奖", "参与抽奖", "参与玩家福利抽奖"])
+async def test_signup_keeps_original_and_receipt(
+    command_event, setup, monkeypatch, text
+):
+    from astrbot.builtin_stars.wangshangliao_moderation.main import Main
+
+    adapter, now = setup
+    command_event.message_str = text
+    command_event.message_obj.message_str = text
+    command_event.get_extra("wangshangliao_payload")["text"] = text
+    await adapter.ledger.db.execute(
+        "UPDATE inbox SET payload=? WHERE account='1' AND team='5' AND message='123'",
+        (json.dumps(command_event.get_extra("wangshangliao_payload")),),
+    )
+    await adapter.ledger.db.commit()
+    command_event.set_extra("wsl_lottery_entry_result", ("2", "902", "小明", 1))
+    messages = []
+    monkeypatch.setattr(
+        wire, "seal_message", lambda _, inner, *args: messages.append(inner) or "sealed"
+    )
+    plugin = object.__new__(Main)
+    plugin.commands = SimpleNamespace(run=AsyncMock(return_value="参加抽奖成功。"))
+    monkeypatch.setattr(
+        "astrbot.core.platform.astr_message_event.AstrMessageEvent.send", AsyncMock()
+    )
+    await plugin.moderate(command_event)
+    plugin.commands.run.assert_awaited_once_with(command_event, "参加抽奖")
+    assert messages[0].reply.server_id == "123"
+    assert messages[0].reply.client_id == "original-client"
+    assert messages[0].reply.content.data == text
+    assert messages[0].content.data == "参与成功！当前已参与1人"
+    assert not messages[0].mentions.people
+    assert not await jobs(adapter)
+    now[0] += 120
+    await reply_recall.recall_due(adapter)
+    assert adapter.nim.request.await_count == 1
+    assert not await adapter.ledger.receipt("recall/1/5/123")
+
+
+@pytest.mark.asyncio
+async def test_lottery_hint_keeps_both_query_and_receipt(
+    command_event, setup, monkeypatch
+):
+    from astrbot.builtin_stars.wangshangliao_moderation.main import Main
+
+    adapter, now = setup
+    command_event.message_str = "抽奖"
+    command_event.get_extra("wangshangliao_payload")["text"] = "抽奖"
+    plugin = object.__new__(Main)
+    plugin.commands = SimpleNamespace(
+        run=AsyncMock(
+            return_value="抽奖规则关键词是：测试\n（此条消息不算参与抽奖成功）"
+        )
+    )
+    monkeypatch.setattr(
+        "astrbot.core.platform.astr_message_event.AstrMessageEvent.send", AsyncMock()
+    )
+    await plugin.moderate(command_event)
+    plugin.commands.run.assert_awaited_once_with(command_event, "抽奖口令")
+    assert not await jobs(adapter)
+    now[0] += 120
+    await reply_recall.recall_due(adapter)
+    assert adapter.nim.request.await_count == 1
+    assert not await adapter.ledger.receipt("recall/1/5/123")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key", ["lottery-start/1/a", "lottery-reminder/1/a/1000", "lottery-result/1/a"]
+)
+async def test_lottery_segments_and_replay_do_not_queue_cleanup(setup, key):
+    adapter, now = setup
+    for instant in (1000, 1008):
+        now[0] = instant
+        await adapter.send_reply_text("5", key, "a" * 5000, auto_recall=False)
+        assert not await jobs(adapter)
+        if instant == 1000:
+            sent = adapter.nim.request.await_count
+            assert sent > 1
+    now[0] += 120
+    await reply_recall.recall_due(adapter)
+    assert adapter.nim.request.await_count == sent
+
+
+@pytest.mark.asyncio
 async def test_exact_twelve_seconds_and_own_native_route(setup):
     adapter, now = setup
     assert (
@@ -779,6 +864,37 @@ async def test_cancelled_idle_worker_leaves_no_waiters(setup):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["我要领奖", "我要领奖 21"])
+async def test_claim_query_keeps_native_mention_and_original(
+    command_event, setup, monkeypatch, text
+):
+    from astrbot.builtin_stars.wangshangliao_moderation.main import Main
+
+    adapter, now = setup
+    plugin = object.__new__(Main)
+    plugin.commands = SimpleNamespace(
+        run=AsyncMock(return_value="第21期：您中奖 18元，已登记。")
+    )
+    command_event.get_extra("wangshangliao_payload")["text"] = text
+    command_event.message_str = text
+    command_event.message_obj.message_str = text
+    monkeypatch.setattr(
+        "astrbot.core.platform.astr_message_event.AstrMessageEvent.send", AsyncMock()
+    )
+    sent = AsyncMock(wraps=adapter.send_reply_text)
+    monkeypatch.setattr(adapter, "send_reply_text", sent)
+    await plugin.moderate(command_event)
+    assert command_event.get_extra("wsl_lottery_reply") is True
+    assert sent.await_count == 1
+    assert [m["uid"] for m in sent.await_args.kwargs["mentions"]] == [902]
+    assert not sent.await_args.kwargs.get("auto_recall")
+    now[0] += 60
+    await reply_recall.recall_due(adapter)
+    assert not await jobs(adapter)
+    assert adapter.nim.request.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_real_dispatch_classifies_and_recalls_both_command_and_reply(
     command_event, setup, monkeypatch
 ):
@@ -850,12 +966,11 @@ async def test_all_command_replies_including_followups_ignore_keep_marker(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("same_sender", [False, True])
 @pytest.mark.parametrize("text", ["1", "0"])
-async def test_group_consent_confirmation_and_cancellation_preserve_actor_scope(
+async def test_only_explicit_cancellation_is_claimed_in_the_callers_scope(
     command_event, setup, monkeypatch, same_sender, text
 ):
     from astrbot.builtin_stars.wangshangliao_moderation.command_menu import (
         CommandMenu,
-        Session,
     )
 
     adapter, _ = setup
@@ -863,27 +978,16 @@ async def test_group_consent_confirmation_and_cancellation_preserve_actor_scope(
         "astrbot.core.platform.astr_message_event.AstrMessageEvent.send", AsyncMock()
     )
     service = SimpleNamespace(
-        tenants={},
-        suspended_groups=set(),
-        membership_receiving={},
-        settings={"version": 1},
-        group_ai=SimpleNamespace(configs={}),
-        plans=SimpleNamespace(confirm_stamp=Mock(return_value=())),
+        member_whitelist=SimpleNamespace(cancel=Mock()),
+        member_blacklist=SimpleNamespace(cancel=Mock()),
         admit_command=lambda _: True,
-        manager_command=AsyncMock(return_value="Billing confirmed"),
     )
     menu = CommandMenu(service)
-    state = Session(
-        expires=time.monotonic() + 60,
-        confirm="确认本群扣费",
-        stamp=menu.stamp(command_event),
-        preview_message="123",
-    )
     owner_key = menu.key(command_event)
-    menu.sessions[owner_key] = state
+    assert owner_key is not None
     command_event.set_extra("wsl_plain_command", True)
     await reply_recall.schedule_command(command_event)
-    await command_event.send(command_event.plain_result("Billing confirmation preview"))
+    await command_event.send(command_event.plain_result("Member selection preview"))
     sender, peer = ("2", "902") if same_sender else ("3", "903")
     adapter.members["5"][sender] = peer
     await adapter.ledger.ingest(
@@ -902,7 +1006,8 @@ async def test_group_consent_confirmation_and_cancellation_preserve_actor_scope(
     work = asyncio.create_task(adapter.process_group("5", single=True))
     event = await asyncio.wait_for(adapter._event_queue.get(), 1)
     try:
-        consumed = same_sender or text == "0"
+        consumed = text == "0"
+        assert (menu.key(event) == owner_key) is same_sender
         assert await menu.handle(event, text) is consumed
         await reply_recall.schedule_command(event)
         async with adapter.ledger.db.execute(
@@ -910,9 +1015,11 @@ async def test_group_consent_confirmation_and_cancellation_preserve_actor_scope(
         ) as cursor:
             assert await cursor.fetchone() == ((sender,) if consumed else None)
         assert len(await jobs(adapter)) == (4 if consumed else 2)
-        assert service.manager_command.await_count == int(same_sender and text == "1")
-        assert (owner_key not in menu.sessions) is same_sender
-        assert state.closed is same_sender
+        for lists in (service.member_whitelist, service.member_blacklist):
+            if consumed:
+                lists.cancel.assert_called_once_with(event)
+            else:
+                lists.cancel.assert_not_called()
     finally:
         event.processing_completion.set_result(None)
         await asyncio.wait_for(work, 1)

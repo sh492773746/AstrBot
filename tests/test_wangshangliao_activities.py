@@ -129,6 +129,332 @@ async def configure(setup, *, capacity=15):
     return caller
 
 
+def test_lottery_notice_size_boundary():
+    from astrbot.builtin_stars.wangshangliao_moderation.activities import (
+        GroupActivities,
+    )
+
+    notice = GroupActivities._result_notice_text
+    assert notice("名" * 2000, 3, "结算时间") == "名" * 2000
+    summary = notice("名" * 2001, 3, "结算时间")
+    assert len(summary) < 2000
+    assert "中奖名单 3" not in summary and "我要领奖 3" in summary
+    assert "结算时间" in summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permissions", [["announce"], []])
+async def test_lottery_claims_bound_to_original_identity_and_auto_settled(setup, permissions):
+    from astrbot.builtin_stars.wangshangliao_moderation import lottery_claims as claims
+
+    service, adapter, roster, _, now, _ = setup
+    caller = await configure(setup)
+    await service.command(caller, "5", "开启抽奖", "")
+    roster["2"]["userNick"] = roster["3"]["userNick"] = "同名"
+    roster["2"]["groupMemberNick"] = roster["3"]["groupMemberNick"] = "同名"
+    roster["1"]["groupRole"] = roster["9"]["groupRole"] = "GROUP_ROLE_ADMIN"
+    adapter.members = {"5": {uid: row["nimId"] for uid, row in roster.items()}}
+    adapter.config.update(
+        _open_integrated=True,
+        _open_groups={"5": {"native_role": "GROUP_ROLE_ADMIN"}},
+        _open_native_roles={"5": "GROUP_ROLE_ADMIN"},
+        _open_managers={"5": ["9"]},
+        moderation={"enabled": True, "permissions": {"5": permissions}},
+    )
+    async def publish(request, *, authorize):
+        assert request.action == "announce" and request.group == 5
+        assert latest(adapter)["status"] == "finished"
+        await authorize()
+        return {"status": "verified"}
+
+    adapter.execute_action = AsyncMock(side_effect=publish)
+    adapter.quote_message = AsyncMock(return_value={"client": "original", "peer": "902"})
+    with closing(activity_store.database(adapter)) as db:
+        row = db.execute("SELECT rowid AS number,* FROM lotteries").fetchone()
+        db.execute("INSERT INTO lottery_entries VALUES(?,?,?,?,?)", (row["id"], "2", "902", "同名", now[0]))
+        db.commit()
+
+    def message(uid, reply=None):
+        msg = event(adapter, uid, private=False)
+        msg.actor_identity = SimpleNamespace(account=adapter.account, peer=roster[uid]["nimId"], verified_uid=uid)
+        payload = {"sender": uid, "recall_route": {"peer": roster[uid]["nimId"], "time": now[0]}}
+        if reply is not None:
+            payload["reply"] = reply
+        msg.get_extra = lambda key: payload if key == "wangshangliao_payload" else None
+        return msg
+
+    def guard():
+        service.authorize(adapter, "5")
+
+    assert "未开放" in await service.command(message("2"), "5", "我要领奖", "")
+    now[0] += 65
+    assert "已开奖" in await service.draw(adapter, row["id"])
+    await service.draw(adapter, row["id"])
+    result = adapter.send_reply_text.await_args
+    if permissions:
+        adapter.execute_action.assert_awaited_once()
+        assert adapter.execute_action.await_args.args[0].text == result.args[2]
+    else:
+        adapter.execute_action.assert_not_awaited()
+    assert f"我要领奖 {row['number']}" in result.args[2]
+    assert result.kwargs["auto_recall"] is False
+    expected = "领奖登记截止时间：北京时间 01月01日 16:17:45。"
+    assert result.args[2].splitlines()[1] == expected
+    span = result.kwargs["mentions"][0]
+    encoded = result.args[2].encode("utf-16-le")
+    assert encoded[span["start"]*2:span["end"]*2].decode("utf-16-le") == "@同名 "
+    snapshot = await claims.list_claims(adapter, "5", "", guard)
+    assert snapshot["rounds"][0]["notice"] == ("verified" if permissions else "chat_only")
+    assert not snapshot["items"][0].get("reference")
+    forged = message("2")
+    forged.actor_identity.verified_uid = "3"
+    assert "未能核实" in await service.command(forged, "5", "我要领奖", "")
+    early = message("2")
+    early.get_extra("wangshangliao_payload")["recall_route"]["time"] -= 1
+    assert "公布后" in await service.command(early, "5", "我要领奖", "")
+    assert not (await claims.list_claims(adapter, "5", "", guard))["items"][0].get("reference")
+    assert "未中奖" in await service.command(message("3"), "5", "我要领奖", "")
+    assert snapshot["rounds"][0]["deadline"] == now[0] + 8 * 3600
+    now[0] += 1
+    replies = await asyncio.gather(*(
+        service.command(message("2"), "5", "我要领奖", str(row["number"])) for _ in range(2)
+    ))
+    assert replies[0] == replies[1] and "已登记" in replies[0]
+    assert expected in replies[0]
+    snapshot = await claims.list_claims(adapter, "5", row["id"], guard)
+    ref = snapshot["items"][0]["reference"]
+    assert ref and ref not in replies[0]
+    assert "未开放" in await service.command(message("2"), "5", "我要领奖", "999")
+    roster["2"]["nimId"] = adapter.members["5"]["2"] = "999"
+    assert "不一致" in await service.command(message("2"), "5", "我要领奖", "")
+    roster["2"]["nimId"] = adapter.members["5"]["2"] = "902"
+    now[0] = snapshot["rounds"][0]["deadline"] + 3
+    result = await service.command(message("2"), "5", "我要领奖", "")
+    assert "领奖登记已结束（北京时间 01月01日 16:17:48）" in result
+    assert "预计" not in result
+    snapshot = await claims.list_claims(adapter, "5", "", guard)
+    assert snapshot["items"][0]["settled"] == now[0]
+    assert not snapshot["items"][0]["paid"] and "paid_by" not in snapshot["items"][0]
+    with closing(activity_store.database(adapter)) as db:
+        assert db.execute("SELECT paid_by FROM lottery_claims").fetchone()[0] is None
+        assert db.execute("SELECT count(*) FROM lottery_claim_archives").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hours", [1, 8, 24])
+async def test_auto_settlement_archive_is_atomic_and_restarts(setup, monkeypatch, hours):
+    import gzip
+
+    from astrbot.builtin_stars.wangshangliao_moderation import lottery_claims as claims
+
+    service, adapter, _, _, now, _ = setup
+    winners = [{"name": "同名", "uid": u, "peer": "90" + u} for u in ("2", "3")]
+    with closing(activity_store.database(adapter)) as db:
+        number = db.execute(
+            "INSERT INTO lotteries(id,account,group_id,prize,status,results) "
+            "VALUES('paid-test',?,'5','礼品','finished',?)",
+            (adapter.account, json.dumps(winners)),
+        ).lastrowid
+        db.execute("UPDATE lotteries SET settlement_hours=?", (hours,))
+        db.execute("INSERT INTO lottery_claim_rounds VALUES('paid-test',?,'verified')", (now[0],))
+        db.execute(
+            "INSERT INTO lottery_claims VALUES('paid-test','2','902','AAA',?,NULL,NULL)",
+            (now[0]-5,),
+        )
+        db.commit()
+        assert not activity_store.settle_claims(db, "other", "paid-test", now[0]+86401)
+    now[0] += hours*3600-1
+    await service.tick(adapter)
+    with closing(activity_store.database(adapter)) as db:
+        assert not db.execute("SELECT 1 FROM lottery_claim_archives").fetchone()
+    now[0] += 1
+    with monkeypatch.context() as patch:
+        patch.setattr(activity_store.gzip, "compress", Mock(side_effect=OSError("disk")))
+        await service.tick(adapter)
+    with closing(activity_store.database(adapter)) as db:
+        assert not db.execute("SELECT 1 FROM lottery_claim_archives").fetchone()
+    restarted = GroupActivities(service.context)
+    await asyncio.gather(restarted.tick(adapter), service.tick(adapter))
+    snapshot = await claims.list_claims(adapter, "5", "", lambda: None)
+    assert len(snapshot["items"]) == 2
+    assert all(i["settled"] == now[0] and not i.get("paid") for i in snapshot["items"])
+    with closing(activity_store.database(adapter)) as db:
+        assert tuple(db.execute("SELECT COUNT(*),COUNT(paid) FROM lottery_claims").fetchone()) == (1, 0)
+        (archive,) = db.execute("SELECT roster_gzip FROM lottery_claim_archives").fetchall()
+        assert json.loads(gzip.decompress(archive[0])) == {
+            "number": number,
+            "winners": [{"name": "同名", "uid": u} for u in ("2", "3")],
+        }
+
+
+def test_claim_commands_and_settlement_time():
+    from datetime import datetime
+
+    from astrbot.builtin_stars.wangshangliao_moderation.lottery_time import (
+        settlement_text,
+    )
+    from astrbot.builtin_stars.wangshangliao_moderation.open_service import (
+        recognize_integrated,
+    )
+
+    for command in ("我要领奖", "我要领奖 12"):
+        assert recognize_integrated(command) == command
+        assert recognize_command(command) == command
+    assert not recognize_command("我要领奖 12 34")
+    assert not recognize_command("核奖 @同名")
+    for command in ("核奖", "核奖 12", "@同名😀 以发放", "@带 空格 已发放 21", "@成员 已结算"):
+        assert not recognize_integrated(command)
+        assert not recognize_command(command)
+    for invalid in ("已发放", "以发放", "@一 @二 已发放", "@成员 已发放 0", "@成员 可能已发放"):
+        assert not recognize_integrated(invalid)
+    deadline = datetime.fromisoformat("2026-12-15T00:00:10.385083+00:00").timestamp()
+    assert settlement_text(deadline) == "领奖登记截止时间：北京时间 12月15日 08:00:10。"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minutes", [1, 3, 5])
+async def test_entry_reminders_keep_cadence_skip_missed_slots_and_stop_at_end(
+    setup, minutes
+):
+    service, adapter, _, _, now, _ = setup
+    caller = await configure(setup)
+    with activity_store.database(adapter) as db:
+        db.execute(
+            "UPDATE lottery_settings SET reminder_minutes=?,duration=3600,entry_phrase=?",
+            (minutes, "报名测试，完整口令！"),
+        )
+    await service.command(caller, "5", "开启抽奖", "")
+    opening = adapter.send_reply_text.await_args
+    assert opening.kwargs["auto_recall"] is False
+    assert "报名测试，完整口令！" in opening.args[2]
+    with activity_store.database(adapter) as db:
+        db.execute("UPDATE lottery_settings SET prize='下一期',entry_phrase='新口令'")
+    adapter.send_reply_text.reset_mock()
+    start = now[0]
+    step = minutes * 60
+    now[0] = start + step - 1
+    await service.tick(adapter)
+    adapter.send_reply_text.assert_not_awaited()
+    now[0] += 4
+    await service.tick(adapter)
+    call = adapter.send_reply_text.await_args
+    assert call.args[1].startswith("lottery-reminder/")
+    assert call.args[1].endswith(f"/{int(start + step)}")
+    assert call.args[2] == opening.args[2]
+    assert call.kwargs["auto_recall"] is False
+    now[0] = start + step * 2
+    await service.tick(adapter)
+    assert adapter.send_reply_text.await_count == 2
+    now[0] = start + step * 5 + 4
+    await service.tick(adapter)
+    await service.tick(adapter)
+    assert adapter.send_reply_text.await_count == 3
+    now[0] = start + step * 7 - 5
+    await service.tick(adapter)
+    assert adapter.send_reply_text.await_args.kwargs["auto_recall"] is False
+    now[0] = start + step * 7
+    with pytest.raises(ProtocolError, match="lottery_closed"):
+        adapter.send_reply_text.await_args.kwargs["authorize"]()
+    now[0] = start + 3595
+    await service.tick(adapter)
+    call = adapter.send_reply_text.await_args
+    assert call.args[2] == opening.args[2]
+    assert call.kwargs["auto_recall"] is False
+    now[0] = start + 3600
+    with pytest.raises(ProtocolError, match="lottery_closed"):
+        call.kwargs["authorize"]()
+    await service.tick(adapter)
+    assert adapter.send_reply_text.await_args.args[1].startswith("lottery-result/")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minutes", [1, 3, 5])
+async def test_two_hour_roster_keeps_five_minute_phrase_and_verified_peers(setup, minutes):
+    service, adapter, _, _, now, _ = setup
+    caller = await configure(setup)
+    with activity_store.database(adapter) as db:
+        db.execute(
+            "UPDATE lottery_settings SET reminder_minutes=?,duration=18000", (minutes,)
+        )
+    await service.command(caller, "5", "开启抽奖", "")
+    opening = adapter.send_reply_text.await_args.args[2]
+    adapter.send_reply_text.reset_mock()
+    adapter.members = {
+        "5": {"2": "902", "3": "903", "4": "904", "6": "996", "7": "907"},
+        "6": {"5": "905", "6": "906"},
+    }
+    row = latest(adapter)
+    with activity_store.database(adapter) as db:
+        db.executemany(
+            "INSERT INTO lottery_entries VALUES(?,?,?,?,?)",
+            [
+                (row["id"], "2", "902", "同名\U0001f31f", now[0] + 2),
+                (row["id"], "3", "903", "同名\U0001f31f", now[0] + 1),
+                (row["id"], "4", "904", "９０４", now[0] + 3),
+                (row["id"], "5", "905", "已离群", now[0] + 4),
+                (row["id"], "6", "906", "映射变化", now[0] + 5),
+                ("old", "7", "907", "往期", now[0]),
+            ],
+        )
+    start = now[0]
+    for elapsed in (minutes * 60, 7200 - minutes * 60):
+        now[0] = start + elapsed
+        await service.tick(adapter)
+        call = adapter.send_reply_text.await_args
+        assert call.args[2] == opening and not call.kwargs.get("mentions")
+    assert adapter.send_reply_text.await_count == 2
+    adapter.send_reply_text.reset_mock()
+    service = GroupActivities(service.context)
+    row = latest(adapter)
+    now[0] = start + 7200
+    await service.remind_entry(adapter, row)
+    await service.remind_entry(adapter, row)
+    adapter.send_reply_text.assert_awaited_once()
+    call = adapter.send_reply_text.await_args
+    assert call.kwargs["auto_recall"] is False
+    text = call.args[2]
+    if minutes != 5:
+        assert text == opening and not call.kwargs.get("mentions")
+        return
+    assert text == opening + "\n已参与人数：5\n@同名\U0001f31f @同名\U0001f31f @群友 "
+    assert [m["uid"] for m in call.kwargs["mentions"]] == [903, 902, 904]
+    encoded = text.encode("utf-16-le")
+    for m in call.kwargs["mentions"]:
+        span = encoded[m["start"] * 2 : m["end"] * 2]
+        assert span.decode("utf-16-le") == f"@{m['nick']} "
+    for elapsed in (7500, 14100, 14400):
+        now[0] = start + elapsed
+        await service.tick(adapter)
+        call = adapter.send_reply_text.await_args
+        assert bool(call.kwargs.get("mentions")) == (elapsed == 14400)
+    assert adapter.send_reply_text.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_draw_snapshots_verified_public_numbers_without_leaking_transport_ids(setup):
+    service, adapter, roster, _, now, _ = setup
+    caller = await configure(setup)
+    roster["2"].update(accountId=123456789, groupMemberNick="甲\U0001f600")
+    roster["3"]["accountId"] = "555555"
+    roster["4"]["accountId"] = 555555
+    await service.command(caller, "5", "开启抽奖", "")
+    for uid in ("2", "3", "4"):
+        await service.command(event(adapter, uid, private=False), "5", "参加抽奖", "")
+    now[0] += 61
+    await service.tick(adapter)
+    call = adapter.send_reply_text.await_args
+    text = call.args[2]
+    assert text.count("旺商号：123456789") == 1
+    assert "555555" not in text and "902" not in text
+    assert len(call.kwargs["mentions"]) == 3
+    encoded = text.encode("utf-16-le")
+    for mention in call.kwargs["mentions"]:
+        span = encoded[mention["start"] * 2:mention["end"] * 2]
+        assert span.decode("utf-16-le") == f"@{mention['nick']} "
+    roster["2"]["accountId"] = "88888"
+    assert await service.command(caller, "5", "中奖名单", "") == text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing", ["prize", "contact", "both"])
 async def test_empty_activity_draft_cannot_start_or_post(setup, missing):
@@ -206,128 +532,6 @@ def credits(adapter):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "failure",
-    ["", "revoked", "expired", "changed", "other_session", "unknown", "exception"],
-)
-async def test_retired_natural_lottery_never_starts_or_changes_settings(
-    setup, tmp_path, monkeypatch, failure
-):
-    from astrbot.builtin_stars.wangshangliao_moderation import dashboard
-    from astrbot.builtin_stars.wangshangliao_moderation.ai_config import (
-        AdminConfigDrafts,
-    )
-
-    service, adapter, _, _, _, config = setup
-    monkeypatch.setattr(dashboard, "instance_dir", lambda _: tmp_path)
-    adapter.config["account_id"] = adapter.account
-    adapter.group_names = {"5": "测试群"}
-    caller = await configure(setup)
-    caller.message_str = "请创建测试抽奖"
-    drafts = AdminConfigDrafts(service.context, None, service)
-    proposal = json.dumps(
-        {
-            "target": "lottery_start",
-            "group": "测试群",
-            "changes": {
-                "lottery": {
-                    "prize": "测试无实物奖励",
-                    "contact": "测试管理员",
-                    "winners": 1,
-                }
-            },
-        }
-    )
-    preview = json.loads(await drafts.preview(caller, proposal))
-    assert preview == {"status": "rejected", "reason": "ai_management_retired"}
-    with closing(activity_store.database(adapter)) as db:
-        assert db.execute("SELECT COUNT(*) FROM lotteries").fetchone()[0] == 0
-        assert (
-            db.execute("SELECT prize FROM lottery_settings").fetchone()[0]
-            == "18元猪脚饭"
-        )
-    token = "retired-confirmation"
-    caller.message_str = f"确认设置 {token}"
-    if failure == "revoked":
-        config["admins_id"] = []
-    elif failure == "expired":
-        token = "expired-confirmation"
-    elif failure == "changed":
-        await service.command(caller, "5", "中奖人数", "2")
-    elif failure == "other_session":
-        caller.unified_msg_origin += "/other"
-    elif failure == "unknown":
-        adapter.send_reply_text.return_value = "unknown"
-    elif failure == "exception":
-        adapter.send_reply_text.side_effect = ProtocolError("send_unknown")
-    result = json.loads(await drafts.confirm(caller, token))
-    assert result == {"status": "rejected", "reason": "ai_management_retired"}
-    with closing(activity_store.database(adapter)) as db:
-        assert db.execute("SELECT COUNT(*) FROM lotteries").fetchone()[0] == 0
-        assert db.execute("SELECT prize FROM lottery_settings").fetchone()[0] == (
-            "18元猪脚饭"
-        )
-    adapter.send_reply_text.assert_not_awaited()
-    assert not drafts.drafts
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["owner", "account", "settings"])
-async def test_retired_ai_activity_confirmation_never_waits_for_writer(
-    setup, tmp_path, monkeypatch, change
-):
-    from astrbot.builtin_stars.wangshangliao_moderation import dashboard
-    from astrbot.builtin_stars.wangshangliao_moderation.ai_config import (
-        AdminConfigDrafts,
-    )
-
-    service, adapter, _, _, _, config = setup
-    monkeypatch.setattr(dashboard, "instance_dir", lambda _: tmp_path)
-    adapter.config["account_id"] = adapter.account
-    caller = await configure(setup)
-    drafts = AdminConfigDrafts(service.context, None, service)
-    preview = json.loads(
-        await drafts.preview(
-            caller,
-            json.dumps(
-                {
-                    "target": "activities",
-                    "group": "5",
-                    "changes": {"lottery": {"prize": "new-prize"}},
-                }
-            ),
-        )
-    )
-    assert preview == {"status": "rejected", "reason": "ai_management_retired"}
-    token = "retired-confirmation"
-    caller.message_str = f"确认设置 {token}"
-    blocker = sqlite3.connect(tmp_path / "activities.sqlite3")
-    blocker.execute("BEGIN IMMEDIATE")
-    work = asyncio.create_task(drafts.confirm(caller, token))
-    try:
-        await asyncio.sleep(0.05)
-        assert work.done()
-        if change == "owner":
-            config["admins_id"] = []
-        elif change == "account":
-            adapter.account = "another"
-        else:
-            blocker.execute("UPDATE lottery_settings SET prize='external-change'")
-        blocker.commit()
-        result = json.loads(await asyncio.wait_for(work, 3))
-        assert result["status"] == "rejected"
-        assert blocker.execute("SELECT prize FROM lottery_settings").fetchone()[0] == (
-            "external-change" if change == "settings" else "18元猪脚饭"
-        )
-        adapter.send_reply_text.assert_not_awaited()
-    finally:
-        blocker.rollback()
-        blocker.close()
-        work.cancel()
-        await asyncio.gather(work, return_exceptions=True)
-
-
-@pytest.mark.asyncio
 async def test_fifteen_entries_three_winners_and_single_native_notification(setup):
     service, adapter, roster, _, now, _ = setup
     caller = await configure(setup)
@@ -347,7 +551,7 @@ async def test_fifteen_entries_three_winners_and_single_native_notification(setu
     assert len(results) == 3 and len({r["uid"] for r in results}) == 3
     call = adapter.send_reply_text.await_args
     assert "总共参与：15，综合中奖率20.00%" in call.args[2]
-    assert "联系 秦铭 领取奖品" in call.args[2]
+    assert "领奖请联系秦铭" in call.args[2]
     assert len(call.kwargs["mentions"]) == 3
     assert call.kwargs["auto_recall"] is False and call.kwargs["proactive"] is True
     await service.tick(adapter)
