@@ -164,8 +164,12 @@ def test_limit_feedback_names_amounts_and_whole_message_rejection(k3):
     assert not k3.store.db.execute("SELECT 1 FROM k3_rounds").fetchone()
 
 
-def test_limit_feedback_accumulates_duplicates_and_prior_bets(k3):
+@pytest.mark.asyncio
+async def test_limit_feedback_accumulates_duplicates_and_prior_bets(k3):
     k3.engine.place("-1001", "2", 2, [("sum15", 12)], k3.now[0])
+    await k3.engine.panel(
+        k3.store.db.execute("SELECT * FROM k3_rounds").fetchone(), "open"
+    )
     with pytest.raises(Rejected) as exc:
         k3.engine.place("-1001", "2", 3, [("sum15", 5), ("sum15", 5)], k3.now[0])
     message = str(exc.value)
@@ -175,8 +179,12 @@ def test_limit_feedback_accumulates_duplicates_and_prior_bets(k3):
     assert k3.store.balance("2", "-1001") == 9988
 
 
-def test_limit_feedback_reports_total_and_item_limits_together(k3):
+@pytest.mark.asyncio
+async def test_limit_feedback_reports_total_and_item_limits_together(k3):
     k3.engine.place("-1001", "2", 2, [("big", 1000), ("odd", 900)], k3.now[0])
+    await k3.engine.panel(
+        k3.store.db.execute("SELECT * FROM k3_rounds").fetchone(), "open"
+    )
     with pytest.raises(Rejected) as exc:
         k3.engine.place("-1001", "2", 3, [("big", 50), ("sum15", 70)], k3.now[0])
     message = str(exc.value)
@@ -418,13 +426,12 @@ def test_restart_preserves_retry_but_reviews_unknown_send(k3):
 @pytest.mark.asyncio
 async def test_refund_only_accepts_review_round(k3):
     k3.engine.place("-1001", "2", 2, [("big", 10)], k3.now[0])
-    with pytest.raises(Rejected, match="仅待核查"):
-        async with GroupAuthority(k3.runtime).session("1", "-1001"):
-            k3.engine.refund_round("-1001", 1, "1", "test")
-    k3.store.db.execute(
-        "UPDATE k3_rounds SET status='review' WHERE chat='-1001' AND issue=1"
-    )
     async with GroupAuthority(k3.runtime).session("1", "-1001"):
+        with pytest.raises(Rejected, match="仅待核查"):
+            k3.engine.refund_round("-1001", 1, "1", "test")
+        k3.store.db.execute(
+            "UPDATE k3_rounds SET status='review' WHERE chat='-1001' AND issue=1"
+        )
         k3.engine.refund_round("-1001", 1, "1", "test")
     assert k3.store.balance("2", "-1001") == 10000
     assert (
@@ -446,7 +453,8 @@ async def test_multiple_groups_draw_concurrently(k3):
     k3.now[0] += 51
     fast_finished = asyncio.Event()
 
-    async def send_dice(chat_id, emoji):
+    async def send_dice(chat_id, emoji, **kwargs):
+        assert kwargs["reply_parameters"].message_id == 100
         if chat_id == "-1001":
             await asyncio.sleep(0.05)
         else:
@@ -560,3 +568,11 @@ def test_settled_panel_ranks_and_mentions_players(k3):
     assert "大 · 投入100 · ✅ 中奖 · 返还<b>195</b>" in text
     assert "小 · 投入100 · ❌ 未中 · 返还<b>0</b>" in text
     assert "净输 <b>100</b>" in text
+    wallet = "-1001" if k3.store.get("group_points_enabled", False) else ""
+    db.execute(
+        "INSERT INTO points_due(chat,op,uid,amount,reason,created) VALUES(?,'a:payout','2',195,'test',0)",
+        (wallet,),
+    )
+    text = k3.engine._panel_text(row)
+    assert "大 · 投入100 · ✅ 中奖 · 应返<b>195</b> · 待入账195" in text
+    assert "已到账0 · 待入账195" in text

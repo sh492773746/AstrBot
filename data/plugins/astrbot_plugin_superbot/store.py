@@ -42,6 +42,8 @@ class Store:
         self.db.executescript("""
             BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS group_discoveries(chat TEXT PRIMARY KEY,version INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS group_bot_membership(chat TEXT PRIMARY KEY,at REAL NOT NULL,update_id INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS user_labels(uid TEXT PRIMARY KEY,username TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS ad_channels(chat TEXT PRIMARY KEY,title TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL,version INTEGER NOT NULL);
@@ -49,6 +51,13 @@ class Store:
             CREATE TABLE IF NOT EXISTS grants(token TEXT PRIMARY KEY,target TEXT NOT NULL,scopes TEXT NOT NULL,expires REAL NOT NULL,role_expires REAL NOT NULL,used INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS ledger(op TEXT PRIMARY KEY,uid TEXT NOT NULL,delta INTEGER NOT NULL,reason TEXT NOT NULL,at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS wallets(uid TEXT PRIMARY KEY,balance INTEGER NOT NULL CHECK(balance>=0 AND balance<=1000000000000));
+            CREATE TABLE IF NOT EXISTS points_due(
+                id INTEGER PRIMARY KEY,chat TEXT NOT NULL,op TEXT NOT NULL,uid TEXT NOT NULL,
+                amount INTEGER NOT NULL CHECK(amount>0 AND amount<=1000000000000),
+                reason TEXT NOT NULL,created REAL NOT NULL,posted REAL,
+                next REAL NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',
+                UNIQUE(chat,op));
+            CREATE INDEX IF NOT EXISTS points_due_wallet ON points_due(chat,uid,id) WHERE posted IS NULL;
             CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at REAL NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS callbacks(token TEXT PRIMARY KEY,uid TEXT NOT NULL,chat TEXT NOT NULL,payload TEXT NOT NULL,expires REAL NOT NULL,used INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS callbacks_expiry ON callbacks(expires);
@@ -140,7 +149,33 @@ class Store:
         )
         return json.loads(row[0]) if row else default
 
-    def register_group(self, chat, title, actor=None, *, fresh=False):
+    def discover_group(self, chat, title):
+        """Record an unseen group without silently enabling its business.
+
+        Args:
+            chat: Telegram group ID.
+            title: Current title from the Telegram update.
+        """
+        with self.tx() as db:
+            if db.execute(
+                "INSERT OR IGNORE INTO mod_groups(chat,title,enabled) VALUES(?,?,0)",
+                (str(chat), str(title or chat)),
+            ).rowcount:
+                db.execute(
+                    "INSERT INTO group_discoveries SELECT chat,version FROM mod_groups WHERE chat=?",
+                    (str(chat),),
+                )
+
+    def register_group(
+        self,
+        chat,
+        title,
+        actor=None,
+        *,
+        fresh=False,
+        activate_discovery=False,
+        expected=None,
+    ):
         """Register a group from a Telegram membership event.
 
         A newly added administrator is the consent signal for the basic
@@ -151,14 +186,38 @@ class Store:
         actor = str(actor or self.owner)
         with self.tx() as db:
             existing = db.execute(
-                "SELECT 1 FROM mod_groups WHERE chat=?", (chat,)
+                "SELECT enabled,version FROM mod_groups WHERE chat=?", (chat,)
             ).fetchone()
+            may_activate = False
+            if existing and activate_discovery:
+                exit_marker = db.execute(
+                    "SELECT 1 FROM meta WHERE key=?", ("group_exit:" + chat,)
+                ).fetchone()
+                discovered = db.execute(
+                    "SELECT version FROM group_discoveries WHERE chat=?", (chat,)
+                ).fetchone()
+                paused = db.execute(
+                    "SELECT 1 FROM tenant_groups WHERE chat=? AND status<>'active'",
+                    (chat,),
+                ).fetchone()
+                if expected is not None and (
+                    expected != existing["version"] or exit_marker or paused
+                ):
+                    raise Rejected("当前登记状态已变化或处于安全暂停，请重新核验。")
+                may_activate = (
+                    not exit_marker
+                    and not paused
+                    and (
+                        expected is not None
+                        or (discovered and discovered["version"] == existing["version"])
+                    )
+                )
             db.execute(
                 "INSERT INTO mod_groups(chat,title,enabled) VALUES(?,?,1) "
                 "ON CONFLICT(chat) DO UPDATE SET title=excluded.title,"
-                "enabled=CASE WHEN ? THEN 0 ELSE mod_groups.enabled END,"
+                "enabled=CASE WHEN ? THEN 1 ELSE mod_groups.enabled END,"
                 "version=version+1",
-                (chat, title, int(fresh)),
+                (chat, title, int(bool(may_activate))),
             )
             # Group-local gameplay defaults.  Platform-wide gates still apply.
             defaults = (
@@ -206,13 +265,12 @@ class Store:
             # Keep the existing platform tenant for legacy groups.  New groups
             # get a lightweight owner record so local management is isolated.
             if (
-                actor != self.owner
-                and "tenant_groups" in tables
+                "tenant_groups" in tables
                 and not db.execute(
                     "SELECT 1 FROM tenant_groups WHERE chat=?", (chat,)
                 ).fetchone()
             ):
-                tenant = "owner:" + actor
+                tenant = "platform" if actor == self.owner else "owner:" + actor
                 db.execute(
                     "INSERT OR IGNORE INTO tenants(id,owner,status,created) VALUES(?,?,'active',?)",
                     (tenant, actor, self.clock()),
@@ -251,13 +309,21 @@ class Store:
                 db,
                 actor,
                 "group_registered" if not fresh else "group_recreated",
-                {"chat": chat, "title": title, "enabled": not fresh or not existing},
+                {
+                    "chat": chat,
+                    "title": title,
+                    "enabled": bool(
+                        not existing or existing["enabled"] or may_activate
+                    ),
+                },
             )
+            db.execute("DELETE FROM group_discoveries WHERE chat=?", (chat,))
 
     def suspend_group(self, chat, reason="bot_left"):
         """Stop new group business without destroying orders or financial evidence."""
         chat = str(chat)
         with self.tx() as db:
+            db.execute("DELETE FROM group_discoveries WHERE chat=?", (chat,))
             db.execute(
                 "INSERT INTO meta(key,value) VALUES(?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -269,6 +335,9 @@ class Store:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 )
             }
+            if reason == "bot_left":
+                for table in {"group_keyboard_settings", "group_keyboards"} & tables:
+                    db.execute(f"DELETE FROM {table} WHERE chat=?", (chat,))
             db.execute(
                 "UPDATE mod_groups SET enabled=0,version=version+1 WHERE chat=?",
                 (chat,),
@@ -481,6 +550,23 @@ class Store:
             )
             self.audit(db, uid, "access_revoked", {"target": str(target)})
 
+    def remember_user(self, uid, username="", db=None):
+        """Store only the minimum username-to-UID hint used by private selectors.
+
+        Args:
+            uid: Telegram numeric identity.
+            username: Optional current public username.
+            db: Optional transaction.
+        """
+        if not str(uid).isascii() or not str(uid).isdigit():
+            return
+        (db or self.db).execute(
+            "INSERT INTO user_labels(uid,username) VALUES(?,?) "
+            "ON CONFLICT(uid) DO UPDATE SET username=excluded.username "
+            "WHERE excluded.username<>''",
+            (str(uid), str(username or "").lower()),
+        )
+
     def credit(self, db, op, uid, delta, reason, chat=None):
         """Apply an exactly-once integer movement in the caller's transaction.
 
@@ -561,6 +647,120 @@ class Store:
             "SELECT balance FROM wallets WHERE uid=?", (str(uid),)
         ).fetchone()
         return row[0] if row else 0
+
+    def credit_award(self, db, op, uid, amount, reason, chat=None):
+        """Post a committed award/refund, or preserve the full debt in the same transaction.
+
+        Args:
+            db: The caller's settlement transaction.
+            op: Original ledger identity.
+            uid: Beneficiary.
+            amount: Nonnegative, whole points owed.
+            reason: Immutable business reason.
+            chat: Wallet of the original accepted wager.
+
+        Returns:
+            True if posted (including an already posted identical operation).
+        """
+        scoped = self.get("group_points_enabled", False, db)
+        wallet = str(chat or "") if scoped else ""
+        uid = str(uid)
+        if type(amount) is not int or not 0 <= amount <= MAX_POINTS:
+            raise Rejected("积分数值无效")
+        if scoped and (not wallet.startswith("-") or not wallet[1:].isdigit()):
+            raise Rejected("积分按群独立，请指定群后操作")
+        prior = db.execute(
+            "SELECT uid,amount,reason,posted FROM points_due WHERE chat=? AND op=?",
+            (wallet, op),
+        ).fetchone()
+        if prior:
+            if tuple(prior)[:3] != (uid, amount, reason):
+                raise Rejected("操作冲突，请核查待入账积分")
+            return prior["posted"] is not None
+        applied = db.execute(
+            "SELECT uid,delta,reason FROM group_ledger WHERE chat=? AND op=?"
+            if scoped
+            else "SELECT uid,delta,reason FROM ledger WHERE op=?",
+            (wallet, op) if scoped else (op,),
+        ).fetchone()
+        if applied:
+            if tuple(applied) != (uid, amount, reason):
+                raise Rejected("操作冲突，请核查流水")
+            return True
+        if amount and (
+            self.balance(uid, wallet) + amount > MAX_POINTS
+            or db.execute(
+                "SELECT 1 FROM points_due WHERE chat=? AND uid=? AND posted IS NULL LIMIT 1",
+                (wallet, uid),
+            ).fetchone()
+        ):
+            db.execute(
+                "INSERT INTO points_due(chat,op,uid,amount,reason,created) VALUES(?,?,?,?,?,?)",
+                (wallet, op, uid, amount, reason, self.clock()),
+            )
+            return False
+        self.credit(db, op, uid, amount, reason, chat=chat)
+        return True
+
+    def pending_award(self, chat, op):
+        """Read the unpaid part of one immutable ledger operation.
+
+        Args:
+            chat: Wallet of the original operation.
+            op: Original ledger identity.
+
+        Returns:
+            Whole points still awaiting posting.
+        """
+        wallet = str(chat) if self.get("group_points_enabled", False) else ""
+        row = self.db.execute(
+            "SELECT amount FROM points_due WHERE chat=? AND op=? AND posted IS NULL",
+            (wallet, op),
+        ).fetchone()
+        return row[0] if row else 0
+
+    def award_text(self, chat, op, amount):
+        """Format one return without describing queued points as wallet credit."""
+        pending = self.pending_award(chat, op)
+        if pending:
+            return f"应返{amount} · 已到账{amount - pending} · 待入账{pending}"
+        return f"返还{amount}"
+
+    def post_due_awards(self):
+        """Apply a bounded batch of payable wallet heads without crossing groups."""
+        scoped = self.get("group_points_enabled", False)
+        wallet_join = (
+            "group_wallets w ON (w.chat,w.uid)=(d.chat,d.uid) WHERE d.chat<>''"
+            if scoped
+            else "wallets w ON w.uid=d.uid WHERE d.chat=''"
+        )
+        rows = self.db.execute(
+            f"SELECT d.* FROM points_due d LEFT JOIN {wallet_join} "
+            "AND d.posted IS NULL AND d.next<=? AND coalesce(w.balance,0)+d.amount<=? "
+            "AND d.id=(SELECT min(p.id) FROM points_due p WHERE (p.chat,p.uid)=(d.chat,d.uid) "
+            "AND p.posted IS NULL) ORDER BY d.id LIMIT 64",
+            (self.clock(), MAX_POINTS),
+        ).fetchall()
+        for row in rows:
+            try:
+                with self.tx() as db:
+                    self.credit(
+                        db,
+                        row["op"],
+                        row["uid"],
+                        row["amount"],
+                        row["reason"],
+                        chat=row["chat"] or None,
+                    )
+                    db.execute(
+                        "UPDATE points_due SET posted=?,error='' WHERE id=? AND posted IS NULL",
+                        (self.clock(), row["id"]),
+                    )
+            except (Rejected, sqlite3.IntegrityError) as exc:
+                self.db.execute(
+                    "UPDATE points_due SET next=?,error=? WHERE id=? AND posted IS NULL",
+                    (self.clock() + 60, type(exc).__name__, row["id"]),
+                )
 
     def callback(self, uid, chat, payload):
         from .group_authority import stamp

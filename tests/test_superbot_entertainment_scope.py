@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from test_superbot_group_ux import form  # noqa: F401
 from test_superbot_tenant_settings_matrix import configured  # noqa: F401
-from test_superbot_tenants import merchant  # noqa: F401
+from test_superbot_tenants import group_call, merchant  # noqa: F401
 
 from data.plugins.astrbot_plugin_superbot.availability import snapshot
 from data.plugins.astrbot_plugin_superbot.game_registry import (
@@ -15,20 +15,19 @@ from data.plugins.astrbot_plugin_superbot.game_registry import (
     LOCAL_SWITCHES,
 )
 from data.plugins.astrbot_plugin_superbot.game_schedule import reason, save
-from data.plugins.astrbot_plugin_superbot.group_authority import GroupAuthority
 from data.plugins.astrbot_plugin_superbot.onboarding import invitation
 from data.plugins.astrbot_plugin_superbot.store import Rejected
 
 
 @pytest.mark.parametrize("public", [True, False])
-def test_onboarding_describes_default_shared_services(form, public):
+def test_onboarding_describes_chat_authorization_and_shared_templates(form, public):
     ui, *_ = form
     with ui.store.tx() as db:
         ui.store.put(db, "tenant_policy", {"public": public})
     text, _ = invitation(ui.runtime)
-    assert "默认授权AI客服与制图" in text
-    assert "总控统一内容" in text and "服务限额" in text
-    assert "另行开通" not in text
+    assert "未授权时提供静态帮助" in text
+    assert "统一模板" in text and "服务限额" in text
+    assert "默认授权AI客服" not in text
 
 
 @pytest.mark.parametrize("uid", [10, 40])
@@ -101,12 +100,18 @@ async def test_retired_schedules_rejected_and_stored_values_ignored(form, key):
 
 
 @pytest.mark.parametrize("resource", ["chat", "avatar"])
-@pytest.mark.asyncio
-async def test_default_resource_admission_audits_once_and_preserves_explicit_denial(
-    form, resource
-):
+def test_resource_admission_audits_once_and_preserves_explicit_denial(form, resource):
     ui, *_ = form
     tenants = ui.runtime.tenants
+    version = 0
+    ui.store.db.execute(
+        "INSERT INTO roles(uid,scopes,expires) VALUES(?,?,?)",
+        ("10", '["superadmin"]', ui.store.clock() + 7200),
+    )
+    if resource == "chat":
+        assert not tenants.resource_allowed("30", "-1001", resource)
+        tenants.resource_grant("10", "-1001", resource, 2, 0)
+        version = 1
     assert tenants.resource_allowed("30", "-1001", resource)
     with ui.store.tx() as db:
         tenants.consume_resource("30", "-1001", resource, "first", db)
@@ -116,20 +121,20 @@ async def test_default_resource_admission_audits_once_and_preserves_explicit_den
         ui.store.db.execute("SELECT COUNT(*) FROM tenant_resource_uses").fetchone()[0]
         == 1
     )
-    ui.store.db.execute(
-        "INSERT INTO roles(uid,scopes,expires) VALUES(?,?,?)",
-        ("10", '["superadmin"]', ui.store.clock() + 7200),
+    group_call(
+        ui.runtime, "10", "-1001", tenants.resource_grant, "-1001", resource, 0, version
     )
-    async with GroupAuthority(ui.runtime).session("10", "-1001"):
-        tenants.resource_grant("10", "-1001", resource, 0, 0)
     assert not tenants.resource_allowed("30", "-1001", resource)
-    assert tenants.resource_allowed("30", "-1002", resource)
+    assert tenants.resource_allowed("30", "-1002", resource) is (resource == "avatar")
     assert not tenants.resource_allowed("999", None, resource)
 
 
 @pytest.mark.asyncio
-async def test_default_ai_selection_requires_live_membership(form):
+async def test_budgeted_ai_selection_requires_live_membership(form):
     ui, _, _, member, _ = form
+    with pytest.raises(Rejected):
+        await ui.runtime.tenants.select_resource("30", "-1001", "chat")
+    ui.runtime.tenants.resource_grant("1", "-1001", "chat", 2, 0)
     await ui.runtime.tenants.select_resource("30", "-1001", "chat")
     assert ui.runtime.tenants.resource_context("30", "chat") == "-1001"
     member.status = "left"
@@ -159,8 +164,7 @@ async def test_group_cannot_customize_shared_provider_template_or_limits(form):
         )
 
 
-@pytest.mark.asyncio
-async def test_avatar_navigation_matches_default_admission(form):
+def test_avatar_navigation_matches_default_admission(form):
     ui, *_ = form
     ui.runtime.avatar = SimpleNamespace(enabled=lambda: True)
     ui.runtime.community = SimpleNamespace(
@@ -174,6 +178,14 @@ async def test_avatar_navigation_matches_default_admission(form):
         "INSERT INTO roles(uid,scopes,expires) VALUES(?,?,?)",
         ("10", '["superadmin"]', ui.store.clock() + 7200),
     )
-    async with GroupAuthority(ui.runtime).session("10", "-1001"):
-        ui.runtime.tenants.resource_grant("10", "-1001", "avatar", 0, 0)
+    group_call(
+        ui.runtime,
+        "10",
+        "-1001",
+        ui.runtime.tenants.resource_grant,
+        "-1001",
+        "avatar",
+        0,
+        0,
+    )
     assert not snapshot(ui.runtime, "-1001")["avatar"]

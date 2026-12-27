@@ -133,6 +133,13 @@ class Slots:
             "UPDATE slots_outbox SET status='cancelled' WHERE kind='summary' AND status='pending' "
             "AND table_id IN (SELECT id FROM slots_tables WHERE json_extract(snapshot,'$.version')='slots-3')"
         )
+        # Old rows without a verified panel cannot safely be resubmitted or drawn.
+        self.store.db.execute(
+            "UPDATE slots_outbox SET status='review',error='LegacyPanelUnconfirmed' "
+            "WHERE kind='panel' AND status='pending' AND table_id IN ("
+            "SELECT id FROM slots_tables WHERE status='open' AND message IS NULL "
+            "AND coalesce(json_extract(snapshot,'$.panel_clock'),0)=0)"
+        )
         # An ambiguous first panel can never accept members: refund its escrow.
         for row in self.store.db.execute(
             "SELECT t.id FROM slots_tables t JOIN slots_outbox o ON o.table_id=t.id "
@@ -209,10 +216,11 @@ class Slots:
                     menu_id,
                     stake,
                     now,
-                    now + 50,
+                    0,
                     encode(
                         {
                             "version": VERSION,
+                            "panel_clock": 1,
                             "group_version": version,
                             "stakes": group_stakes(self.store, chat, db=db),
                             "fee_percent": 10
@@ -269,7 +277,11 @@ class Slots:
             table = db.execute(
                 "SELECT * FROM slots_tables WHERE id=?", (identity,)
             ).fetchone()
-            if not table or (table["chat"], table["message"]) != (chat, message):
+            if not table or table["chat"] != chat:
+                raise Rejected("无效桌次按钮。")
+            if not table["message"] or not table["deadline"]:
+                raise Rejected("报名面板尚未确认；未扣分。")
+            if table["message"] != message:
                 raise Rejected("无效桌次按钮。")
             if db.execute("SELECT 1 FROM slots_clicks WHERE id=?", (click,)).fetchone():
                 return "此操作已处理，未重复扣分。"
@@ -330,7 +342,7 @@ class Slots:
             elif action == "leave":
                 if not player or player["status"] != "active":
                     return "你当前未报名，未扣分。"
-                self.store.credit(
+                posted = self.store.credit_award(
                     db,
                     f"slots:{identity}:{uid}:refund",
                     uid,
@@ -342,7 +354,11 @@ class Slots:
                     "UPDATE slots_players SET status='withdrawn',payout=? WHERE table_id=? AND uid=?",
                     (player["stake"], identity, uid),
                 )
-                answer = "已退出，积分全额退还。"
+                answer = (
+                    "已退出，积分全额退还。"
+                    if posted
+                    else "已退出；余额达到上限，退款待入账。"
+                )
             else:
                 raise Rejected("无效操作。")
             db.execute(
@@ -363,8 +379,11 @@ class Slots:
             cancel: Explicit switch closure or failed initial publication.
         """
         current = self.store.db.execute(
-            "SELECT snapshot FROM slots_tables WHERE id=?", (identity,)
+            "SELECT snapshot,status,message,created FROM slots_tables WHERE id=?",
+            (identity,),
         ).fetchone()
+        if current and current["status"] == "open" and not current["message"]:
+            cancel = cancel or self.store.clock() >= current["created"] + 300
         if current and json.loads(current["snapshot"])["version"] in {
             "slots-3",
             "slots-4",
@@ -381,7 +400,11 @@ class Slots:
                 return
             if table["status"] == "locked":
                 cancel = False
-            elif not cancel and self.store.clock() < table["deadline"]:
+            elif not cancel and (
+                not table["message"]
+                or not table["deadline"]
+                or self.store.clock() < table["deadline"]
+            ):
                 return
             people = db.execute(
                 "SELECT * FROM slots_players WHERE table_id=? AND status='active' ORDER BY ordinal",
@@ -389,7 +412,7 @@ class Slots:
             ).fetchall()
             if cancel or len(people) < 2:
                 for person in people:
-                    self.store.credit(
+                    self.store.credit_award(
                         db,
                         f"slots:{identity}:{person['uid']}:refund",
                         person["uid"],
@@ -465,7 +488,7 @@ class Slots:
                         // 10
                     )
                     if payout:
-                        self.store.credit(
+                        self.store.credit_award(
                             db,
                             f"slots:{identity}:{person['uid']}:payout",
                             person["uid"],
@@ -557,17 +580,25 @@ class Slots:
         elif t["status"] == "locked":
             body = "\n🔒 <b>报名已锁定，正在结算。</b>\n水果结果已保存，不会重新抽取。"
         elif t["status"] == "cancelled":
-            body = "\n↩️ <b>本桌已取消，托管积分全额退还。</b>\n" + (
+            body = "\n↩️ <b>本桌已取消，按原投入全额退款。</b>\n" + (
                 "人数不足2人。"
                 if t["error"] == "NotEnoughPlayers"
                 else "功能关闭或开桌面板未能确认送达。"
             )
+            for p in people:
+                if self.store.pending_award(
+                    t["chat"], f"slots:{identity}:{p['uid']}:refund"
+                ):
+                    award = self.store.award_text(
+                        t["chat"], f"slots:{identity}:{p['uid']}:refund", p["stake"]
+                    )
+                    body += f"\n{escape(p['label'])} · {award}"
         else:
             body = f"\n🏁 <b>已结算</b> · {len(people)}人\n各自按投入和牌型返还，不互相分奖池。\n"
             if legacy:
                 body = f"\n🏁 <b>旧版奖池 · 已结算</b>\n奖池 {t['pool']} · 扣除 {t['fee']} · 派发 {t['pool'] - t['fee']}积分\n"
             else:
-                body += f"总投入 {sum(p['stake'] for p in people)} · 总返还 <b>{sum(p['payout'] for p in people)}积分</b>\n不额外抽水。"
+                body += f"总投入 {sum(p['stake'] for p in people)} · 总应返 <b>{sum(p['payout'] for p in people)}积分</b>\n不额外抽水。"
             details = []
             ranked = sorted(people, key=lambda p: -rank(json.loads(p["result"])))
             previous, place = None, 0
@@ -577,10 +608,13 @@ class Slots:
                 if tier != previous:
                     place = index
                 previous = tier
+                award = self.store.award_text(
+                    t["chat"], f"slots:{identity}:{p['uid']}:payout", p["payout"]
+                )
                 details.append(
                     f'<b>第{place}名</b> · <a href="tg://user?id={p["uid"]}">{escape(p["label"])}</a>\n'
                     + "".join(SYMBOLS[n] for n in result)
-                    + f" · {NAMES[tier]}\n投入 {p['stake']} · 返还 {p['payout']} · 净增减 {p['payout'] - p['stake']:+d}"
+                    + f" · {NAMES[tier]}\n投入 {p['stake']} · {award} · 净增减 {p['payout'] - p['stake']:+d}"
                     + (
                         ""
                         if legacy
@@ -726,14 +760,22 @@ class Slots:
         while True:
             try:
                 for row in self.store.db.execute(
-                    "SELECT id,chat FROM slots_tables WHERE status IN ('open','locked') AND next_settle<=?",
+                    "SELECT id,chat,status,created,deadline,message FROM slots_tables "
+                    "WHERE status IN ('open','locked') AND next_settle<=?",
                     (self.store.clock(),),
                 ).fetchall():
-                    try:
-                        self.check(row["chat"], admission=False)
-                        cancel = False
-                    except Rejected:
-                        cancel = True
+                    cancel = False
+                    if row["status"] == "open" and (
+                        not row["message"] or self.store.clock() < row["deadline"]
+                    ):
+                        try:
+                            self.check(row["chat"], admission=False)
+                        except Rejected:
+                            cancel = True
+                        cancel = cancel or (
+                            not row["message"]
+                            and self.store.clock() >= row["created"] + 300
+                        )
                     try:
                         self.finish(row["id"], cancel)
                     except Exception as exc:
@@ -763,9 +805,10 @@ class Slots:
             "SELECT o.*,t.chat FROM slots_outbox o JOIN slots_tables t ON t.id=o.table_id "
             "LEFT JOIN slots_pacing p ON p.chat=t.chat "
             "WHERE o.status='pending' AND o.next<=? AND coalesce(p.next,0)<=? "
+            "AND (o.kind!='panel' OR (t.status='open' AND t.message IS NULL AND t.created+300>?)) "
             "AND NOT EXISTS(SELECT 1 FROM slots_outbox prev WHERE prev.table_id=o.table_id "
             "AND prev.seq<o.seq AND prev.status IN ('pending','sending')) ORDER BY o.id LIMIT 1",
-            (now, now),
+            (now, now, now),
         ).fetchone()
         if not row:
             return
@@ -848,10 +891,17 @@ class Slots:
                     (row["chat"], self.store.clock() + 1),
                 )
                 if row["kind"] == "panel":
-                    db.execute(
-                        "UPDATE slots_tables SET message=?,next_edit=0 WHERE id=?",
-                        (sent.message_id, row["table_id"]),
-                    )
+                    if not db.execute(
+                        "UPDATE slots_tables SET message=?,next_edit=0,"
+                        "deadline=CASE WHEN deadline=0 THEN ? ELSE deadline END "
+                        "WHERE id=? AND status='open' AND message IS NULL",
+                        (sent.message_id, self.store.clock() + 50, row["table_id"]),
+                    ).rowcount:
+                        due = self.store.clock()
+                        db.execute(
+                            "INSERT OR IGNORE INTO gt_delete(chat,message,source,due,next) VALUES(?,?,?,?,?)",
+                            (row["chat"], sent.message_id, sent.message_id, due, due),
+                        )
                 elif row["kind"] == "animation" and snapshot["version"] in {
                     "slots-4",
                     "slots-5",

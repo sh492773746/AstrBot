@@ -18,7 +18,7 @@ def migrate(store, target=None):
             return
         has_history = any(
             db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
-            for table in ("wallets", "ledger", "bets", "chases")
+            for table in ("wallets", "ledger", "bets", "chases", "points_due")
         )
         if has_history and (
             not target
@@ -73,6 +73,7 @@ def migrate(store, target=None):
             "INSERT INTO group_ledger SELECT ?,op,uid,delta,reason,at FROM ledger",
             (target,),
         )
+        db.execute("UPDATE points_due SET chat=? WHERE chat=''", (target,))
         db.execute(
             "INSERT INTO group_rewards SELECT ?,uid,day,last,earned FROM rewards",
             (target,),

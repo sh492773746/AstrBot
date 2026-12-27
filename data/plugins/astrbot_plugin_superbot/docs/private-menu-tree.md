@@ -153,7 +153,7 @@ flowchart TD
 - `game_registry.py`：六项娱乐及八个本地开关唯一清单，供菜单和每日时段复用。
 - `game_navigation.py`：四种玩法详情的权限包装及一致返回路径。
 - `game_schedule.py`：仅六项娱乐的每日准入窗口；不定时翻写开关，不中断已受理结算。
-- `tenants.py`：群归属、请求级管理员权限、共享服务默认授权及总控显式限额。
+- `tenants.py`：群归属、请求级管理员权限、逐群AI客服授权及制图限额。
 - `support_menu.py`：客服分流和明确选群；`main.py` / `avatar_ai.py` 继续使用同一总控模型、人格和固定模板。
 - `semantic_review.py` / `semantic_review_ui.py`：默认关闭的授权采集、人工标注、受控分析包、试跑草稿、逐群确认与清理。
 - `store.py` / `points.py`：原子积分流水与持久群通知；历史资金证据不属于可删文件。

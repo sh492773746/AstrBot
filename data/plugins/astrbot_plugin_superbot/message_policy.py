@@ -63,3 +63,38 @@ def retention(runtime, category: str) -> int:
     return (getattr(runtime, "retention_policy", None) or DEFAULT_RETENTION).seconds(
         category
     )
+
+
+def register_recall(
+    runtime, chat, message, category, *, source=0, receiver=None, db=None
+):
+    """Schedule only a confirmed Bot message receipt.
+
+    Args:
+        runtime: Plugin runtime exposing the policy and store.
+        chat: Receipt's group.
+        message: Confirmed ordinary or ephemeral message ID.
+        category: Retention category.
+        source: Original user message, never deleted by this call.
+        receiver: User ID for an ephemeral receipt, otherwise None.
+        db: Optional active transaction.
+    """
+    if (
+        type(message) is not int
+        or message <= 0
+        or (receiver is None and message == source)
+    ):
+        return
+    due = runtime.store.clock() + retention(runtime, category)
+    connection = db or runtime.store.db
+    if receiver is None:
+        connection.execute(
+            "INSERT OR IGNORE INTO gt_delete(chat,message,source,due,next) VALUES(?,?,?,?,?)",
+            (str(chat), message, source, due, due),
+        )
+    else:
+        connection.execute(
+            "INSERT OR IGNORE INTO gt_delete(chat,message,source,due,next,receiver,ephemeral) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (str(chat), -message, source, due, due, str(receiver), message),
+        )

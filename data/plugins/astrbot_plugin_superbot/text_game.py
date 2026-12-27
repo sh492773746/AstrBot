@@ -182,10 +182,6 @@ class TextGame:
         )
         if duplicate:
             return True
-        row = self.store.db.execute(
-            "SELECT * FROM k3_rounds WHERE chat=? AND issue=?", (chat, issue)
-        ).fetchone()
-        await self.k3.panel(row)
         feedback = (
             f"🎲 @{getattr(update.effective_user, 'username', None) or update.effective_user.first_name}\n"
             f"第{issue}期已受理\n"
@@ -208,14 +204,15 @@ class TextGame:
                     allow_sending_without_reply=False,
                 ),
             )
-            message_id = getattr(sent, "message_id", None)
-            if isinstance(message_id, int) and message_id > 0:
-                due = self.store.clock() + 10
-                self.store.db.execute(
-                    "INSERT OR IGNORE INTO gt_delete(chat,message,source,due,next,receiver,ephemeral) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    (chat, message_id, update.message.message_id, due, due, "", None),
-                )
+            from .message_policy import register_recall
+
+            register_recall(
+                self.runtime,
+                chat,
+                getattr(sent, "message_id", None),
+                "feedback",
+                source=update.message.message_id,
+            )
         except Exception as exc:
             logger.warning(
                 "K3 feedback failed chat=%s source=%s: %s",
@@ -953,6 +950,15 @@ class TextGame:
                     feedback = str(exc)
             else:
                 feedback = f"你的积分：{self.store.balance(uid, chat)}"
+            if action in {"points", "flow", "profit"} and self.store.get(
+                "group_points_enabled", False, db
+            ):
+                waiting = db.execute(
+                    "SELECT COALESCE(SUM(amount),0) FROM points_due WHERE chat=? AND uid=? AND posted IS NULL",
+                    (chat, uid),
+                ).fetchone()[0]
+                if waiting:
+                    feedback += f"\n本群待入账：{waiting}积分（未计入可用余额；余额可容纳后自动入账）。"
             db.execute(
                 "INSERT INTO gt_requests(chat,source,uid,items,result,text,at) "
                 "VALUES(?,?,?,'[]',?,?,?)",

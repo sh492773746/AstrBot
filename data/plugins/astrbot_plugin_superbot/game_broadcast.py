@@ -116,10 +116,16 @@ class GameBroadcast:
         """
         rows = self.store.db.execute(
             "SELECT r.uid,coalesce(p.name,'玩家') name,count(b.id) n,sum(b.amount) stake,"
-            "sum(b.payout) payout FROM gg_receipts r JOIN bets b ON b.receipt_op=r.op "
+            "sum(b.payout) payout,sum(coalesce(d.amount,0)) unpaid "
+            "FROM gg_receipts r JOIN bets b ON b.receipt_op=r.op "
+            "LEFT JOIN points_due d ON (d.chat,d.op)=(?, 'settle/'||b.id) AND d.posted IS NULL "
             "LEFT JOIN gg_players p ON p.uid=r.uid WHERE r.chat=? AND r.issue=? "
             "GROUP BY r.uid ORDER BY min(r.rowid)",
-            (chat, issue),
+            (
+                chat if self.store.get("group_points_enabled", False) else "",
+                chat,
+                issue,
+            ),
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -255,6 +261,7 @@ class GameBroadcast:
         if not phase:
             raise Rejected("本群没有这期记录")
         if kind == "roster":
+            unpaid = {item["uid"]: item["unpaid"] for item in self.roster(chat, issue)}
             rows = (
                 json.loads(phase["final"] or phase["roster"])
                 if phase["final"] or phase["roster"]
@@ -262,7 +269,13 @@ class GameBroadcast:
             )
             lines = [
                 f"{r['name']} · 投注{r['stake']}积分"
-                + (f" · 返还{r['payout']}积分" if phase["final"] else "")
+                + (
+                    f" · 应返{r['payout']}积分 · 待入账{unpaid[r['uid']]}积分"
+                    if phase["final"] and unpaid.get(r["uid"])
+                    else f" · 返还{r['payout']}积分"
+                    if phase["final"]
+                    else ""
+                )
                 for r in rows
             ]
         else:
@@ -271,7 +284,9 @@ class GameBroadcast:
                 (chat, issue, uid),
             ).fetchall()
             lines = [
-                f"{PLAY_NAMES.get(r['play'], '其他玩法')} · {NAMES.get(r['room'], '倍率')} · 投注{r['amount']}积分 · {STATUS_NAMES.get(r['status'], '待核查')} · 返还{r['payout']}积分"
+                f"{PLAY_NAMES.get(r['play'], '其他玩法')} · {NAMES.get(r['room'], '倍率')} · 投注{r['amount']}积分 · {STATUS_NAMES.get(r['status'], '待核查')} · "
+                + self.store.award_text(chat, "settle/" + r["id"], r["payout"])
+                + "积分"
                 for r in rows
             ]
         count = max(1, (len(lines) + 9) // 10)

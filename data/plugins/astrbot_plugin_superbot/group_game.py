@@ -75,7 +75,14 @@ class GroupGame:
         return selected
 
     async def render(
-        self, update, text, buttons=(), *, public=False, fold_sections=False
+        self,
+        update,
+        text,
+        buttons=(),
+        *,
+        public=False,
+        fold_sections=False,
+        category=None,
     ):
         """Render existing query controls without exposing betting actions."""
         uid, chat = str(update.effective_user.id), str(update.effective_chat.id)
@@ -131,13 +138,29 @@ class GroupGame:
                 if query:
                     parameters["callback_query_id"] = query.id
                 for index, (_, formatted) in enumerate(pages):
-                    await send_html(
+                    sent = await send_html(
                         self.runtime.bot.send_message,
                         formatted,
                         chat_id=chat,
                         reply_markup=markup if index == len(pages) - 1 else None,
                         api_kwargs={"ephemeral_message_parameters": parameters},
                     )
+                    if category:
+                        from .message_policy import register_recall
+
+                        receipt = getattr(sent, "ephemeral_message_id", None) or (
+                            getattr(sent, "api_kwargs", {}) or {}
+                        ).get("ephemeral_message_id")
+                        register_recall(
+                            self.runtime,
+                            chat,
+                            receipt,
+                            category,
+                            receiver=uid,
+                            source=getattr(
+                                getattr(update, "message", None), "message_id", 0
+                            ),
+                        )
             return
         for index, (_, formatted) in enumerate(pages):
             await send_html(

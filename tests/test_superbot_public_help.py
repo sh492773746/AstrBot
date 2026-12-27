@@ -29,7 +29,7 @@ async def test_group_and_private_help_exclude_internal_docs(flow):  # noqa: F811
             assert "玩法大全" in text and "特殊回本" in text
             assert "50项" in text and "双人挑战" in text
             assert "私聊不能下注、开桌或抽奖" in text
-            assert "默认授权" in text and "另行开通" not in text
+            assert "未授权时提供静态帮助" in text and "默认授权 AI" not in text
         assert "我的群" in text and "客服" in text
         assert "<blockquote expandable>" in text and "<b>" in text
         for forbidden in (

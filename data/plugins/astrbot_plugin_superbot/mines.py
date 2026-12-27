@@ -192,7 +192,7 @@ class Mines:
                 else:
                     if not person or person["status"] != "alive":
                         raise Rejected("你没有本桌待退投入。")
-                    self.store.credit(
+                    self.store.credit_award(
                         db,
                         f"mines:{identity}:{uid}:refund",
                         uid,
@@ -270,7 +270,7 @@ class Mines:
                         if p["status"] != "withdrawn"
                     )
                     fee = pool // 10 if state.get("rules") == "mines-2" else 0
-                    self.store.credit(
+                    posted = self.store.credit_award(
                         db,
                         f"mines:{identity}:payout",
                         winner["uid"],
@@ -291,7 +291,13 @@ class Mines:
                                 row["chat"],
                                 winner["uid"],
                                 winner["label"],
-                                f"🏆 最后幸存者！\n总池 {pool} · 抽水 {fee}\n到账 {pool - fee}积分 · 净赢 {pool - fee - winner['stake']:+d}积分",
+                                f"🏆 最后幸存者！\n总池 {pool} · 抽水 {fee}\n"
+                                + (
+                                    f"到账 {pool - fee}积分"
+                                    if posted
+                                    else f"应返 {pool - fee}积分 · 已到账 0 · 待入账 {pool - fee}"
+                                )
+                                + f" · 净赢 {pool - fee - winner['stake']:+d}积分",
                             ),
                         )
                     else:
@@ -325,7 +331,7 @@ class Mines:
             if action == "cancel":
                 for person in people:
                     if person["status"] != "withdrawn":
-                        self.store.credit(
+                        self.store.credit_award(
                             db,
                             f"mines:{identity}:{person['uid']}:refund",
                             person["uid"],
@@ -461,19 +467,29 @@ class Mines:
             ]
             rows = [buttons[:3], buttons[3:]]
         elif row["status"] == "settled":
-            text += f"🏆 <b>胜者</b> {names[state['winner']]} · 应得奖池已到账\n"
-            text += f"总池 {pool} · 抽水 {state.get('fee', 0)} · 到账 <b>{pool - state.get('fee', 0)}积分</b>\n"
+            amount = pool - state.get("fee", 0)
+            award = self.store.award_text(
+                row["chat"], f"mines:{row['id']}:payout", amount
+            )
+            text += f"🏆 <b>胜者</b> {names[state['winner']]}\n"
+            text += f"总池 {pool} · 抽水 {state.get('fee', 0)} · <b>{award}积分</b>\n"
             order = [state["winner"]] + list(reversed(state["eliminated"]))
             people.sort(key=lambda p: order.index(p["uid"]))
         else:
-            text += "↩️ <b>本桌取消，原投入已全额退还。</b>\n"
+            text += "↩️ <b>本桌取消，按原投入全额退款。</b>\n"
         if row["fault"] and row["status"] in {"open", "active"}:
             text += "⏸ 网络恢复中，本回合将在面板恢复后重新计时。\n"
         details = []
         for i, p in enumerate(people, 1):
             if row["status"] in {"settled", "cancelled"}:
+                operation = (
+                    f"mines:{row['id']}:payout"
+                    if p["uid"] == state.get("winner")
+                    else f"mines:{row['id']}:{p['uid']}:refund"
+                )
+                award = self.store.award_text(row["chat"], operation, p["payout"])
                 details.append(
-                    f"{i} · {names[p['uid']]}：投入{p.get('stake', row['stake'])} · 返还{p['payout']} · 净增减{p['payout'] - p.get('stake', row['stake']):+d}"
+                    f"{i} · {names[p['uid']]}：投入{p.get('stake', row['stake'])} · {award} · 净增减{p['payout'] - p.get('stake', row['stake']):+d}"
                 )
             else:
                 details.append(

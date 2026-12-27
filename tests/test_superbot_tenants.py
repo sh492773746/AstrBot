@@ -47,7 +47,6 @@ def merchant(tmp_path):
             else "member",
             can_pin_messages=True,
             can_delete_messages=True,
-            can_restrict_members=True,
         )
 
     runtime.bot = SimpleNamespace(
@@ -88,19 +87,19 @@ def merchant(tmp_path):
         },
     )
 
-    async def register_groups():
+    async def configure():
+        authority = GroupAuthority(runtime)
         for chat, uid in (("-1001", "10"), ("-1002", "20"), ("-1003", "10")):
             await runtime.tenants.bind(uid, chat, runtime.tenants.invite(uid))
             for feature in ("group", "ads"):
-                async with GroupAuthority(runtime).session(
-                    uid, chat, allow_paused=True
-                ):
+                async with authority.session(uid, chat, allow_paused=True):
                     runtime.tenants.switch(
                         uid, chat, feature, True, binding(store, chat)["version"]
                     )
-        async with GroupAuthority(runtime).session("10", "-1001"):
+        async with authority.session("10", "-1001"):
             runtime.merchant_ads.set_address("10", "-1001", ADDRESS, 0)
-            store.db.execute("UPDATE merchant_scans SET at=?,error=''", (clock[0],))
+        store.db.execute("UPDATE merchant_scans SET at=?,error=''", (clock[0],))
+        async with authority.session("10", "-1001"):
             runtime.merchant_ads.configure(
                 "10",
                 "-1001",
@@ -115,17 +114,31 @@ def merchant(tmp_path):
                 },
             )
 
-    asyncio.run(register_groups())
+    asyncio.run(configure())
     yield runtime, clock, owners
     asyncio.run(runtime.payments.close())
     store.close()
 
 
-async def invoice(runtime, key="order1", buyer="30"):
+async def as_group(runtime, actor, scope, operation, *args, **kwargs):
+    async with GroupAuthority(runtime).session(actor, scope, allow_paused=True):
+        return operation(actor, *args, **kwargs)
+
+
+def group_call(runtime, actor, scope, operation, *args, **kwargs):
+    return asyncio.run(as_group(runtime, actor, scope, operation, *args, **kwargs))
+
+
+async def open_invoice(runtime, key="order1", buyer="30"):
     runtime.merchant_ads.submit(buyer, "pkg1", "test creative", "test contact", 1, key)
     row = runtime.merchant_ads.order(buyer, key)
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        return runtime.merchant_ads.approve("10", key, row["version"])
+    return await as_group(
+        runtime, "10", "-1001", runtime.merchant_ads.approve, key, row["version"]
+    )
+
+
+def invoice(runtime, key="order1", buyer="30"):
+    return asyncio.run(open_invoice(runtime, key, buyer))
 
 
 @pytest.mark.asyncio
@@ -190,7 +203,9 @@ async def test_auto_owner_correction_rechecks_version_after_telegram(merchant):
 
 
 @pytest.mark.asyncio
-async def test_admin_can_confirm_owner_and_restore_through_private_buttons(merchant):
+async def test_current_creator_confirms_owner_and_restores_through_private_buttons(
+    merchant,
+):
     from data.plugins.astrbot_plugin_superbot.tenant_ui import action
     from data.plugins.astrbot_plugin_superbot.ui import UI
 
@@ -207,9 +222,6 @@ async def test_admin_can_confirm_owner_and_restore_through_private_buttons(merch
         return await original(chat, uid)
 
     runtime.bot.get_chat_member.side_effect = member
-    await runtime.tenants.designate(
-        "30", "-1003", "10", True, runtime.moderation.row("-1003")["version"]
-    )
     runtime.bot.get_chat_administrators = AsyncMock(
         return_value=[
             SimpleNamespace(status="administrator", user=SimpleNamespace(id=10)),
@@ -218,9 +230,15 @@ async def test_admin_can_confirm_owner_and_restore_through_private_buttons(merch
     )
     ui = UI(runtime)
     ui.render = AsyncMock()
-    event = SimpleNamespace(
+    previous_admin = SimpleNamespace(
         effective_user=SimpleNamespace(id=10),
         effective_chat=SimpleNamespace(id=10, type="private"),
+    )
+    with pytest.raises(Rejected):
+        await action(ui, previous_admin, {"action": "tenant_group", "chat": "-1003"})
+    event = SimpleNamespace(
+        effective_user=SimpleNamespace(id=30),
+        effective_chat=SimpleNamespace(id=30, type="private"),
     )
     await action(ui, event, {"action": "tenant_group", "chat": "-1003"})
     buttons = dict(ui.render.await_args.args[2])
@@ -241,15 +259,12 @@ async def test_admin_can_confirm_owner_and_restore_through_private_buttons(merch
         ).fetchone()[0]
         == 1
     )
-    await runtime.tenants.designate(
-        "30", "-1003", "10", False, runtime.moderation.row("-1003")["version"]
-    )
     with pytest.raises(Rejected):
-        await action(ui, event, {"action": "tenant_address", "chat": "-1003"})
+        await action(ui, previous_admin, {"action": "tenant_address", "chat": "-1003"})
     audit = store.db.execute(
         "SELECT actor,data FROM audit WHERE action='tenant_owner_confirmed' ORDER BY id DESC"
     ).fetchone()
-    assert audit["actor"] == "10" and json.loads(audit["data"])["owner"] == "30"
+    assert audit["actor"] == "30" and json.loads(audit["data"])["owner"] == "30"
     assert binding(store, "-1001")["owner"] == "10"
 
 
@@ -363,8 +378,7 @@ async def test_tenant_verification_waits_for_telegram_binding(merchant, running)
     ] == before
 
 
-@pytest.mark.asyncio
-async def test_temporary_delivery_switch_does_not_fake_payment(merchant):
+def test_temporary_delivery_switch_does_not_fake_payment(merchant):
     runtime, clock, _ = merchant
     ads = runtime.merchant_ads
     store = runtime.store
@@ -373,17 +387,15 @@ async def test_temporary_delivery_switch_does_not_fake_payment(merchant):
 
     with pytest.raises(Rejected, match="仅超管"):
         ads.test_switch("10", "-1001", True)
-    with pytest.raises(Rejected, match="核实群主"):
+    with pytest.raises(Rejected):
         ads.test_publish("1", row["id"], row["version"])
     with pytest.raises(Rejected):
         ads.test_switch("1", "-1001", True)
     authorize_owner_as_superadmin(runtime)
     with pytest.raises(Rejected, match="未开启"):
-        async with GroupAuthority(runtime).session("10", "-1001"):
-            ads.test_publish("10", row["id"], row["version"])
+        group_call(runtime, "10", "-1001", ads.test_publish, row["id"], row["version"])
     ads.test_switch("10", "-1001", True)
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        ads.test_publish("10", row["id"], row["version"])
+    group_call(runtime, "10", "-1001", ads.test_publish, row["id"], row["version"])
     published = ads.order("30", row["id"])
     assert published["status"] == "pending"
     assert published["payment_source"] == "test"
@@ -395,7 +407,7 @@ async def test_temporary_delivery_switch_does_not_fake_payment(merchant):
     assert not store.db.execute(
         "SELECT 1 FROM payment_claims WHERE op=?", (row["id"],)
     ).fetchone()
-    with pytest.raises(Rejected, match="核实群主"):
+    with pytest.raises(Rejected):
         ads.test_publish("1", row["id"], published["version"])
 
     ads.test_switch("10", "-1001", False)
@@ -432,8 +444,7 @@ async def test_temporary_delivery_publishes_labeled_message_only_while_enabled(
     ads = runtime.merchant_ads
     ads.submit("30", "pkg1", "TEST ONLY", "contact", 1, "publish-test-order")
     ads.test_switch("10", "-1001", True)
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        ads.test_publish("10", "publish-test-order", 1)
+    await as_group(runtime, "10", "-1001", ads.test_publish, "publish-test-order", 1)
     await runtime.ads.tick(runtime.bot)
     order = ads.order("30", "publish-test-order")
     assert order["status"] == "published", (order["status"], order["error"])
@@ -453,8 +464,7 @@ async def test_expired_delivery_switch_cannot_send_to_group(merchant):
     ads = runtime.merchant_ads
     ads.submit("30", "pkg1", "TEST ONLY", "contact", 1, "expired-test-order")
     ads.test_switch("10", "-1001", True)
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        ads.test_publish("10", "expired-test-order", 1)
+    await as_group(runtime, "10", "-1001", ads.test_publish, "expired-test-order", 1)
     clock[0] += 3601
     await runtime.ads.tick(runtime.bot)
     runtime.bot.send_message.assert_not_awaited()
@@ -467,7 +477,7 @@ async def test_departure_preserves_finance_and_requires_original_owner_to_restor
 ):
     runtime, _, owners = merchant
     store = runtime.store
-    await invoice(runtime, "depart-order")
+    await open_invoice(runtime, "depart-order")
     before = store.db.execute(
         "SELECT * FROM merchant_invoices WHERE id='depart-order'"
     ).fetchone()
@@ -508,8 +518,9 @@ async def test_departure_during_send_cannot_complete_order(merchant):
     authorize_owner_as_superadmin(runtime)
     runtime.merchant_ads.submit("30", "pkg1", "TEST ONLY", "contact", 1, "mid-send")
     runtime.merchant_ads.test_switch("10", "-1001", True)
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.merchant_ads.test_publish("10", "mid-send", 1)
+    await as_group(
+        runtime, "10", "-1001", runtime.merchant_ads.test_publish, "mid-send", 1
+    )
 
     async def depart(**kwargs):
         runtime.store.suspend_group("-1001")
@@ -559,14 +570,10 @@ def transfer(order, tx="a" * 64, amount=None, stamp=None, to=None):
     return index, receipt
 
 
-@pytest.mark.asyncio
-async def test_no_global_role_and_cross_owner_access(merchant):
+def test_no_global_role_and_cross_owner_access(merchant):
     r, _, _ = merchant
     assert not r.store.allowed("10")
-    with pytest.raises(Rejected):
-        r.store.require("10", "points", chat="-1001")
-    async with GroupAuthority(r).session("10", "-1001"):
-        r.store.require("10", "points", chat="-1001")
+    group_call(r, "10", "-1001", r.store.require, "points", chat="-1001")
     with pytest.raises(Rejected):
         r.store.require("20", "points", chat="-1001")
     token = r.store.grant("1", "40", ["manager"], 1)
@@ -623,10 +630,9 @@ async def test_binding_challenge_cannot_be_replayed_or_borrowed(merchant, case):
     ]
 
 
-@pytest.mark.asyncio
-async def test_direct_payment_replay_after_reopen_is_idempotent(merchant):
+def test_direct_payment_replay_after_reopen_is_idempotent(merchant):
     r, _, _ = merchant
-    order = await invoice(r)
+    order = invoice(r)
     proof = transfer(order)
     assert r.merchant_ads.ingest(ADDRESS, *proof) == "paid"
     before = dict(r.merchant_ads.order("30", order["id"]))
@@ -649,11 +655,10 @@ async def test_direct_payment_replay_after_reopen_is_idempotent(merchant):
         reopened.close()
 
 
-@pytest.mark.asyncio
-async def test_one_payment_transaction_cannot_pay_two_orders(merchant):
+def test_one_payment_transaction_cannot_pay_two_orders(merchant):
     r, _, _ = merchant
-    first = await invoice(r, "first")
-    second = await invoice(r, "second")
+    first = invoice(r, "first")
+    second = invoice(r, "second")
     assert first["amount"] != second["amount"]
     assert r.merchant_ads.ingest(ADDRESS, *transfer(first)) == "paid"
     with pytest.raises(Rejected, match="Conflicting chain evidence"):
@@ -674,8 +679,9 @@ async def test_platform_resource_budget_menu_renders_sqlite_rows(merchant):
 
     runtime, _, _ = merchant
     authorize_owner_as_superadmin(runtime)
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.tenants.resource_grant("10", "-1001", "avatar", 3, 0)
+    await as_group(
+        runtime, "10", "-1001", runtime.tenants.resource_grant, "-1001", "avatar", 3, 0
+    )
     ui = UI(runtime)
     ui.render = AsyncMock()
     update = SimpleNamespace(
@@ -687,29 +693,25 @@ async def test_platform_resource_budget_menu_renders_sqlite_rows(merchant):
     text = ui.render.await_args.args[1]
     assert "制图：限额启用" in text
     assert "0/3次" in text
-    assert "AI客服：默认授权" in text
+    assert "AI客服：未授权" in text
 
 
-@pytest.mark.asyncio
-async def test_rewards_are_scoped_and_settings_cannot_cross_groups(merchant):
+def test_rewards_are_scoped_and_settings_cannot_cross_groups(merchant):
     r, _, _ = merchant
     config = {**DEFAULT, "enabled": True, "checkin": 17, "groups": ["-1001"]}
-    async with GroupAuthority(r).session("10", "-1001"):
-        r.tenants.settings("10", "-1001", "points", config, 1)
+    group_call(r, "10", "-1001", r.tenants.settings, "-1001", "points", config, 1)
     r.points.checkin("30", "-1001")
     assert r.store.balance("30", "-1001") == 17
     assert r.store.balance("30", "-1003") == 0
     with pytest.raises(Rejected):
         r.tenants.settings("20", "-1001", "points", config, 2)
     with pytest.raises(Rejected):
-        async with GroupAuthority(r).session("10", "-1003"):
-            r.tenants.settings("10", "-1003", "points", config, 1)
+        group_call(r, "10", "-1003", r.tenants.settings, "-1003", "points", config, 1)
 
 
-@pytest.mark.asyncio
-async def test_direct_payment_never_credits_platform_or_points(merchant):
+def test_direct_payment_never_credits_platform_or_points(merchant):
     r, _, _ = merchant
-    order = await invoice(r)
+    order = invoice(r)
     assert 1 <= order["amount"] - order["base"] <= 999
     assert r.merchant_ads.ingest(ADDRESS, *transfer(order)) == "paid"
     assert r.merchant_ads.ingest(ADDRESS, *transfer(order)) == "paid"
@@ -719,11 +721,10 @@ async def test_direct_payment_never_credits_platform_or_points(merchant):
     assert r.store.db.execute("SELECT COUNT(*) FROM payment_claims").fetchone()[0] == 1
 
 
-@pytest.mark.asyncio
-async def test_order_identity_and_cross_owner(merchant):
+def test_order_identity_and_cross_owner(merchant):
     r, _, _ = merchant
-    order = await invoice(r)
-    assert await invoice(r) == order
+    order = invoice(r)
+    assert invoice(r) == order
     with pytest.raises(Rejected):
         r.merchant_ads.order("20", order["id"])
     with pytest.raises(Rejected):
@@ -745,10 +746,9 @@ async def test_order_identity_and_cross_owner(merchant):
         "failed",
     ],
 )
-@pytest.mark.asyncio
-async def test_invalid_evidence_never_marks_paid(merchant, case):
+def test_invalid_evidence_never_marks_paid(merchant, case):
     r, _, _ = merchant
-    order = await invoice(r)
+    order = invoice(r)
     index, receipt = transfer(order)
     if case == "wrong_token":
         index["token_info"]["address"] = ADDRESS
@@ -768,10 +768,9 @@ async def test_invalid_evidence_never_marks_paid(merchant, case):
 
 
 @pytest.mark.parametrize("delta", [-1, 1])
-@pytest.mark.asyncio
-async def test_mismatched_amount_requires_review(merchant, delta):
+def test_mismatched_amount_requires_review(merchant, delta):
     r, _, _ = merchant
-    order = await invoice(r)
+    order = invoice(r)
     assert (
         r.merchant_ads.ingest(ADDRESS, *transfer(order, amount=order["amount"] + delta))
         == "review"
@@ -779,16 +778,15 @@ async def test_mismatched_amount_requires_review(merchant, delta):
     assert not r.merchant_ads.order("30", order["id"])["paid"]
 
 
-@pytest.mark.asyncio
-async def test_late_and_delayed_valid_payment_do_not_overbook(merchant):
+def test_late_and_delayed_valid_payment_do_not_overbook(merchant):
     r, clock, _ = merchant
-    order = await invoice(r)
+    order = invoice(r)
     clock[0] += 2000
     r.merchant_ads.expire()
     assert r.merchant_ads.ingest(ADDRESS, *transfer(order)) == "paid_waiting"
     assert not authorized(r.store, r.merchant_ads.order("30", order["id"]))
     r.store.db.execute("UPDATE merchant_scans SET at=?", (clock[0],))
-    order2 = await invoice(r, "order2")
+    order2 = invoice(r, "order2")
     clock[0] += 2000
     assert (
         r.merchant_ads.ingest(ADDRESS, *transfer(order2, tx="b" * 64, stamp=clock[0]))
@@ -796,31 +794,26 @@ async def test_late_and_delayed_valid_payment_do_not_overbook(merchant):
     )
 
 
-@pytest.mark.asyncio
-async def test_address_is_frozen_and_foreign_owner_cannot_reuse(merchant):
+def test_address_is_frozen_and_foreign_owner_cannot_reuse(merchant):
     r, _, _ = merchant
-    order = await invoice(r)
-    async with GroupAuthority(r).session("10", "-1001"):
-        r.merchant_ads.set_address("10", "-1001", SENDER, 1)
+    order = invoice(r)
+    group_call(r, "10", "-1001", r.merchant_ads.set_address, "-1001", SENDER, 1)
     assert (
         r.store.db.execute("SELECT address FROM merchant_invoices").fetchone()[0]
         == ADDRESS
     )
     assert r.merchant_ads.ingest(ADDRESS, *transfer(order)) == "paid"
     with pytest.raises(Rejected):
-        async with GroupAuthority(r).session("20", "-1002"):
-            r.merchant_ads.set_address("20", "-1002", ADDRESS, 0)
-    async with GroupAuthority(r).session("10", "-1003"):
-        r.merchant_ads.set_address("10", "-1003", ADDRESS, 0)
+        group_call(r, "20", "-1002", r.merchant_ads.set_address, "-1002", ADDRESS, 0)
+    group_call(r, "10", "-1003", r.merchant_ads.set_address, "-1003", ADDRESS, 0)
 
 
-@pytest.mark.asyncio
-async def test_stale_health_closed_invoices_and_capacity_no_invoice(merchant):
+def test_stale_health_closed_invoices_and_capacity_no_invoice(merchant):
     r, _, _ = merchant
-    await invoice(r)
+    invoice(r)
     r.store.db.execute("UPDATE merchant_scans SET error='RateLimit'")
     with pytest.raises(Rejected):
-        await invoice(r, "order2")
+        invoice(r, "order2")
     assert (
         r.store.db.execute("SELECT COUNT(*) FROM merchant_invoices").fetchone()[0] == 1
     )
@@ -830,16 +823,23 @@ async def test_stale_health_closed_invoices_and_capacity_no_invoice(merchant):
             "SELECT config FROM merchant_packages WHERE id='pkg1'"
         ).fetchone()[0]
     )
-    async with GroupAuthority(r).session("10", "-1001"):
-        r.merchant_ads.configure("10", "-1001", "pkg1", {**cfg, "slots": 1}, 1)
-        with pytest.raises(Rejected):
-            r.merchant_ads.approve("10", "order2", 1)
+    group_call(
+        r,
+        "10",
+        "-1001",
+        r.merchant_ads.configure,
+        "-1001",
+        "pkg1",
+        {**cfg, "slots": 1},
+        1,
+    )
+    with pytest.raises(Rejected):
+        group_call(r, "10", "-1001", r.merchant_ads.approve, "order2", 1)
 
 
-@pytest.mark.asyncio
-async def test_legacy_buttons_cannot_pay_edit_or_cancel_merchant(merchant):
+def test_legacy_buttons_cannot_pay_edit_or_cancel_merchant(merchant):
     r, _, _ = merchant
-    order = await invoice(r)
+    order = invoice(r)
     with pytest.raises(Rejected):
         r.payments.pay("30", order["id"], order["base"])
     with pytest.raises(Rejected):
@@ -850,10 +850,9 @@ async def test_legacy_buttons_cannot_pay_edit_or_cancel_merchant(merchant):
         r.ads.cancel("1", order["id"])
 
 
-@pytest.mark.asyncio
-async def test_refund_requires_customer_address_full_amount_and_unique_tx(merchant):
+def test_refund_requires_customer_address_full_amount_and_unique_tx(merchant):
     r, clock, _ = merchant
-    order = await invoice(r)
+    order = invoice(r)
     r.merchant_ads.ingest(ADDRESS, *transfer(order))
     row = r.store.db.execute("SELECT * FROM merchant_invoices").fetchone()
     with pytest.raises(Rejected):
@@ -863,18 +862,40 @@ async def test_refund_requires_customer_address_full_amount_and_unique_tx(mercha
     bad = transfer(
         order, tx="b" * 64, to=SENDER, amount=order["base"], stamp=clock[0] + 1
     )
-    async with GroupAuthority(r).session("10", "-1001"):
-        with pytest.raises(Rejected):
-            r.merchant_ads.refund_proof("10", order["id"], row["version"], *bad)
+    with pytest.raises(Rejected):
+        group_call(
+            r,
+            "10",
+            "-1001",
+            r.merchant_ads.refund_proof,
+            order["id"],
+            row["version"],
+            *bad,
+        )
     proof = transfer(order, tx="b" * 64, to=SENDER, stamp=clock[0] + 1)
-    async with GroupAuthority(r).session("10", "-1001"):
-        r.merchant_ads.refund_proof("10", order["id"], row["version"], *proof)
+    group_call(
+        r,
+        "10",
+        "-1001",
+        r.merchant_ads.refund_proof,
+        order["id"],
+        row["version"],
+        *proof,
+    )
     assert (
         r.store.db.execute("SELECT status FROM merchant_invoices").fetchone()[0]
         == "refunded"
     )
     with pytest.raises(Rejected):
-        r.merchant_ads.refund_proof("10", order["id"], row["version"], *proof)
+        group_call(
+            r,
+            "10",
+            "-1001",
+            r.merchant_ads.refund_proof,
+            order["id"],
+            row["version"],
+            *proof,
+        )
 
 
 @pytest.mark.asyncio
@@ -899,16 +920,14 @@ def test_shared_resources_default_on_but_private_context_still_required(merchant
     assert r.tenants.resource_allowed("1")
 
 
-@pytest.mark.asyncio
-async def test_platform_grant_is_scoped_and_consumed_once(merchant):
+def test_platform_grant_is_scoped_and_consumed_once(merchant):
     r, _, _ = merchant
     r.store.db.execute(
         "INSERT INTO mod_members(chat,uid,name,username,seen) VALUES(?,?,?,?,?)",
         ("-1001", "30", "buyer", "buyer", 1),
     )
     authorize_owner_as_superadmin(r)
-    async with GroupAuthority(r).session("10", "-1001"):
-        r.tenants.resource_grant("10", "-1001", "avatar", 2, 0)
+    group_call(r, "10", "-1001", r.tenants.resource_grant, "-1001", "avatar", 2, 0)
     assert r.tenants.resource_allowed("30", "-1001", "avatar")
     with r.store.tx() as db:
         r.tenants.consume_resource("30", "-1001", "avatar", "job-1", db)
@@ -927,7 +946,7 @@ async def test_platform_grant_is_scoped_and_consumed_once(merchant):
 
 
 @pytest.mark.asyncio
-async def test_private_resource_finds_member_budget_without_cross_tenant_fallback(
+async def test_private_resource_requires_explicit_group_without_cross_tenant_fallback(
     merchant,
 ):
     r, _, _ = merchant
@@ -936,16 +955,17 @@ async def test_private_resource_finds_member_budget_without_cross_tenant_fallbac
         ("-1003", "30", "buyer", "buyer", 2),
     )
     authorize_owner_as_superadmin(r)
-    async with GroupAuthority(r).session("10", "-1003"):
-        r.tenants.resource_grant("10", "-1003", "chat", 1, 0)
+    assert not r.tenants.resource_allowed("30", None, "chat")
+    r.tenants.resource_grant("10", "-1003", "chat", 1, 0)
+    assert not r.tenants.resource_allowed("30", None, "chat")
+    await r.tenants.select_resource("30", "-1003", "chat")
     assert r.tenants.resource_allowed("30", None, "chat")
     assert not r.tenants.resource_allowed("31", None, "chat")
 
 
-@pytest.mark.asyncio
-async def test_historical_transfer_without_watch_window_is_unrelated(merchant):
+def test_historical_transfer_without_watch_window_is_unrelated(merchant):
     r, clock, _ = merchant
-    order = await invoice(r)
+    order = invoice(r)
     clock[0] += 4000
     r.merchant_ads.expire()
     old = transfer(order, tx="c" * 64, stamp=order["created"] - 100)

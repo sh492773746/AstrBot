@@ -96,6 +96,12 @@ async def test_notice_before_capture_and_permission_recheck(setup):
             ui, private(), {"action": "semantic_start", "chat": "-1001", "version": 0}
         )
     setup.members[2].status = "administrator"
+    with pytest.raises(Rejected, match="群主指定的群管"):
+        await action(
+            ui, private(), {"action": "semantic_start", "chat": "-1001", "version": 0}
+        )
+    assert not review.capture(event("not designated again"))
+    await designate_admin(setup.runtime, "2")
     await action(
         ui, private(), {"action": "semantic_start", "chat": "-1001", "version": 0}
     )
@@ -240,6 +246,9 @@ async def test_owner_draft_trial_publish_and_conflict(setup):
     with pytest.raises(Rejected):
         await review.adopt(key, "2")
     setup.members[2].status = "administrator"
+    with pytest.raises(Rejected, match="群主指定的群管"):
+        await review.adopt(key, "2")
+    await designate_admin(setup.runtime, "2")
     # A first-ever policy needs an explicit policy row to adopt against.
     policy = setup.runtime.ad_killer.policy("-1001")
     from data.plugins.astrbot_plugin_superbot.ad_killer import defaults

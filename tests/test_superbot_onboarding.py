@@ -37,22 +37,26 @@ def test_invitation_reflects_switch_without_mutation(merchant, public):
     before = runtime.store.db.total_changes
     text, buttons = invitation(runtime)
     assert ("分批开放" in text) is not public
-    assert "默认授权AI客服与制图" in text
-    assert "功能开关及服务限额" in text
+    assert "AI客服需本BOT配置服务限额" in text
+    assert "未授权时提供静态帮助" in text and "统一模板" in text
     assert "广告投递须先配置广告位" in text
     assert buttons[0][1]["url"] == "https://t.me/example_fixture_bot?startgroup"
     assert runtime.store.db.total_changes == before
 
 
 @pytest.mark.asyncio
-async def test_closed_entry_has_contact_and_no_challenge(merchant):
-    runtime, _, _ = merchant
+async def test_join_instructions_do_not_issue_or_bypass_binding_challenges(merchant):
+    runtime, _, owners = merchant
     ui = SimpleNamespace(runtime=runtime, store=runtime.store, render=AsyncMock())
     before = runtime.store.db.execute(
         "SELECT count(*) FROM tenant_bindings"
     ).fetchone()[0]
     await tenant_action(ui, event(30), {"action": "tenant_join"})
-    assert "尚未对公众开放" in ui.render.call_args.args[1]
+    assert "新群不需要凭证" in ui.render.call_args.args[1]
+    owners["-1004"] = "30"
+    with pytest.raises(Rejected, match="自助接入已关闭"):
+        await runtime.tenants.bind("30", "-1004", "not-issued")
+    assert binding(runtime.store, "-1004") is None
     assert (
         runtime.store.db.execute("SELECT count(*) FROM tenant_bindings").fetchone()[0]
         == before
@@ -133,8 +137,11 @@ async def test_contact_context_and_unauthorized_ai_never_calls_model(merchant):
         "INSERT INTO tenant_resource_grants(chat,resource,budget,enabled) "
         "VALUES('-1001','chat',0,0)"
     )
-    with pytest.raises(Rejected, match="显式限额"):
-        await action(ui, event(), {"action": "support_ai", "chat": "-1001"})
+    runtime.tenants.select_resource = AsyncMock()
+    await action(ui, event(), {"action": "support_ai", "chat": "-1001"})
+    assert "显式限额" in ui.render.await_args.args[1]
+    assert "静态帮助" in ui.render.await_args.args[1]
+    runtime.tenants.select_resource.assert_not_awaited()
     assert runtime.tenants.resource_context("10", "chat") is None
 
 

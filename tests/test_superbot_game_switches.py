@@ -212,7 +212,7 @@ async def test_admin_overview_preview_and_explicit_confirmation(games):
 @pytest.mark.asyncio
 async def test_permission_scope_group_identity_and_private_only(games):
     ui = games.runtime.ui
-    with pytest.raises(Rejected, match="无权限"):
+    with pytest.raises(Rejected, match="群主指定的群管"):
         await action(
             ui, private(2), {"action": "games_group_enable_preview", "chat": "-1001"}
         )
@@ -222,12 +222,12 @@ async def test_permission_scope_group_identity_and_private_only(games):
         (hashlib.sha256(token.encode()).hexdigest(), encode(["-1002"])),
     )
     ui.store.accept_grant("2", token)
-    with pytest.raises(Rejected, match="Telegram"):
+    with pytest.raises(Rejected, match="群主指定的群管"):
         await action(
             ui, private(2), {"action": "games_group_enable_preview", "chat": "-1001"}
         )
     ui.store.db.execute("INSERT INTO mod_acl VALUES('2','-1001')")
-    with pytest.raises(Rejected, match="Telegram"):
+    with pytest.raises(Rejected, match="群主指定的群管"):
         await action(
             ui, private(2), {"action": "games_group_enable_preview", "chat": "-1001"}
         )
