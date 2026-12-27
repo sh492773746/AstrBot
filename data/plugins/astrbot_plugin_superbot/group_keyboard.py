@@ -66,10 +66,14 @@ class GroupKeyboard:
             row["name"]
             for row in self.store.db.execute("PRAGMA table_info(group_keyboards)")
         }
-        if "attempts" not in columns:
-            self.store.db.execute(
-                "ALTER TABLE group_keyboards ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
-            )
+        for name, definition in (
+            ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("applied_enabled", "INTEGER"),
+        ):
+            if name not in columns:
+                self.store.db.execute(
+                    f"ALTER TABLE group_keyboards ADD COLUMN {name} {definition}"
+                )
 
     def render(self, chat):
         """Build shared navigation without user balances or private admin entries.
@@ -87,7 +91,7 @@ class GroupKeyboard:
             (str(chat),),
         ).fetchone()
         if not group or not group["enabled"] or not group["keyboard_enabled"]:
-            return ReplyKeyboardRemove(), [], "本群功能已停用，群键盘已收起。"
+            return ReplyKeyboardRemove(), [], "群键盘已收起。"
         from .availability import snapshot
 
         available = snapshot(self.runtime, chat)
@@ -153,7 +157,6 @@ class GroupKeyboard:
         from .availability import refresh
 
         await refresh(self.runtime, chat.id)
-        _, labels, _ = self.render(chat.id)
         if not self.store.db.execute(
             "SELECT 1 FROM mod_groups WHERE chat=? AND enabled=1",
             (str(chat.id),),
@@ -163,6 +166,7 @@ class GroupKeyboard:
             update,
             (Path(__file__).parent / "docs/player-help.md").read_text(),
             fold_sections=True,
+            category="help",
         )
         return True
 
@@ -180,7 +184,8 @@ class GroupKeyboard:
                 "LEFT JOIN group_keyboard_settings s ON s.chat=g.chat "
                 "LEFT JOIN group_keyboards k ON k.chat=g.chat "
                 "WHERE ((g.enabled=1 AND COALESCE(s.enabled,0)=1) "
-                "OR k.status='sent') AND (? IS NULL OR g.chat=?)",
+                "OR k.status IN ('sent','pending')) AND (? IS NULL OR g.chat=?) "
+                "ORDER BY coalesce(k.next,0),g.chat",
                 (
                     str(chat) if chat is not None else None,
                     str(chat) if chat is not None else None,
@@ -190,18 +195,23 @@ class GroupKeyboard:
             for group in groups:
                 from .availability import refresh
 
-                await refresh(self.runtime, group["chat"])
                 now = self.store.clock()
                 if group["next"] and group["next"] > now:
                     continue
-                if group["status"] == "sending":
+                if group["status"] in {"sending", "review", "blocked"}:
                     continue
+                desired = bool(group["enabled"] and group["keyboard_enabled"])
+                if desired:
+                    access = await refresh(self.runtime, group["chat"])
+                    if not access.get("ready"):
+                        continue
                 markup, _, text = self.render(group["chat"])
                 signature = hashlib.sha256(
                     encode([text, markup.to_dict()]).encode()
                 ).hexdigest()
                 if group["status"] == "sent" and group["signature"] == signature:
                     continue
+                claimed = False
                 try:
                     info = await self.runtime.bot.get_chat(group["chat"])
                     if info.type != "supergroup":
@@ -211,13 +221,12 @@ class GroupKeyboard:
                     signature = hashlib.sha256(
                         encode([text, markup.to_dict()]).encode()
                     ).hexdigest()
-                    with self.store.tx() as db:
-                        db.execute(
-                            "INSERT INTO group_keyboards(chat,signature,status) VALUES(?,?,'sending') "
-                            "ON CONFLICT(chat) DO UPDATE SET signature=excluded.signature,status='sending',"
-                            "error='',attempts=attempts+1",
-                            (group["chat"], signature),
-                        )
+                    self.store.db.execute(
+                        "INSERT INTO group_keyboards(chat,status) VALUES(?,'sending') "
+                        "ON CONFLICT(chat) DO UPDATE SET status='sending',error='',attempts=attempts+1",
+                        (group["chat"],),
+                    )
+                    claimed = True
                     message = await self.runtime.bot.send_message(
                         chat_id=group["chat"],
                         text=text,
@@ -230,8 +239,14 @@ class GroupKeyboard:
                     if type(message.message_id) is not int or message.message_id <= 0:
                         raise ValueError("MissingMessageId")
                     self.store.db.execute(
-                        "UPDATE group_keyboards SET status='sent',message=?,next=0,error='',attempts=0 WHERE chat=?",
-                        (message.message_id, group["chat"]),
+                        "UPDATE group_keyboards SET status='sent',signature=?,applied_enabled=?,"
+                        "message=?,next=0,error='',attempts=0 WHERE chat=?",
+                        (
+                            signature,
+                            int(not isinstance(markup, ReplyKeyboardRemove)),
+                            message.message_id,
+                            group["chat"],
+                        ),
                     )
                 except RetryAfter as exc:
                     delay = (
@@ -250,75 +265,70 @@ class GroupKeyboard:
                     )
                 except (NetworkError, TimeoutError, ConnectionError, ValueError) as exc:
                     self.store.db.execute(
-                        "UPDATE group_keyboards SET status='review',next=?,error=? WHERE chat=?",
-                        (self.store.clock() + 30, type(exc).__name__, group["chat"]),
+                        "UPDATE group_keyboards SET status=?,next=?,error=? WHERE chat=?",
+                        (
+                            "review" if claimed else "pending",
+                            0 if claimed else self.store.clock() + 30,
+                            type(exc).__name__,
+                            group["chat"],
+                        ),
                     )
                 sent_count += 1
                 if sent_count >= 4:
                     break
 
-    async def _is_admin(self, chat, uid):
-        member = await self.runtime.bot.get_chat_member(chat, int(uid))
-        if member.status not in {"creator", "administrator"}:
-            return False
-        try:
-            await self.runtime.tenants.verify_designation(uid, chat, member.status)
-        except Rejected:
-            return False
-        return True
+    async def set_for_chat(
+        self, chat_id, user_id, enabled, *, manual=False, expected=None
+    ):
+        """Save desired state without rewriting the last confirmed receipt.
 
-    async def set_for_chat(self, chat_id, user_id, enabled):
-        """Set a group's keyboard after rechecking Telegram administrator status."""
+        Args:
+            chat_id: Exact registered group.
+            user_id: Verified actor.
+            enabled: Desired keyboard visibility.
+            manual: Administrator verified the client before requesting a new send.
+            expected: Group setting revision from the management button, if present.
+        """
         from .group_authority import GroupAuthority, require
 
         chat_id = str(chat_id)
         if type(enabled) is not bool:
             raise Rejected("无效的键盘设置。")
-        async with GroupAuthority(self.runtime).session(user_id, chat_id):
+        async with GroupAuthority(self.runtime).session(
+            user_id, chat_id, allow_paused=True
+        ) as proof:
             with self.store.tx() as db:
                 require(self.store, user_id, chat_id, db=db)
+                if expected is not None and proof.versions[0] != expected:
+                    raise Rejected("本群设置已变化，请刷新虚拟键盘页。")
+                if (
+                    manual
+                    and not db.execute(
+                        "UPDATE group_keyboards SET status='pending',next=0,error='',signature='' "
+                        "WHERE chat=? AND status IN ('review','blocked')",
+                        (chat_id,),
+                    ).rowcount
+                ):
+                    raise Rejected("没有待核查的键盘操作，请刷新状态。")
                 db.execute(
                     "INSERT INTO group_keyboard_settings(chat,enabled,version,updated) "
                     "VALUES(?,?,1,?) ON CONFLICT(chat) DO UPDATE SET enabled=excluded.enabled,"
                     "version=version+1,updated=excluded.updated",
                     (chat_id, int(enabled), self.store.clock()),
                 )
-                saved_version = db.execute(
-                    "SELECT version FROM group_keyboard_settings WHERE chat=?",
-                    (chat_id,),
-                ).fetchone()[0]
+                db.execute(
+                    "INSERT OR IGNORE INTO group_keyboards(chat) VALUES(?)", (chat_id,)
+                )
                 db.execute(
                     "UPDATE mod_groups SET version=version+1 WHERE chat=?", (chat_id,)
                 )
                 self.store.audit(
                     db,
                     user_id,
-                    "group_keyboard_switch",
+                    "group_keyboard_resync" if manual else "group_keyboard_switch",
                     {"chat": chat_id, "enabled": enabled},
                 )
-        if enabled:
-            try:
-                await self.sync(chat_id)
-                state = self.store.db.execute(
-                    "SELECT status,error FROM group_keyboards WHERE chat=?",
-                    (chat_id,),
-                ).fetchone()
-                if state and state["status"] in {"blocked", "review"}:
-                    raise RuntimeError(state["error"] or "KeyboardDeliveryFailed")
-            except Exception:
-                with self.store.tx() as db:
-                    db.execute(
-                        "UPDATE group_keyboard_settings SET enabled=0,version=version+1,updated=? WHERE chat=? AND version=?",
-                        (self.store.clock(), chat_id, saved_version),
-                    )
-                raise Rejected("群键盘发送失败，请确认机器人有发言权限后重试。")
-            return True
-        await self.runtime.bot.send_message(
-            chat_id=int(chat_id),
-            text="群键盘已关闭，可发送“键盘开启”重新打开。",
-            reply_markup=ReplyKeyboardRemove(),
-            disable_notification=True,
-        )
+        await self.sync(chat_id)
         return True
 
     async def set_enabled(self, update, enabled):
@@ -356,7 +366,20 @@ class GroupKeyboard:
             return await self.set_enabled(update, True)
         if word in {"键盘关闭", "关闭键盘"}:
             return await self.set_enabled(update, False)
-        if word not in QUERIES and word not in OTHER:
+        canonical = QUERIES.get(word) or classify(word, self.runtime.bot.username)
+        if (
+            word not in QUERIES
+            and word not in OTHER
+            and canonical
+            not in {
+                "help",
+                "account",
+                "history",
+                "flow",
+                "profit",
+                "service",
+            }
+        ):
             return False
         chat, uid = str(update.effective_chat.id), str(user.id)
         if not 0 <= self.store.clock() - message.date.timestamp() <= 60:
@@ -366,24 +389,16 @@ class GroupKeyboard:
 
         await refresh(self.runtime, chat)
         _, labels, _ = self.render(chat)
-        if (
-            word in {"帮助", "❓ 帮助", "/help"}
-            or classify(word, self.runtime.bot.username) == "help"
-        ):
+        if canonical == "help" or word == "❓ 帮助":
             return await self.help(update)
-        if classify(word, self.runtime.bot.username) == "account" or word == "👤 我的":
+        if canonical == "account" or word == "👤 我的":
             await self.runtime.group_game.action(update, {"action": "account"})
             return True
-        if word == "💬 客服":
-            word = "客服"
-        if word == "客服":
-            await self.runtime.group_game.render(
-                update,
-                "💬 客服\n"
-                f"请联系本群管理员或私聊 @{self.runtime.bot.username}。\n"
-                "积分、广告、退款和群内业务由本群管理员负责。",
-                fold_sections=True,
-            )
+        if canonical == "service" or word == "💬 客服":
+            await self.runtime.ui.action(update, {"action": "support"})
+            return True
+        if canonical in {"history", "flow", "profit"}:
+            await self.runtime.group_game.text_game.query_points(update, canonical)
             return True
         if word not in labels:
             # Query/help text remains available while the optional keyboard is

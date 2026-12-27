@@ -57,22 +57,32 @@ class RoundResults:
                     (json.dumps(roster, ensure_ascii=False), row["chat"], row["issue"]),
                 )
                 balls = json.loads(row["balls"])
+                total_unpaid = sum(p.get("unpaid", 0) for p in roster)
+                total_payout = sum(p["payout"] for p in roster)
+                award = (
+                    f"应返 {total_payout}（含本金） · 待入账 {total_unpaid}"
+                    if total_unpaid
+                    else f"返还 {total_payout}（含本金）"
+                )
                 header = (
                     f"加拿大28 · 第 {row['issue']} 期结算名单\n"
                     f"开奖：{' + '.join(map(str, balls))} = {sum(balls)}\n"
                     f"参与 {len(roster)} 人 · 投注 {sum(p['stake'] for p in roster)}"
-                    f" · 返还 {sum(p['payout'] for p in roster)}（含本金）\n"
+                    f" · {award}\n"
                 )
                 details = {}
                 for bet in db.execute(
-                    "SELECT b.uid,b.play,b.amount,b.payout,b.status FROM gg_receipts r "
+                    "SELECT b.id,b.uid,b.play,b.amount,b.payout,b.status FROM gg_receipts r "
                     "JOIN bets b ON b.receipt_op=r.op WHERE r.chat=? AND r.issue=? "
                     "ORDER BY r.rowid,b.rowid",
                     (row["chat"], row["issue"]),
                 ):
                     details.setdefault(bet["uid"], []).append(
                         f"  {PLAY_NAMES.get(bet['play'], bet['play'])} {bet['amount']} · "
-                        f"{STATUS_NAMES.get(bet['status'], bet['status'])} · 返还{bet['payout']}"
+                        f"{STATUS_NAMES.get(bet['status'], bet['status'])} · "
+                        + self.store.award_text(
+                            row["chat"], "settle/" + bet["id"], bet["payout"]
+                        )
                     )
                 chunks, lines, size, players = [], [], 0, 0
                 folded_lines, mention_lines = set(), {}
@@ -89,8 +99,14 @@ class RoundResults:
                         name += str(player["uid"])[-4:]
                     if username:
                         name = "@" + username
+                    unpaid = player.get("unpaid", 0)
+                    award = (
+                        f"应返{player['payout']} · 已到账{player['payout'] - unpaid} · 待入账{unpaid}"
+                        if unpaid
+                        else f"返还{player['payout']}"
+                    )
                     summary = (
-                        f"{name} · 投注{player['stake']} · 返还{player['payout']}"
+                        f"{name} · 投注{player['stake']} · {award}"
                         f" · 净变动{player['payout'] - player['stake']:+d}"
                     )
                     mention_lines[id(summary)] = (name, str(player["uid"]), username)

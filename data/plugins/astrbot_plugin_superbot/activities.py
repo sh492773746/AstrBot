@@ -14,11 +14,33 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, Forbidden, RetryAfter
 
 from .command_router import classify, ownership
-from .message_policy import retention
+from .group_authority import VerificationUnavailable
+from .message_policy import register_recall
 from .store import Rejected, encode
 
 TZ = ZoneInfo("Asia/Shanghai")
 LIVE = ("publishing", "active", "review", "finalizing", "delivery_review")
+
+
+def award_rules(config):
+    """Return the activity type and the matching public award rules.
+
+    Args:
+        config: Draft or published rules snapshot.
+
+    Returns:
+        Display title and explanation for the configured award method.
+    """
+    if config.get("selection") == "designated":
+        return (
+            "指定成员发奖",
+            "按预先指定的名次发奖。指定成员须在截止前报名并达到最低发言数，"
+            "截止后核验群成员身份并进行人工审核。资格不符的名次空缺。"
+            "公布前名单仅供管理端核对。",
+        )
+    if config["kind"] == "rank":
+        return "活跃排行奖励", "按有效发言数排名，同次数按先达到者、数字 UID 顺序排列。"
+    return "达标随机抽奖", "达标报名者等概率抽取，候选与候补顺序在截止后固定。"
 
 
 class Activities:
@@ -27,6 +49,7 @@ class Activities:
     def __init__(self, runtime):
         self.runtime, self.store = runtime, runtime.store
         self.last_cleanup = 0
+        self.member_checks_after = 0
         self.store.db.executescript("""
             CREATE TABLE IF NOT EXISTS ga_config(
                 chat TEXT PRIMARY KEY,enabled INTEGER NOT NULL DEFAULT 0,
@@ -60,7 +83,12 @@ class Activities:
                 activity TEXT NOT NULL,uid TEXT NOT NULL,name TEXT NOT NULL,
                 position INTEGER NOT NULL,count INTEGER NOT NULL,reached REAL NOT NULL,
                 review TEXT NOT NULL DEFAULT 'pending',reviewer TEXT NOT NULL DEFAULT '',
-                reason TEXT NOT NULL DEFAULT '',reviewed REAL,
+                reason TEXT NOT NULL DEFAULT '',reviewed REAL,member_check_at REAL,
+                PRIMARY KEY(activity,uid),UNIQUE(activity,position));
+            CREATE TABLE IF NOT EXISTS ga_rank_snapshots(activity TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS ga_public_rank(
+                activity TEXT NOT NULL,uid TEXT NOT NULL,name TEXT NOT NULL,
+                position INTEGER NOT NULL,count INTEGER NOT NULL,
                 PRIMARY KEY(activity,uid),UNIQUE(activity,position));
             CREATE TABLE IF NOT EXISTS ga_results(
                 activity TEXT NOT NULL,place INTEGER NOT NULL,uid TEXT,name TEXT NOT NULL,
@@ -75,10 +103,30 @@ class Activities:
             UPDATE ga_delivery SET status='pending' WHERE status='sending' AND kind='refresh';
             UPDATE ga_delivery SET status='review',error='InterruptedSend'
                 WHERE status='sending';
-            UPDATE ga_activities SET state='delivery_review',error='InterruptedSend'
+            UPDATE ga_activities SET state='delivery_review',version=version+1,error='InterruptedSend'
                 WHERE state IN ('publishing','finalizing') AND id IN (
                     SELECT activity FROM ga_delivery WHERE status='review');
         """)
+        columns = {
+            row["name"]
+            for row in self.store.db.execute("PRAGMA table_info(ga_delivery)")
+        }
+        for column in ("receipt_code", "delivery_actor"):
+            if column not in columns:
+                self.store.db.execute(
+                    f"ALTER TABLE ga_delivery ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+                )
+        if "member_check_at" not in {
+            row["name"]
+            for row in self.store.db.execute("PRAGMA table_info(ga_candidates)")
+        }:
+            self.store.db.execute(
+                "ALTER TABLE ga_candidates ADD COLUMN member_check_at REAL"
+            )
+        self.store.db.execute(
+            "CREATE INDEX IF NOT EXISTS ga_member_check_due ON ga_candidates(member_check_at) "
+            "WHERE member_check_at IS NOT NULL"
+        )
         self.store.db.execute(
             "INSERT OR IGNORE INTO ga_config(chat,started) SELECT chat,0 FROM mod_groups",
         )
@@ -151,6 +199,7 @@ class Activities:
             or chat.type != "supergroup"
         ):
             return
+        self.store.remember_user(user.id, getattr(user, "username", ""))
         if getattr(message, "sender_chat", None) or any(
             getattr(message, key, None)
             for key in (
@@ -294,6 +343,8 @@ class Activities:
         identity = secrets.token_hex(6)
         cfg = {
             "kind": "rank",
+            "selection": "auto",
+            "winners": [],
             "title": "",
             "description": "",
             "start": 0,
@@ -310,6 +361,64 @@ class Activities:
             (identity, str(chat), str(actor), encode(cfg), self.store.clock()),
         )
         return identity
+
+    def save_designated(self, actor, identity, winners, expected):
+        """Store an ordered designated winner list with concurrency checks.
+
+        Args:
+            actor: Verified administrator preparing the draft.
+            identity: Draft activity.
+            winners: Ordered UID/name mappings for prize places.
+            expected: Draft revision from the previous step.
+
+        Raises:
+            Rejected: The list or draft no longer matches the confirmed state.
+        """
+        row = self.row(identity)
+        from .group_authority import versions
+
+        with self.store.tx() as db:
+            self.store.require(actor, "moderation", db, chat=row["chat"])
+            current = self.row(identity)
+            cfg = json.loads(current["config"])
+            if (
+                current["actor"] != str(actor)
+                or current["state"] != "draft"
+                or current["version"] != expected
+                or cfg.get("_epoch") != list(versions(self.store, row["chat"], db))
+                or not 1 <= len(winners) <= len(cfg.get("prizes", []))
+                or len({str(item["uid"]) for item in winners}) != len(winners)
+            ):
+                raise Rejected("活动草稿或指定名单已变化，请重新设置。")
+            for item in winners:
+                uid = str(item["uid"])
+                name = " ".join(str(item["name"]).split())
+                if not uid.isascii() or not uid.isdigit() or not 1 <= len(name) <= 80:
+                    raise Rejected("指定成员信息不完整，请重新填写。")
+                db.execute(
+                    "INSERT INTO user_labels(uid,username) VALUES(?,?) "
+                    "ON CONFLICT(uid) DO UPDATE SET username=excluded.username "
+                    "WHERE excluded.username<>''",
+                    (uid, str(item.get("username", ""))),
+                )
+            cfg["selection"] = "designated"
+            cfg["winners"] = [
+                {
+                    "uid": str(item["uid"]),
+                    "name": " ".join(str(item["name"]).split())[:80],
+                }
+                for item in winners
+            ]
+            db.execute(
+                "UPDATE ga_activities SET config=?,version=version+1 WHERE id=?",
+                (encode(cfg), identity),
+            )
+            self.store.audit(
+                db,
+                actor,
+                "activity_designated",
+                {"id": identity, "winners": cfg["winners"]},
+            )
 
     def save_draft(self, actor, identity, config, expected):
         """Save one wizard step with optimistic concurrency.
@@ -351,6 +460,7 @@ class Activities:
         cfg = json.loads(row["config"])
         if (
             cfg.get("kind") not in {"rank", "random"}
+            or cfg.get("selection", "auto") not in {"auto", "designated"}
             or cfg.get("preset") not in {"standard", "strict"}
             or not isinstance(cfg.get("title"), str)
             or not 1 <= len(cfg["title"].strip()) <= 60
@@ -369,6 +479,24 @@ class Activities:
                         r"https://t\.me/(?:\+[A-Za-z0-9_-]+|[A-Za-z0-9_]{5,32}|joinchat/[A-Za-z0-9_-]+)",
                         cfg["link"],
                     )
+                )
+            )
+            or (
+                cfg.get("selection") == "designated"
+                and (
+                    not isinstance(cfg.get("winners"), list)
+                    or len(cfg["winners"]) != len(cfg.get("prizes", []))
+                    or any(
+                        not isinstance(item, dict)
+                        or not re.fullmatch(
+                            r"[1-9][0-9]{0,19}", str(item.get("uid", ""))
+                        )
+                        or not isinstance(item.get("name"), str)
+                        or not 1 <= len(item["name"]) <= 80
+                        for item in cfg["winners"]
+                    )
+                    or len({str(item["uid"]) for item in cfg["winners"]})
+                    != len(cfg["winners"])
                 )
             )
             or not isinstance(cfg.get("prizes"), list)
@@ -420,22 +548,46 @@ class Activities:
         Args:
             chat: Exact group.
             uid: Candidate.
+
+        Returns:
+            Verified membership response for the requested user.
+
+        Raises:
+            VerificationUnavailable: The requested membership could not be read.
+            Rejected: The response confirms that the user is ineligible.
         """
         try:
             result = await self.runtime.bot.get_chat_member(chat, int(uid))
         except Exception as exc:
-            raise Rejected("暂时无法核实成员身份，请稍后重试。") from exc
+            raise VerificationUnavailable("暂时无法核实成员身份，请稍后重试。") from exc
+        status = getattr(result, "status", None)
+        user = getattr(result, "user", None)
+        is_bot = getattr(user, "is_bot", None)
+        restricted_member = getattr(result, "is_member", None)
         if (
-            result.status not in {"creator", "administrator", "member", "restricted"}
-            or (
-                result.status == "restricted"
-                and not getattr(result, "is_member", False)
-            )
-            or getattr(getattr(result, "user", None), "is_bot", False)
+            str(getattr(user, "id", "")) != str(uid)
+            or type(is_bot) is not bool
+            or status
+            not in {
+                "creator",
+                "administrator",
+                "member",
+                "restricted",
+                "left",
+                "kicked",
+            }
+            or (status == "restricted" and type(restricted_member) is not bool)
+        ):
+            raise VerificationUnavailable("暂时无法核实成员身份，请稍后重试。")
+        if (
+            status in {"left", "kicked"}
+            or (status == "restricted" and not restricted_member)
+            or is_bot
         ):
             raise Rejected("仅仍在本群的真人成员可参与。")
+        return result
 
-    async def enroll(self, identity, uid, name, *, leave=False):
+    async def enroll(self, identity, uid, name, *, leave=False, username=""):
         """Enroll or withdraw before the persisted cutoff.
 
         Args:
@@ -443,17 +595,21 @@ class Activities:
             uid: Real user.
             name: Display label.
             leave: Withdraw rather than join.
+            username: Current public handle used only for exact selectors.
         """
         row = self.row(identity)
+        self.store.remember_user(uid, username)
+
         from .group_authority import versions
 
         before = versions(self.store, row["chat"]), self.config(row["chat"])["version"]
         await self.member(row["chat"], uid)
         with self.store.tx() as db:
             current = self.row(identity)
+            now = self.store.clock()
             if (
                 current["state"] != "active"
-                or not current["starts"] <= self.store.clock() < current["ends"]
+                or not current["starts"] <= now < current["ends"]
             ):
                 raise Rejected("活动未开始或已截止，报名未改变。")
             if not self.config(row["chat"])["enabled"]:
@@ -476,7 +632,7 @@ class Activities:
                     identity,
                     str(uid),
                     " ".join(str(name).split())[:80],
-                    self.store.clock(),
+                    now,
                     int(leave),
                 ),
             )
@@ -496,11 +652,12 @@ class Activities:
                 (identity + ":refresh", identity),
             )
 
-    def counts(self, identity):
+    def counts(self, identity, *, minimum=None):
         """Calculate enrollee counts only within the frozen activity interval.
 
         Args:
             identity: Activity ID.
+            minimum: Optional threshold override for speech progress and eligibility.
 
         Returns:
             Ordered eligible rows.
@@ -512,27 +669,84 @@ class Activities:
             f"SELECT e.uid,e.name,COALESCE(SUM(r.{column}),0) AS count,COALESCE(MAX(r.at),0) AS reached "
             "FROM ga_entries e LEFT JOIN ga_receipts r ON r.chat=? AND r.uid=e.uid "
             f"AND r.at>=? AND r.at<? AND r.revoked=0 AND r.{column}=1 "
-            "WHERE e.activity=? AND e.withdrawn=0 GROUP BY e.uid,e.name "
+            "WHERE e.activity=? AND e.withdrawn=0 AND e.joined<? GROUP BY e.uid,e.name "
             "HAVING count>=? ORDER BY count DESC,reached,CAST(e.uid AS INTEGER)",
-            (row["chat"], row["starts"], row["ends"], identity, cfg["minimum"]),
+            (
+                row["chat"],
+                row["starts"],
+                row["ends"],
+                identity,
+                row["ends"],
+                cfg["minimum"] if minimum is None else minimum,
+            ),
         ).fetchall()
 
-    def freeze(self, identity):
-        """Persist candidate order exactly once, including random backups.
+    async def freeze(self, identity):
+        """Freeze counts and positions before any Telegram membership checks.
 
         Args:
             identity: Due activity ID.
         """
         with self.store.tx() as db:
-            row = self.row(identity)
-            if row["state"] != "active" or row["ends"] > self.store.clock():
+            row, now = self.row(identity), self.store.clock()
+            if row["state"] != "active" or row["ends"] > now:
                 return
-            candidates = list(self.counts(identity))
-            if json.loads(row["config"])["kind"] == "random":
-                secrets.SystemRandom().shuffle(candidates)
-            for position, entry in enumerate(candidates, 1):
-                db.execute(
-                    "INSERT INTO ga_candidates(activity,uid,name,position,count,reached) VALUES(?,?,?,?,?,?)",
+            cfg = json.loads(row["config"])
+            ranked = list(self.counts(identity, minimum=0))
+            db.execute("INSERT INTO ga_rank_snapshots VALUES(?)", (identity,))
+            db.executemany(
+                "INSERT INTO ga_public_rank VALUES(?,?,?,?,?)",
+                [
+                    (identity, r["uid"], r["name"], i, r["count"])
+                    for i, r in enumerate(ranked, 1)
+                ],
+            )
+            if cfg.get("selection") == "designated":
+                counts = {entry["uid"]: entry for entry in ranked}
+                withdrawn = {
+                    entry["uid"]
+                    for entry in db.execute(
+                        "SELECT uid FROM ga_entries WHERE activity=? AND withdrawn=1 AND joined<?",
+                        (identity, row["ends"]),
+                    )
+                }
+                candidates = []
+                for position, winner in enumerate(cfg["winners"], 1):
+                    uid = str(winner["uid"])
+                    entry = counts.get(uid)
+                    count, reached = (
+                        (entry["count"], entry["reached"]) if entry else (0, 0)
+                    )
+                    check_at = None
+                    if uid in withdrawn:
+                        reason = "已退出报名"
+                    elif entry is None:
+                        reason = "截止前未报名"
+                    elif count < cfg["minimum"]:
+                        reason = f"有效发言不足（{count}/{cfg['minimum']}条）"
+                    else:
+                        reason = "等待核验群成员身份"
+                        check_at = now
+                    candidates.append(
+                        (
+                            identity,
+                            uid
+                            if check_at is not None
+                            else f"review:{identity}:{position}",
+                            winner["name"],
+                            position,
+                            count,
+                            reached,
+                            "hold",
+                            reason,
+                            check_at,
+                        )
+                    )
+            else:
+                entries = [r for r in ranked if r["count"] >= cfg["minimum"]]
+                if cfg["kind"] == "random":
+                    secrets.SystemRandom().shuffle(entries)
+                candidates = [
                     (
                         identity,
                         entry["uid"],
@@ -540,8 +754,17 @@ class Activities:
                         position,
                         entry["count"],
                         entry["reached"],
-                    ),
-                )
+                        "pending",
+                        "",
+                        None,
+                    )
+                    for position, entry in enumerate(entries, 1)
+                ]
+            db.executemany(
+                "INSERT INTO ga_candidates(activity,uid,name,position,count,reached,review,reason,member_check_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                candidates,
+            )
             db.execute(
                 "UPDATE ga_activities SET state='review',version=version+1 WHERE id=?",
                 (identity,),
@@ -553,6 +776,73 @@ class Activities:
                 "activity_frozen",
                 {"id": identity, "candidates": len(candidates)},
             )
+
+    async def check_designated_members(self):
+        """Verify a bounded batch, keeping uncertain checks retryable across reloads."""
+        now = self.store.clock()
+        if now < self.member_checks_after:
+            return
+        checks = self.store.db.execute(
+            "SELECT c.*,a.chat FROM ga_candidates c JOIN ga_activities a ON a.id=c.activity "
+            "WHERE c.member_check_at<=? AND c.review='hold' AND a.state='review' "
+            "ORDER BY c.member_check_at,c.activity,c.position LIMIT 4",
+            (now,),
+        ).fetchall()
+        for row in checks:
+            uid, review, reason, check_at = row["uid"], "pending", "", None
+            limited = False
+            try:
+                await self.member(row["chat"], uid)
+            except VerificationUnavailable as exc:
+                delay = 30
+                cause = exc.__cause__
+                if isinstance(cause, RetryAfter):
+                    wait = cause.retry_after
+                    delay = max(
+                        delay,
+                        (wait.total_seconds() if isinstance(wait, timedelta) else wait)
+                        + 1,
+                    )
+                    limited = True
+                review = "hold"
+                reason = "暂时无法核验群成员身份，等待重试"
+                check_at = self.store.clock() + delay
+                if limited:
+                    self.member_checks_after = check_at
+            except Rejected:
+                uid = f"review:{row['activity']}:{row['position']}"
+                review, reason = "hold", "核验时已不是本群真人成员"
+            with self.store.tx() as db:
+                # A manual decision or cancellation may have won while the API was in flight.
+                changed = db.execute(
+                    "UPDATE ga_candidates SET uid=?,review=?,reason=?,member_check_at=? "
+                    "WHERE activity=? AND uid=? AND member_check_at=? AND review='hold' "
+                    "AND EXISTS(SELECT 1 FROM ga_activities WHERE id=? AND state='review')",
+                    (
+                        uid,
+                        review,
+                        reason,
+                        check_at,
+                        row["activity"],
+                        row["uid"],
+                        row["member_check_at"],
+                        row["activity"],
+                    ),
+                ).rowcount
+                if changed and (review != row["review"] or reason != row["reason"]):
+                    db.execute(
+                        "UPDATE ga_activities SET version=version+1 WHERE id=?",
+                        (row["activity"],),
+                    )
+                if limited:
+                    # Persist the shared Telegram backoff for checks already queued.
+                    db.execute(
+                        "UPDATE ga_candidates SET member_check_at=? "
+                        "WHERE review='hold' AND member_check_at<?",
+                        (check_at, check_at),
+                    )
+            if limited:
+                break
 
     async def review(self, actor, identity, target, decision, reason, expected):
         """Review one candidate without reshuffling or changing counts.
@@ -571,6 +861,8 @@ class Activities:
             decision == "reject" and not reason.strip()
         ):
             raise Rejected("拒绝必须填写原因。")
+        if decision != "reject" and not re.fullmatch(r"[1-9][0-9]{0,19}", str(target)):
+            raise Rejected("该名次资格不符，只能确认空缺。")
         if decision == "pass":
             await self.member(row["chat"], target)
         await self.runtime.tenants.verify(actor, row["chat"], allow_paused=True)
@@ -580,7 +872,8 @@ class Activities:
             if current["state"] != "review" or current["version"] != expected:
                 raise Rejected("审核状态已变化，请刷新。")
             changed = db.execute(
-                "UPDATE ga_candidates SET review=?,reviewer=?,reason=?,reviewed=? WHERE activity=? AND uid=?",
+                "UPDATE ga_candidates SET review=?,reviewer=?,reason=?,reviewed=?,member_check_at=NULL "
+                "WHERE activity=? AND uid=? AND (? <> 'hold' OR member_check_at IS NULL)",
                 (
                     decision,
                     str(actor),
@@ -588,10 +881,11 @@ class Activities:
                     self.store.clock(),
                     identity,
                     str(target),
+                    decision,
                 ),
             )
             if not changed.rowcount:
-                raise Rejected("候选人不存在。")
+                raise Rejected("候选人不存在或成员身份核验尚未完成，请刷新。")
             db.execute(
                 "UPDATE ga_activities SET version=version+1 WHERE id=?", (identity,)
             )
@@ -620,19 +914,39 @@ class Activities:
             self.store.require(actor, "moderation", db, chat=row["chat"])
             if row["state"] != "review" or row["version"] != expected:
                 raise Rejected("结果已确认或审核状态已变化，请刷新。")
-            prizes, winners = json.loads(row["config"])["prizes"], []
-            for candidate in db.execute(
-                "SELECT * FROM ga_candidates WHERE activity=? ORDER BY position",
-                (identity,),
-            ):
-                if len(winners) >= len(prizes):
-                    break
-                if candidate["review"] in {"pending", "hold"}:
-                    raise Rejected("前序候选仍待审核，不能跳过后直接确认。")
-                if candidate["review"] == "pass":
-                    winners.append(candidate)
+            cfg = json.loads(row["config"])
+            prizes, winners = cfg["prizes"], []
+            designated = cfg.get("selection") == "designated"
+            candidates = list(
+                db.execute(
+                    "SELECT * FROM ga_candidates WHERE activity=? ORDER BY position",
+                    (identity,),
+                )
+            )
+            if designated:
+                by_position = {
+                    candidate["position"]: candidate for candidate in candidates
+                }
+                if len(by_position) != len(prizes):
+                    raise Rejected("指定名次记录不完整，请核查后再公布。")
+            else:
+                for candidate in candidates:
+                    if len(winners) >= len(prizes):
+                        break
+                    if candidate["review"] in {"pending", "hold"}:
+                        raise Rejected("前序候选仍待审核，不能跳过后直接确认。")
+                    if candidate["review"] == "pass":
+                        winners.append(candidate)
             for place, prize in enumerate(prizes, 1):
-                winner = winners[place - 1] if place <= len(winners) else None
+                if designated:
+                    candidate = by_position.get(place)
+                    if candidate is None:
+                        raise Rejected("指定名次记录不完整，请核查后再公布。")
+                    if candidate["review"] in {"pending", "hold"}:
+                        raise Rejected("还有指定名次待审核，请逐项通过或确认空缺。")
+                    winner = candidate if candidate["review"] == "pass" else None
+                else:
+                    winner = winners[place - 1] if place <= len(winners) else None
                 db.execute(
                     "INSERT INTO ga_results(activity,place,uid,name,prize,at) VALUES(?,?,?,?,?,?)",
                     (
@@ -656,7 +970,18 @@ class Activities:
                 db,
                 actor,
                 "activity_finalize",
-                {"id": identity, "winners": [w["uid"] for w in winners]},
+                {
+                    "id": identity,
+                    "winners": (
+                        [
+                            candidate["uid"]
+                            for candidate in candidates
+                            if candidate["review"] == "pass"
+                        ]
+                        if designated
+                        else [winner["uid"] for winner in winners]
+                    ),
+                },
             )
 
     def fulfil(self, actor, identity, place, state, reason, expected):
@@ -718,13 +1043,27 @@ class Activities:
             self.store.require(actor, "moderation", db, chat=row["chat"])
             if (
                 row["version"] != expected
-                or row["state"] not in {"draft", "active", "review"}
+                or row["state"] not in {"draft", "active", "review", "delivery_review"}
                 or not reason.strip()
             ):
                 raise Rejected("当前状态不能取消，请刷新；发送结果不明时须先核查。")
+            finalized = db.execute(
+                "SELECT 1 FROM ga_results WHERE activity=? LIMIT 1",
+                (identity,),
+            ).fetchone()
             db.execute(
-                "UPDATE ga_activities SET state='cancelled',closed=?,error=?,version=version+1 WHERE id=?",
-                (self.store.clock(), reason[:600], identity),
+                "UPDATE ga_activities SET state=?,closed=?,error=?,version=version+1 WHERE id=?",
+                (
+                    "closed" if finalized else "cancelled",
+                    self.store.clock(),
+                    ("公布未完成，已人工结案：" if finalized else "") + reason[:600],
+                    identity,
+                ),
+            )
+            db.execute(
+                "UPDATE ga_delivery SET status='cancelled' WHERE activity=? AND status='pending' "
+                "AND kind<>'refresh'",
+                (identity,),
             )
             self.refresh_panel(db, identity)
             self.store.audit(
@@ -776,17 +1115,20 @@ class Activities:
             "publishing": "准备发布",
             "active": "报名与统计中",
             "review": "已截止，人工审核中",
-            "closed": "已公布",
+            "closed": "公布未完成，已人工结案"
+            if row["error"].startswith("公布未完成")
+            else "已公布",
             "cancelled": "已取消",
             "delivery_review": "投递待核查",
         }.get(row["state"], row["state"])
+        activity_type, award = award_rules(cfg)
         rules = (
-            f"类型：{'活跃排行奖励' if cfg['kind'] == 'rank' else '达标随机抽奖'}\n"
+            f"类型：{activity_type}\n"
             f"统计：{'标准' if cfg['preset'] == 'standard' else '严格'} · 最少{cfg['minimum']}条\n"
             f"开始：{datetime.fromtimestamp(starts, TZ):%Y-%m-%d %H:%M:%S}\n"
             f"截止：{datetime.fromtimestamp(ends, TZ):%Y-%m-%d %H:%M:%S}（北京时间）\n"
             "点击报名后，计入活动开始以来的有效发言；命令、下注和重复刷屏不计。\n"
-            "同次数按先达到者优先，再按数字UID；随机抽奖不按条数加权。\n"
+            f"{award}\n"
             + (
                 f"主页须挂：{cfg['link']}；管理员按审核时状态核验，不代表开奖时快照。\n"
                 if cfg["profile"]
@@ -825,6 +1167,119 @@ class Activities:
             buttons = InlineKeyboardMarkup([buttons.inline_keyboard[1]])
         return [text], buttons
 
+    def recover_delivery(
+        self, actor, identity, expected, *, code=None, message=None, sent_at=None
+    ):
+        """Reconcile proof or requeue a delivery known not to have sent.
+
+        Args:
+            actor: Live, request-authorized group manager.
+            identity: Exact activity.
+            expected: Activity version held by the action.
+            code: Receipt code read from a native reply to the Bot's message.
+            message: Original Telegram receipt ID accompanying the code.
+            sent_at: Timestamp of the original Telegram message.
+
+        Raises:
+            Rejected: The operation is stale, ambiguous, or unsafe to replay.
+        """
+        with self.store.tx() as db:
+            row = self.row(identity)
+            self.store.require(actor, "moderation", db, chat=row["chat"])
+            if row["state"] != "delivery_review" or row["version"] != expected:
+                raise Rejected("当前活动不在投递核查状态，请刷新。")
+            status = "review" if code else "failed"
+            task = db.execute(
+                "SELECT * FROM ga_delivery WHERE activity=? AND status=? AND kind<>'refresh' "
+                "AND (? IS NULL OR receipt_code=?) ORDER BY rowid LIMIT 1",
+                (identity, status, code, code),
+            ).fetchone()
+            if not task:
+                raise Rejected(
+                    "没有匹配的回执或可安全补发的任务；不重发结果不明的消息。"
+                )
+            cfg = json.loads(row["config"])
+            if (
+                task["kind"] == "panel"
+                and cfg.get("start")
+                and (cfg["start"] + cfg["duration"] <= self.store.clock())
+            ):
+                raise Rejected("报名已过期，请说明原因结案；不会延长原活动。")
+            if code:
+                if type(message) is not int or message <= 0:
+                    raise Rejected("需要原始消息回执。")
+                if task["kind"] == "panel" and not cfg.get("start"):
+                    if sent_at is None or sent_at < row["created"] - 1:
+                        raise Rejected("无法核实原面板时间。")
+                    if sent_at + cfg["duration"] <= self.store.clock():
+                        raise Rejected("报名已过期，请说明原因结案；不会延长原活动。")
+                self._accept_delivery(db, row, task, message, sent_at=sent_at)
+            else:
+                db.execute(
+                    "UPDATE ga_activities SET state=?,version=version+1,error='' WHERE id=?",
+                    (
+                        "publishing" if task["kind"] == "panel" else "finalizing",
+                        identity,
+                    ),
+                )
+                db.execute(
+                    "UPDATE ga_delivery SET status='pending',next=0,error='',delivery_actor=? WHERE id=?",
+                    (actor, task["id"]),
+                )
+            self.store.audit(
+                db,
+                actor,
+                "activity_delivery_reconciled",
+                {"id": identity, "delivery": task["kind"], "original_message": message},
+            )
+
+    def _accept_delivery(self, db, row, task, message, *, sent_at=None):
+        """Apply an automatic or operator-confirmed receipt in its transaction.
+
+        Args:
+            db: Active transaction.
+            row: Current activity record.
+            task: Delivery with a confirmed receipt.
+            message: Original Telegram message ID.
+            sent_at: Original send time when reconciling a recovered receipt.
+        """
+        identity, now = row["id"], self.store.clock()
+        db.execute(
+            "UPDATE ga_delivery SET status='sent',message=?,error='' WHERE id=?",
+            (message, task["id"]),
+        )
+        if task["kind"] == "panel":
+            cfg = json.loads(row["config"])
+            starts = cfg.get("start") or (now if sent_at is None else min(sent_at, now))
+            db.execute(
+                "UPDATE ga_activities SET state='active',starts=?,ends=?,message=?,version=version+1,error='' "
+                "WHERE id=? AND state IN ('publishing','delivery_review')",
+                (starts, starts + cfg["duration"], message, identity),
+            )
+            self.refresh_panel(db, identity)
+        else:
+            waiting = db.execute(
+                "SELECT 1 FROM ga_delivery WHERE activity=? AND "
+                "(kind='result' OR kind LIKE 'page:%') AND status<>'sent' LIMIT 1",
+                (identity,),
+            ).fetchone()
+            db.execute(
+                "UPDATE ga_activities SET state=?,closed=?,version=version+1,error='' WHERE id=?",
+                (
+                    "finalizing" if waiting else "closed",
+                    None if waiting else now,
+                    identity,
+                ),
+            )
+            if not waiting and row["message"]:
+                self.refresh_panel(db, identity)
+                register_recall(
+                    self.runtime, row["chat"], row["message"], "activity_result", db=db
+                )
+            register_recall(
+                self.runtime, row["chat"], message, "activity_result", db=db
+            )
+
     async def deliver(self, task):
         """Send once after recording intent; uncertain sends require review.
 
@@ -834,10 +1289,31 @@ class Activities:
         from .group_authority import GroupAuthority
 
         row = self.row(task["activity"])
+        if task["kind"] == "panel" and row["state"] != "publishing":
+            return
+        if task["kind"] not in {"panel", "refresh"} and row["state"] != "finalizing":
+            return
+        if (
+            task["kind"].startswith("page:")
+            and self.store.db.execute(
+                "SELECT 1 FROM ga_delivery WHERE activity=? AND status<>'sent' AND "
+                "(kind='result' OR (kind LIKE 'page:%' AND CAST(substr(kind,6) AS INTEGER)<?))",
+                (row["id"], int(task["kind"].split(":")[1])),
+            ).fetchone()
+        ):
+            return
         if task["kind"] == "panel":
-            async with GroupAuthority(self.runtime).session(row["actor"], row["chat"]):
+            async with GroupAuthority(self.runtime).session(
+                task["delivery_actor"] or row["actor"], row["chat"]
+            ):
                 if not self.config(row["chat"])["enabled"]:
                     raise Rejected("本群已关闭新活动发布。")
+            cfg = json.loads(row["config"])
+            if (
+                cfg.get("start")
+                and cfg["start"] + cfg["duration"] <= self.store.clock()
+            ):
+                raise Rejected("报名已经过期。")
         pages, markup = self.render(row["id"], final=task["kind"] == "result")
         # Persist each result page separately so retries cannot repeat earlier pages.
         if task["kind"] == "result" and len(pages) > 1:
@@ -852,10 +1328,11 @@ class Activities:
             text, markup = pages[int(task["kind"].split(":")[1])], None
         else:
             text = pages[0]
+        receipt_code = task["receipt_code"] or secrets.token_hex(8)
         with self.store.tx() as db:
             claimed = db.execute(
-                "UPDATE ga_delivery SET status='sending' WHERE id=? AND status='pending'",
-                (task["id"],),
+                "UPDATE ga_delivery SET status='sending',receipt_code=? WHERE id=? AND status='pending'",
+                (receipt_code, task["id"]),
             ).rowcount
         if not claimed:
             return
@@ -905,9 +1382,15 @@ class Activities:
             return
         try:
             sent = await self.runtime.bot.send_message(
-                chat_id=row["chat"], text=text, parse_mode="HTML", reply_markup=markup
+                chat_id=row["chat"],
+                text=f"{text}\n活动投递 {row['id']} · {receipt_code}",
+                parse_mode="HTML",
+                reply_markup=markup,
             )
-            if type(getattr(sent, "message_id", None)) is not int:
+            if (
+                type(getattr(sent, "message_id", None)) is not int
+                or sent.message_id <= 0
+            ):
                 raise RuntimeError("MissingMessageReceipt")
         except RetryAfter as exc:
             delay = exc.retry_after
@@ -928,7 +1411,7 @@ class Activities:
                     (type(exc).__name__, task["id"]),
                 )
                 db.execute(
-                    "UPDATE ga_activities SET state='delivery_review',error=? WHERE id=?",
+                    "UPDATE ga_activities SET state='delivery_review',version=version+1,error=? WHERE id=?",
                     (type(exc).__name__, row["id"]),
                 )
             return
@@ -939,49 +1422,12 @@ class Activities:
                     (type(exc).__name__, task["id"]),
                 )
                 db.execute(
-                    "UPDATE ga_activities SET state='delivery_review',error=? WHERE id=?",
+                    "UPDATE ga_activities SET state='delivery_review',version=version+1,error=? WHERE id=?",
                     (type(exc).__name__, row["id"]),
                 )
             return
         with self.store.tx() as db:
-            now = self.store.clock()
-            db.execute(
-                "UPDATE ga_delivery SET status='sent',message=?,error='' WHERE id=?",
-                (sent.message_id, task["id"]),
-            )
-            if task["kind"] == "panel":
-                cfg = json.loads(row["config"])
-                starts = cfg.get("start") or now
-                db.execute(
-                    "UPDATE ga_activities SET state='active',starts=?,ends=?,message=?,version=version+1 WHERE id=? AND state='publishing'",
-                    (starts, starts + cfg["duration"], sent.message_id, row["id"]),
-                )
-                self.refresh_panel(db, row["id"])
-            else:
-                closed = db.execute(
-                    "UPDATE ga_activities SET state='closed',closed=?,version=version+1 WHERE id=? "
-                    "AND NOT EXISTS(SELECT 1 FROM ga_delivery WHERE activity=? "
-                    "AND (kind='result' OR kind LIKE 'page:%') AND status<>'sent')",
-                    (now, row["id"], row["id"]),
-                ).rowcount
-                if closed and row["message"]:
-                    self.refresh_panel(db, row["id"])
-                    db.execute(
-                        "INSERT OR IGNORE INTO gt_delete(chat,message,source,due) VALUES(?,?,0,?)",
-                        (
-                            row["chat"],
-                            row["message"],
-                            now + retention(self.runtime, "activity_result"),
-                        ),
-                    )
-                db.execute(
-                    "INSERT OR IGNORE INTO gt_delete(chat,message,source,due) VALUES(?,?,0,?)",
-                    (
-                        row["chat"],
-                        sent.message_id,
-                        now + retention(self.runtime, "activity_result"),
-                    ),
-                )
+            self._accept_delivery(db, row, task, sent.message_id)
 
     async def tick(self):
         """Freeze due activities, deliver bounded jobs and clean in batches."""
@@ -989,16 +1435,23 @@ class Activities:
             "SELECT id FROM ga_activities WHERE state='active' AND ends<=? LIMIT 10",
             (self.store.clock(),),
         ).fetchall():
-            self.freeze(row["id"])
+            try:
+                await self.freeze(row["id"])
+            except Exception as exc:
+                self.runtime.report("activities.freeze", exc)
         for task in self.store.db.execute(
-            "SELECT * FROM ga_delivery WHERE status='pending' AND next<=? ORDER BY rowid LIMIT 4",
+            "SELECT d.* FROM ga_delivery d JOIN ga_activities a ON a.id=d.activity "
+            "WHERE d.status='pending' AND d.next<=? AND (d.kind='refresh' OR "
+            "(d.kind='panel' AND a.state='publishing') OR "
+            "(a.state='finalizing' AND (d.kind='result' OR (d.kind LIKE 'page:%' AND NOT EXISTS("
+            "SELECT 1 FROM ga_delivery p WHERE p.activity=d.activity AND p.status<>'sent' AND "
+            "(p.kind='result' OR (p.kind LIKE 'page:%' AND CAST(substr(p.kind,6) AS INTEGER)<CAST(substr(d.kind,6) AS INTEGER))) "
+            "))))) ORDER BY d.rowid LIMIT 4",
             (self.store.clock(),),
         ).fetchall():
             try:
                 await self.deliver(task)
             except Rejected as exc:
-                from .group_authority import VerificationUnavailable
-
                 if isinstance(exc, VerificationUnavailable):
                     self.store.db.execute(
                         "UPDATE ga_delivery SET next=?,error='AuthorityUnavailable' WHERE id=? AND status='pending'",
@@ -1011,9 +1464,10 @@ class Activities:
                         (str(exc)[:200], task["id"]),
                     )
                     db.execute(
-                        "UPDATE ga_activities SET state='delivery_review',error='PermissionChanged' WHERE id=?",
+                        "UPDATE ga_activities SET state='delivery_review',version=version+1,error='PermissionChanged' WHERE id=?",
                         (task["activity"],),
                     )
+        await self.check_designated_members()
         if self.store.clock() - self.last_cleanup >= 60:
             self.last_cleanup = self.store.clock()
             self.cleanup()
@@ -1043,6 +1497,8 @@ class Activities:
                 for table in (
                     "ga_entries",
                     "ga_candidates",
+                    "ga_public_rank",
+                    "ga_rank_snapshots",
                     "ga_results",
                     "ga_delivery",
                 ):

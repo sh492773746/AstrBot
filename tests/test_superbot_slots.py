@@ -52,7 +52,10 @@ def slots(env, monkeypatch):
 
 def create(slots, stake=100):
     table = slots.engine.create("menu", "2", "-1001", 80, stake, "@owner", 1)
-    slots.store.db.execute("UPDATE slots_tables SET message=90 WHERE id=?", (table,))
+    slots.store.db.execute(
+        "UPDATE slots_tables SET message=90,deadline=CASE WHEN deadline=0 THEN ? ELSE deadline END WHERE id=?",
+        (slots.now[0] + 50, table),
+    )
     slots.store.db.execute(
         "UPDATE slots_outbox SET status='sent',message=90 WHERE table_id=? AND seq=0",
         (table,),
@@ -322,7 +325,7 @@ async def test_rate_limit_keeps_pending_and_deadline_refunds(slots):
         slots.store.db.execute("SELECT status FROM slots_outbox").fetchone()[0]
         == "pending"
     )
-    slots.now[0] += 50
+    slots.now[0] += 300
     slots.engine.finish(table)
     await slots.engine.deliver()
     assert slots.runtime.bot.send_message.await_count == 1

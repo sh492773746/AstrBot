@@ -23,8 +23,8 @@ def invitation(runtime):
         else "🎉 **群管理与积分娱乐功能免费使用**\n当前分批开放，由真实群主申请接入。"
     )
     text += (
-        "\n已接入群默认授权AI客服与制图，使用总控统一内容；"
-        "仍受功能开关及服务限额约束。广告投递须先配置广告位。"
+        "\nAI客服需本BOT配置服务限额，未授权时提供静态帮助；"
+        "制图使用本BOT统一模板。广告投递须先配置广告位。"
     )
     username = getattr(runtime.bot, "username", "")
     buttons = []
@@ -277,16 +277,9 @@ class Onboarding:
             with self.store.tx() as db:
                 self.store.put(db, key, state)
                 if kind == "group" and getattr(self.runtime, "group_game", None):
-                    from .message_policy import retention
+                    from .message_policy import register_recall
 
-                    db.execute(
-                        "INSERT OR IGNORE INTO gt_delete(chat,message,source,due) VALUES(?,?,0,?)",
-                        (
-                            str(chat),
-                            message,
-                            self.store.clock() + retention(self.runtime, "help"),
-                        ),
-                    )
+                    register_recall(self.runtime, chat, message, "help", db=db)
             if kind == "private" and isinstance(
                 getattr(self.runtime, "keyboard_versions", None), dict
             ):

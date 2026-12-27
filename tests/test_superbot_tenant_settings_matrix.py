@@ -6,11 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from test_superbot_tenants import merchant  # noqa: F401
+from test_superbot_tenants import as_group, group_call, merchant  # noqa: F401
 
 from data.plugins.astrbot_plugin_superbot.duel import Duel
 from data.plugins.astrbot_plugin_superbot.game import Game
-from data.plugins.astrbot_plugin_superbot.group_authority import GroupAuthority
 from data.plugins.astrbot_plugin_superbot.k3 import K3
 from data.plugins.astrbot_plugin_superbot.mines import Mines
 from data.plugins.astrbot_plugin_superbot.points import DEFAULT
@@ -48,22 +47,44 @@ def configured(merchant):
 @pytest.mark.parametrize(
     "feature", ["group", "ads", "canada", "k3", "duel", "wheel", "slots", "mines"]
 )
-@pytest.mark.asyncio
-async def test_all_local_switches_isolated_and_versioned(configured, feature):
+def test_all_local_switches_isolated_and_versioned(configured, feature):
     runtime, _, _ = configured
     store = runtime.store
     modules = store.get("modules")
     other = dict(binding(store, "-1002"))
     for enabled in (False, True):
         version = binding(store, "-1001")["version"]
-        async with GroupAuthority(runtime).session("10", "-1001", allow_paused=True):
-            runtime.tenants.switch("10", "-1001", feature, enabled, version)
-        async with GroupAuthority(runtime).session("10", "-1001", allow_paused=True):
-            with pytest.raises(Rejected):
-                runtime.tenants.switch("10", "-1001", feature, enabled, version)
+        group_call(
+            runtime,
+            "10",
+            "-1001",
+            runtime.tenants.switch,
+            "-1001",
+            feature,
+            enabled,
+            version,
+        )
         with pytest.raises(Rejected):
-            runtime.tenants.switch(
-                "20", "-1001", feature, enabled, binding(store, "-1001")["version"]
+            group_call(
+                runtime,
+                "10",
+                "-1001",
+                runtime.tenants.switch,
+                "-1001",
+                feature,
+                enabled,
+                version,
+            )
+        with pytest.raises(Rejected):
+            group_call(
+                runtime,
+                "20",
+                "-1001",
+                runtime.tenants.switch,
+                "-1001",
+                feature,
+                enabled,
+                binding(store, "-1001")["version"],
             )
         if feature == "group":
             assert bool(runtime.moderation.row("-1001")["enabled"]) == enabled
@@ -92,48 +113,82 @@ async def test_all_local_switches_isolated_and_versioned(configured, feature):
         ("k3_limits", {"ordinary": 500, "special": 50, "number": 10, "total": 1000}),
     ],
 )
-@pytest.mark.asyncio
-async def test_local_operating_values_and_replay(configured, key, value):
+def test_local_operating_values_and_replay(configured, key, value):
     runtime, _, _ = configured
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.tenants.operating("10", "-1001", key, value, 0)
+    group_call(
+        runtime, "10", "-1001", runtime.tenants.operating, "-1001", key, value, 0
+    )
     assert local_config(runtime.store, "-1001", key, None) == value
     assert local_config(runtime.store, "-1002", key, None) is None
     if key.endswith("_stakes"):
         assert group_stakes(runtime.store, "-1001", key.split("_")[0]) == value
     with pytest.raises(Rejected):
-        async with GroupAuthority(runtime).session("10", "-1001"):
-            runtime.tenants.operating("10", "-1001", key, value, 0)
+        group_call(
+            runtime, "10", "-1001", runtime.tenants.operating, "-1001", key, value, 0
+        )
     with pytest.raises(Rejected):
-        runtime.tenants.operating("20", "-1001", key, value, 1)
+        group_call(
+            runtime, "20", "-1001", runtime.tenants.operating, "-1001", key, value, 1
+        )
 
 
-@pytest.mark.asyncio
-async def test_local_settings_survive_reopen_and_reject_stale_save(configured):
+def test_local_settings_survive_reopen_and_reject_stale_save(configured):
     runtime, _, _ = configured
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.tenants.operating("10", "-1001", "slots_stakes", [100, 300], 0)
+    group_call(
+        runtime,
+        "10",
+        "-1001",
+        runtime.tenants.operating,
+        "-1001",
+        "slots_stakes",
+        [100, 300],
+        0,
+    )
     reopened = Store(runtime.store.path, "1", runtime.store.clock)
     try:
-        reopened_runtime = SimpleNamespace(store=reopened, bot=runtime.bot)
-        service = reopened_runtime.tenants = Tenants(reopened_runtime)
+        restarted = SimpleNamespace(store=reopened, bot=runtime.bot)
+        service = restarted.tenants = Tenants(restarted)
         assert group_stakes(reopened, "-1001", "slots") == [100, 300]
         with pytest.raises(Rejected):
-            async with GroupAuthority(reopened_runtime).session("10", "-1001"):
-                service.operating("10", "-1001", "slots_stakes", [300], 0)
+            group_call(
+                restarted,
+                "10",
+                "-1001",
+                service.operating,
+                "-1001",
+                "slots_stakes",
+                [300],
+                0,
+            )
         with pytest.raises(Rejected):
-            service.operating("20", "-1001", "slots_stakes", [300], 1)
+            group_call(
+                restarted,
+                "20",
+                "-1001",
+                service.operating,
+                "-1001",
+                "slots_stakes",
+                [300],
+                1,
+            )
         assert group_stakes(reopened, "-1001", "slots") == [100, 300]
-        async with GroupAuthority(reopened_runtime).session("10", "-1001"):
-            service.operating("10", "-1001", "slots_stakes", [300], 1)
+        group_call(
+            restarted,
+            "10",
+            "-1001",
+            service.operating,
+            "-1001",
+            "slots_stakes",
+            [300],
+            1,
+        )
         assert group_stakes(reopened, "-1001", "slots") == [300]
         assert local_config(reopened, "-1002", "slots_stakes", None) is None
     finally:
         reopened.close()
 
 
-@pytest.mark.asyncio
-async def test_canada_reader_uses_group_limits_without_changing_odds(configured):
+def test_canada_reader_uses_group_limits_without_changing_odds(configured):
     runtime, _, _ = configured
     original = runtime.game.rooms()
     for room_id, room in original.items():
@@ -142,10 +197,16 @@ async def test_canada_reader_uses_group_limits_without_changing_odds(configured)
             "maximum": room["minimum"],
             "total": room["minimum"],
         }
-        async with GroupAuthority(runtime).session("10", "-1001"):
-            runtime.tenants.operating(
-                "10", "-1001", "canada_limits:" + room_id, value, 0
-            )
+        group_call(
+            runtime,
+            "10",
+            "-1001",
+            runtime.tenants.operating,
+            "-1001",
+            "canada_limits:" + room_id,
+            value,
+            0,
+        )
         current = runtime.game.rooms(chat="-1001")[room_id]
         for field in value:
             assert current[field] == value[field]
@@ -187,8 +248,7 @@ async def test_wheel_owner_save_and_effective_reader(configured, field, value):
         await wheel_action(ui, update, {**payload, "version": 1})
 
 
-@pytest.mark.asyncio
-async def test_reward_values_drive_actual_wallet_and_daily_cap(configured):
+def test_reward_values_drive_actual_wallet_and_daily_cap(configured):
     runtime, clock, _ = configured
     config = {
         **DEFAULT,
@@ -199,8 +259,9 @@ async def test_reward_values_drive_actual_wallet_and_daily_cap(configured):
         "cap": 3,
         "groups": ["-1001"],
     }
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.tenants.settings("10", "-1001", "points", config, 1)
+    group_call(
+        runtime, "10", "-1001", runtime.tenants.settings, "-1001", "points", config, 1
+    )
     runtime.points.checkin("30", "-1001")
     assert runtime.store.balance("30", "-1001") == 13
     runtime.points.chat("30", "-1001", "100", "这是第一条测试发言")
@@ -211,11 +272,30 @@ async def test_reward_values_drive_actual_wallet_and_daily_cap(configured):
     runtime.points.chat("30", "-1001", "102", "这是第三条测试发言")
     assert runtime.store.balance("30", "-1001") == 16
     assert runtime.store.balance("30", "-1002") == 0
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.points.adjust("10", "30", 5, "isolated test", "adjust-test", "-1001")
+    group_call(
+        runtime,
+        "10",
+        "-1001",
+        runtime.points.adjust,
+        "30",
+        5,
+        "isolated test",
+        "adjust-test",
+        "-1001",
+    )
     assert runtime.store.balance("30", "-1001") == 21
     with pytest.raises(Rejected):
-        runtime.points.adjust("20", "30", 5, "foreign owner", "bad", "-1001")
+        group_call(
+            runtime,
+            "20",
+            "-1001",
+            runtime.points.adjust,
+            "30",
+            5,
+            "foreign owner",
+            "bad",
+            "-1001",
+        )
 
 
 @pytest.mark.parametrize(
@@ -229,20 +309,19 @@ async def test_reward_values_drive_actual_wallet_and_daily_cap(configured):
         ("fee", 0),
     ],
 )
-@pytest.mark.asyncio
-async def test_invalid_or_platform_only_settings_rejected(configured, key, value):
+def test_invalid_or_platform_only_settings_rejected(configured, key, value):
     runtime, _, _ = configured
     with pytest.raises(Rejected):
-        async with GroupAuthority(runtime).session("10", "-1001"):
-            runtime.tenants.operating("10", "-1001", key, value, 0)
+        group_call(
+            runtime, "10", "-1001", runtime.tenants.operating, "-1001", key, value, 0
+        )
     assert local_config(runtime.store, "-1001", key, None) is None
 
 
 @pytest.mark.parametrize("kind", ["normal", "pinned"])
 @pytest.mark.parametrize("duration", ["30days", "month"])
 @pytest.mark.parametrize("capacity", [1, 2, 3, 5, 10])
-@pytest.mark.asyncio
-async def test_ad_settings_used_in_order_snapshot(merchant, kind, duration, capacity):
+def test_ad_settings_used_in_order_snapshot(merchant, kind, duration, capacity):
     runtime, _, _ = merchant
     config = {
         "name": "isolated setting",
@@ -252,8 +331,15 @@ async def test_ad_settings_used_in_order_snapshot(merchant, kind, duration, capa
         "slots": capacity,
         "enabled": True,
     }
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.merchant_ads.configure("10", "-1001", "matrix", config)
+    group_call(
+        runtime,
+        "10",
+        "-1001",
+        runtime.merchant_ads.configure,
+        "-1001",
+        "matrix",
+        config,
+    )
     runtime.merchant_ads.submit("30", "matrix", "synthetic", "test", 1, "matrix-order")
     order = runtime.merchant_ads.order("30", "matrix-order")
     snapshot = json.loads(order["package"])
@@ -266,30 +352,58 @@ async def test_ad_settings_used_in_order_snapshot(merchant, kind, duration, capa
             ).fetchone()[0]
             == capacity
         )
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.merchant_ads.configure(
-            "10", "-1001", "matrix", {**config, "price": "23.45", "enabled": False}, 1
-        )
+    group_call(
+        runtime,
+        "10",
+        "-1001",
+        runtime.merchant_ads.configure,
+        "-1001",
+        "matrix",
+        {**config, "price": "23.45", "enabled": False},
+        1,
+    )
     assert (
         runtime.merchant_ads.order("30", "matrix-order")["package"] == order["package"]
     )
     with pytest.raises(Rejected):
         runtime.merchant_ads.submit("30", "matrix", "synthetic", "test", 2, "disabled")
     with pytest.raises(Rejected):
-        runtime.merchant_ads.configure("20", "-1001", "matrix", config, 2)
+        group_call(
+            runtime,
+            "20",
+            "-1001",
+            runtime.merchant_ads.configure,
+            "-1001",
+            "matrix",
+            config,
+            2,
+        )
 
 
-@pytest.mark.asyncio
-async def test_k3_config_changes_actual_limit_and_freezes_existing_round(configured):
+def test_k3_config_changes_actual_limit_and_freezes_existing_round(configured):
     runtime, clock, _ = configured
     store = runtime.store
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.tenants.switch(
-            "10", "-1001", "k3", True, binding(store, "-1001")["version"]
-        )
+    group_call(
+        runtime,
+        "10",
+        "-1001",
+        runtime.tenants.switch,
+        "-1001",
+        "k3",
+        True,
+        binding(store, "-1001")["version"],
+    )
     limits = {"ordinary": 5, "special": 3, "number": 2, "total": 10}
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.tenants.operating("10", "-1001", "k3_limits", limits, 0)
+    group_call(
+        runtime,
+        "10",
+        "-1001",
+        runtime.tenants.operating,
+        "-1001",
+        "k3_limits",
+        limits,
+        0,
+    )
     with store.tx() as db:
         store.credit(db, "matrix-seed", "30", 100, "isolated", chat="-1001")
         db.execute(
@@ -301,14 +415,16 @@ async def test_k3_config_changes_actual_limit_and_freezes_existing_round(configu
     assert store.balance("30", "-1001") == 100
     runtime.k3.place("-1001", "30", 3, [("big", 5)], clock[0])
     assert store.balance("30", "-1001") == 95
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.tenants.operating(
-            "10",
-            "-1001",
-            "k3_limits",
-            {"ordinary": 10, "special": 5, "number": 3, "total": 20},
-            1,
-        )
+    group_call(
+        runtime,
+        "10",
+        "-1001",
+        runtime.tenants.operating,
+        "-1001",
+        "k3_limits",
+        {"ordinary": 10, "special": 5, "number": 3, "total": 20},
+        1,
+    )
     with pytest.raises(Rejected):
         runtime.k3.place("-1001", "30", 4, [("big", 1)], clock[0])
     assert store.balance("30", "-1001") == 95
@@ -323,10 +439,16 @@ async def test_disabled_group_admin_access_does_not_open_game(configured, game):
 
     runtime, _, _ = configured
     store = runtime.store
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.tenants.switch(
-            "10", "-1001", "group", False, binding(store, "-1001")["version"]
-        )
+    await as_group(
+        runtime,
+        "10",
+        "-1001",
+        runtime.tenants.switch,
+        "-1001",
+        "group",
+        False,
+        binding(store, "-1001")["version"],
+    )
     ui = UI(runtime)
     ui.render = AsyncMock()
     event = SimpleNamespace(
@@ -353,8 +475,16 @@ async def test_admin_stakes_match_local_reader(configured, game):
     import importlib
 
     runtime, _, _ = configured
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.tenants.operating("10", "-1001", game + "_stakes", [100, 300], 0)
+    await as_group(
+        runtime,
+        "10",
+        "-1001",
+        runtime.tenants.operating,
+        "-1001",
+        game + "_stakes",
+        [100, 300],
+        0,
+    )
     ui = UI(runtime)
     ui.render = AsyncMock()
     event = SimpleNamespace(
@@ -373,10 +503,16 @@ async def test_admin_stakes_match_local_reader(configured, game):
 @pytest.mark.asyncio
 async def test_wheel_save_while_group_disabled(configured):
     runtime, _, _ = configured
-    async with GroupAuthority(runtime).session("10", "-1001"):
-        runtime.tenants.switch(
-            "10", "-1001", "group", False, binding(runtime.store, "-1001")["version"]
-        )
+    await as_group(
+        runtime,
+        "10",
+        "-1001",
+        runtime.tenants.switch,
+        "-1001",
+        "group",
+        False,
+        binding(runtime.store, "-1001")["version"],
+    )
     ui = UI(runtime)
     ui.render = AsyncMock()
     event = SimpleNamespace(

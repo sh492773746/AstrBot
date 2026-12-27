@@ -6,6 +6,7 @@ import json
 import re
 import secrets
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 
 import httpx
 
@@ -47,6 +48,15 @@ def migrate(store):
             tx TEXT PRIMARY KEY,address TEXT NOT NULL,amount INTEGER NOT NULL,stamp REAL NOT NULL,
             evidence TEXT NOT NULL,status TEXT NOT NULL,invoice TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS merchant_event_address ON merchant_events(address,status,stamp);
+        CREATE TABLE IF NOT EXISTS merchant_scan_entries(
+            address TEXT NOT NULL,entry TEXT NOT NULL,tx TEXT NOT NULL,evidence TEXT NOT NULL,
+            status TEXT NOT NULL,created REAL NOT NULL,next REAL NOT NULL,
+            first_attempt REAL,attempts INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(address,entry));
+        CREATE INDEX IF NOT EXISTS merchant_scan_entries_due
+            ON merchant_scan_entries(status,next,address);
+        CREATE INDEX IF NOT EXISTS merchant_scan_entries_aging
+            ON merchant_scan_entries(address,status,created);
         CREATE TABLE IF NOT EXISTS payment_claims(
             tx TEXT PRIMARY KEY,business TEXT NOT NULL,op TEXT NOT NULL,at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS merchant_test_deliveries(
@@ -66,6 +76,18 @@ def migrate(store):
         store.db.execute(
             "ALTER TABLE merchant_scans ADD COLUMN backfill REAL NOT NULL DEFAULT 0"
         )
+    columns = {
+        r["name"] for r in store.db.execute("PRAGMA table_info(merchant_scan_entries)")
+    }
+    for name, definition in {
+        "receipt_digest": "TEXT NOT NULL DEFAULT ''",
+        "retryable": "INTEGER NOT NULL DEFAULT 0",
+        "version": "INTEGER NOT NULL DEFAULT 1",
+    }.items():
+        if name not in columns:
+            store.db.execute(
+                f"ALTER TABLE merchant_scan_entries ADD COLUMN {name} {definition}"
+            )
 
 
 def authorized(store, order, db=None):
@@ -631,7 +653,16 @@ class MerchantAds:
                 "SELECT * FROM merchant_scans WHERE address=?", (address["address"],)
             ).fetchone()
             now = self.store.clock()
-            if not health or health["error"] or now - health["at"] > 180:
+            if (
+                not health
+                or health["error"]
+                or now - health["at"] > 180
+                or db.execute(
+                    "SELECT 1 FROM merchant_scan_entries WHERE address=? AND status='pending' "
+                    "AND created<=? LIMIT 1",
+                    (address["address"], now - 180),
+                ).fetchone()
+            ):
                 raise Rejected(
                     "本地址到账监控尚未就绪或已落后，暂停新付款单，不代表用户未付款。"
                 )
@@ -1079,38 +1110,183 @@ class MerchantAds:
         )
         response.raise_for_status()
         body = response.json()
-        if body.get("success") is not True or not isinstance(body.get("data"), list):
+        if (
+            not isinstance(body, dict)
+            or body.get("success") is not True
+            or not isinstance(body.get("data"), list)
+            or len(body["data"]) > 50
+        ):
             raise Rejected("Invalid chain index response")
-        for entry in body["data"]:
-            tx = entry.get("transaction_id", "")
-            if self.store.db.execute(
-                "SELECT 1 FROM merchant_events WHERE tx=?", (tx,)
-            ).fetchone():
-                continue
-            receipt = await client.post(
-                "/walletsolidity/gettransactioninfobyid", json={"value": tx}, timeout=10
-            )
-            receipt.raise_for_status()
-            self.ingest(address, entry, receipt.json())
-        fingerprint = body.get("meta", {}).get("fingerprint")
+        meta = body.get("meta", {})
+        if not isinstance(meta, dict):
+            raise Rejected("Invalid chain page metadata")
+        fingerprint = meta.get("fingerprint")
+        if fingerprint is not None and (
+            not isinstance(fingerprint, str) or len(fingerprint) > 2048
+        ):
+            raise Rejected("Invalid chain pagination token")
         if fingerprint and fingerprint == cursor.get("fingerprint"):
             raise Rejected("Chain pagination did not advance")
-        if fingerprint:
-            cursor["fingerprint"] = fingerprint
-            self.store.db.execute(
-                "UPDATE merchant_scans SET cursor=?,checked=?,next=?,error='catching_up' WHERE address=?",
-                (encode(cursor), now, now + 1, address),
-            )
-        else:
-            self.store.db.execute(
-                "UPDATE merchant_scans SET cursor='{}',at=?,checked=?,next=?,error='',backfill=? WHERE address=?",
-                (
-                    cursor["end"] / 1000,
-                    now,
-                    now + 30,
-                    cursor.get("audit", row["backfill"]),
+        with self.store.tx() as db:
+            for entry in body["data"]:
+                tx = entry.get("transaction_id") if isinstance(entry, dict) else None
+                valid = isinstance(tx, str) and re.fullmatch(r"[0-9a-f]{64}", tx)
+                evidence = json.dumps(entry, ensure_ascii=False, sort_keys=True)
+                key = hashlib.sha256(evidence.encode()).hexdigest()
+                db.execute(
+                    "INSERT OR IGNORE INTO merchant_scan_entries"
+                    "(address,entry,tx,evidence,status,created,next,error) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        address,
+                        key,
+                        tx if valid else "",
+                        evidence,
+                        "pending" if valid else "review",
+                        now,
+                        now,
+                        "" if valid else "Invalid transaction index entry",
+                    ),
+                )
+            if fingerprint:
+                cursor["fingerprint"] = fingerprint
+                db.execute(
+                    "UPDATE merchant_scans SET cursor=?,checked=?,next=?,error='catching_up' WHERE address=?",
+                    (encode(cursor), now, now + 1, address),
+                )
+            else:
+                db.execute(
+                    "UPDATE merchant_scans SET cursor='{}',at=?,checked=?,next=?,error='',backfill=? WHERE address=?",
+                    (
+                        cursor["end"] / 1000,
+                        now,
+                        now + 30,
+                        cursor.get("audit", row["backfill"]),
+                        address,
+                    ),
+                )
+
+    async def verify_scan_entry(self, job):
+        """Resolve one indexed transfer independently of its page.
+
+        Args:
+            job: Durable pending index evidence and its retry state.
+        """
+        address, tx = job["address"], job["tx"]
+        now = self.store.clock()
+        first = job["first_attempt"] if job["first_attempt"] is not None else now
+        attempts = job["attempts"]
+        state, error, next_at, digest, retryable = "done", "", 0, "", False
+        seen = self.store.db.execute(
+            "SELECT address,evidence FROM merchant_events WHERE tx=?", (tx,)
+        ).fetchone()
+        claimed = self.store.db.execute(
+            "SELECT 1 FROM payment_claims WHERE tx=?", (tx,)
+        ).fetchone()
+        if seen:
+            try:
+                if seen["address"] != address:
+                    raise Rejected("Conflicting chain evidence")
+                verify_transfer(
+                    json.loads(job["evidence"]),
+                    json.loads(seen["evidence"])["receipt"],
                     address,
-                ),
+                    now,
+                )
+                error = "Already recorded"
+            except (Rejected, AttributeError, KeyError, ValueError, TypeError):
+                state, error = "review", "Index disagrees with recorded transfer"
+        elif claimed:
+            error = "Already claimed by another business"
+        elif attempts >= 5 or now - first >= 300:
+            state, error = "review", job["error"] or "Receipt verification expired"
+            retryable = True
+        else:
+            attempts += 1
+            retry = min(60, 5 * 2**attempts)
+            try:
+                reply = await self.runtime.payments.client.post(
+                    "/walletsolidity/gettransactioninfobyid",
+                    json={"value": tx},
+                    timeout=10,
+                )
+                reply.raise_for_status()
+                receipt = reply.json()
+                digest = hashlib.sha256(encode(receipt).encode()).hexdigest()
+                if (
+                    not isinstance(receipt, dict)
+                    or not receipt.get("id")
+                    or not receipt.get("blockNumber")
+                ):
+                    state, error = "pending", "Confirmed receipt not yet available"
+                else:
+                    self.ingest(address, json.loads(job["evidence"]), receipt)
+            except Rejected as exc:
+                state, error = "review", str(exc)
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                state = (
+                    "pending" if code in {408, 425, 429} or code >= 500 else "review"
+                )
+                error = f"Receipt HTTP {code}"
+                if code == 429:
+                    retry = max(retry, _server_delay(exc, now))
+            except (httpx.RequestError, TimeoutError):
+                state, error = "pending", "Receipt request failed"
+            except (ValueError, TypeError, AttributeError, KeyError):
+                state, error = "review", "Malformed index or receipt"
+            if state == "pending":
+                retryable = True
+                next_at = self.store.clock() + retry
+                if attempts >= 5 or next_at >= first + 300:
+                    state = "review"
+        self.store.db.execute(
+            "UPDATE merchant_scan_entries SET status=?,first_attempt=?,attempts=?,next=?,error=?,"
+            "receipt_digest=?,retryable=?,version=version+1 "
+            "WHERE address=? AND entry=? AND status='pending' AND version=?",
+            (
+                state,
+                first,
+                attempts,
+                next_at,
+                error,
+                digest,
+                int(retryable),
+                address,
+                job["entry"],
+                job["version"],
+            ),
+        )
+
+    def scan_reviews(self, actor, chat):
+        """Return recent unresolved verification records for this group's addresses."""
+        self.store.require(actor, "ads", chat=chat)
+        return self.store.db.execute(
+            "SELECT e.entry,e.tx,e.address,e.error,e.attempts,e.retryable,e.version FROM merchant_scan_entries e "
+            "WHERE e.status='review' AND EXISTS (SELECT 1 FROM merchant_addresses a "
+            "JOIN tenant_groups g ON g.chat=a.chat AND g.tenant=a.tenant "
+            "WHERE a.chat=? AND a.address=e.address) ORDER BY e.created DESC LIMIT 10",
+            (str(chat),),
+        ).fetchall()
+
+    def retry_scan_review(self, actor, chat, address, entry, version):
+        """Requeue retryable reads without overriding a confirmed receipt or claiming funds."""
+        with self.store.tx() as db:
+            self.store.require(actor, "ads", db, chat=chat)
+            did = db.execute(
+                "UPDATE merchant_scan_entries SET status='pending',first_attempt=NULL,"
+                "attempts=0,next=MAX(next,?),error='',version=version+1 "
+                "WHERE (address,entry)=(?,?) AND version=? AND status='review' AND retryable=1 AND tx<>'' "
+                "AND EXISTS(SELECT 1 FROM merchant_addresses a JOIN tenant_groups g "
+                "ON g.chat=a.chat AND g.tenant=a.tenant WHERE a.chat=? AND a.address=?)",
+                (self.store.clock(), address, entry, version, str(chat), address),
+            ).rowcount
+            if not did:
+                raise Rejected("此回执不属于本群、状态已变化，或不能安全重试。")
+            self.store.audit(
+                db,
+                actor,
+                "merchant_receipt_requeued",
+                {"chat": str(chat), "entry": entry},
             )
 
     async def tick(self):
@@ -1133,20 +1309,7 @@ class MerchantAds:
                     delay = 30
                     if isinstance(result, httpx.HTTPStatusError):
                         if result.response.status_code == 429:
-                            try:
-                                delay = max(
-                                    1,
-                                    min(
-                                        86400,
-                                        float(
-                                            result.response.headers.get(
-                                                "Retry-After", "30"
-                                            )
-                                        ),
-                                    ),
-                                )
-                            except ValueError:
-                                delay = 30
+                            delay = _server_delay(result, now)
                         elif result.response.status_code == 400:
                             self.store.db.execute(
                                 "UPDATE merchant_scans SET cursor='{}' WHERE address=?",
@@ -1156,6 +1319,24 @@ class MerchantAds:
                         "UPDATE merchant_scans SET checked=?,next=?,error=? WHERE address=?",
                         (now, now + delay, type(result).__name__, row[0]),
                     )
+            receipts = self.store.db.execute(
+                "SELECT * FROM (SELECT e.*,row_number() OVER (PARTITION BY address "
+                "ORDER BY next,created,entry) AS position FROM merchant_scan_entries e "
+                "WHERE status='pending' AND next<=?) ORDER BY position,next,created,address,entry LIMIT 4",
+                (self.store.clock(),),
+            ).fetchall()
+            outcomes = await asyncio.gather(
+                *(self.verify_scan_entry(row) for row in receipts),
+                return_exceptions=True,
+            )
+            for outcome in outcomes:
+                if isinstance(outcome, Exception):
+                    self.runtime.report("merchant_receipt", outcome)
+            self.store.db.execute(
+                "DELETE FROM merchant_scan_entries WHERE rowid IN (SELECT rowid FROM merchant_scan_entries "
+                "WHERE status='done' AND created<? LIMIT 100)",
+                (now - LATE_WINDOW,),
+            )
 
     async def loop(self):
         while True:
@@ -1164,3 +1345,23 @@ class MerchantAds:
             except Exception as exc:
                 self.runtime.report("merchant_payments", exc)
             await asyncio.sleep(5)
+
+
+def _server_delay(exc, now):
+    """Interpret the numeric or HTTP-date Retry-After value.
+
+    Args:
+        exc: Chain client error carrying response headers.
+        now: Current Unix timestamp.
+
+    Returns:
+        Required delay in seconds.
+    """
+    value = exc.response.headers.get("Retry-After", "30")
+    try:
+        return max(1, int(value))
+    except ValueError:
+        try:
+            return max(1, parsedate_to_datetime(value).timestamp() - now)
+        except (ValueError, TypeError, OverflowError):
+            return 30

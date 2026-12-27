@@ -21,7 +21,14 @@ from telegram import (
     MenuButtonCommands,
     Update,
 )
-from telegram.error import ChatMigrated, RetryAfter, TimedOut
+from telegram.error import (
+    BadRequest,
+    ChatMigrated,
+    Forbidden,
+    RetryAfter,
+    TelegramError,
+    TimedOut,
+)
 from telegram.ext import ApplicationHandlerStop, TypeHandler
 
 from astrbot.api import AstrBotConfig
@@ -82,6 +89,8 @@ class Main(Star):
         self.instance_lock = None
         self.keyboard_versions = {}
         self.chat_sessions = {}
+        self.authority_events_ready = False
+        self.authority_checkpoint = 0
         self.command_menu_application = None
         self.group_command_versions = {}
         self.group_command_checked = {}
@@ -311,7 +320,7 @@ class Main(Star):
             try:
                 draws = await self.keno.fetch()
                 fetched = time.monotonic()
-                self.game.ingest(draws)
+                self.game.ingest(draws, settle_now=False)
                 self.failure.pop("keno", None)
             except Exception as exc:
                 fetched = time.monotonic()
@@ -470,9 +479,12 @@ class Main(Star):
             draws = await self.keno.fetch(offset=max(0, latest - job["issue"] - 49))
             if not any(draw["issue"] == job["issue"] for draw in draws):
                 raise Rejected("历史页面未包含缺失期次")
-            self.game.ingest(draws, historical=True)
+            self.game.ingest(draws, historical=True, settle_now=False)
             self.store.db.execute(
-                "UPDATE game_backfill SET status='review',error='ConflictingEvidence' WHERE issue=? AND status='running'",
+                "UPDATE game_backfill SET "
+                "(status,error)=(SELECT CASE conflict WHEN 0 THEN 'complete' ELSE 'review' END,"
+                "CASE conflict WHEN 0 THEN '' ELSE 'ConflictingEvidence' END FROM draws "
+                "WHERE issue=game_backfill.issue) WHERE issue=? AND status='running'",
                 (job["issue"],),
             )
         except BaseException as exc:
@@ -519,8 +531,33 @@ class Main(Star):
                         )
                     if self.platform:
                         self.platform.unregister_application_hook(HOOK)
+                    self.authority_events_ready = False
                     platform.register_application_hook(HOOK, self.attach)
                     self.platform = platform
+                    self.authority_checkpoint = 0
+                polling = (
+                    self.application
+                    and self.application.running
+                    and getattr(
+                        getattr(self.application, "updater", None), "running", False
+                    )
+                )
+                if not polling:
+                    self.authority_events_ready = False
+                    self.authority_checkpoint = 0
+                else:
+                    subscribed = "chat_member" in (
+                        getattr(self.platform, "allowed_updates", ()) or ()
+                    )
+                    if not subscribed and (
+                        self.authority_events_ready
+                        or time.monotonic() >= self.authority_checkpoint
+                    ):
+                        self.tenants.designation_continuity(False)
+                        self.authority_checkpoint = time.monotonic() + 60
+                    elif subscribed and not self.authority_events_ready:
+                        self.authority_checkpoint = 0
+                    self.authority_events_ready = subscribed
                 if (
                     self.application
                     and self.application.running
@@ -551,6 +588,7 @@ class Main(Star):
                     self.command_menu_application = self.application
                     self.group_command_versions.clear()
                     self.group_command_checked.clear()
+                    self.group_command_retry.clear()
                     self.group_command_check = 0
                 if (
                     self.application
@@ -575,17 +613,22 @@ class Main(Star):
 
         async def sync_one(group):
             chat = group["chat"]
+            enabled = bool(group["enabled"])
             now = time.monotonic()
-            if self.group_command_retry.get(chat, 0) > now:
+            retry_at, retry_for = self.group_command_retry.get(chat, (0, None))
+            if retry_at > now and (retry_for is None or retry_for == enabled):
                 return
-            if self.group_command_checked.get(chat, 0) > now - 300:
+            if (
+                self.group_command_checked.get((chat, enabled), float("-inf"))
+                > now - 300
+            ):
                 return
             async with limit:
-                await refresh(self, chat)
-                available = snapshot(self, chat)
                 # Keep slash commands concise; legacy handlers remain compatible.
                 commands = []
-                if group["enabled"]:
+                if enabled:
+                    await refresh(self, chat)
+                    available = snapshot(self, chat)
                     commands.extend(
                         (
                             BotCommand("help", "本群使用帮助"),
@@ -627,28 +670,63 @@ class Main(Star):
                 signature = tuple(
                     (command.command, command.description) for command in commands
                 )
-                if self.group_command_versions.get(chat) == signature:
-                    self.group_command_checked[chat] = time.monotonic()
-                    return
                 try:
-                    for language in ("", "zh", "en"):
-                        for scope in (
-                            BotCommandScopeChat(int(chat)),
-                            BotCommandScopeChatAdministrators(int(chat)),
-                        ):
-                            await self.bot.set_my_commands(
-                                commands, scope=scope, language_code=language
-                            )
+                    if self.group_command_versions.get(chat) != signature:
+                        # A partially applied change must be reconciled even if
+                        # the stored group switches back to its previous setting.
+                        self.group_command_versions.pop(chat, None)
+                        self.group_command_checked.pop((chat, not enabled), None)
+                        for language in ("", "zh", "en"):
+                            for scope in (
+                                BotCommandScopeChat(int(chat)),
+                                BotCommandScopeChatAdministrators(int(chat)),
+                            ):
+                                current = await self.bot.get_my_commands(
+                                    scope=scope, language_code=language
+                                )
+                                if (
+                                    tuple(
+                                        (cmd.command, cmd.description)
+                                        for cmd in current
+                                    )
+                                    != signature
+                                ):
+                                    await self.bot.set_my_commands(
+                                        commands, scope=scope, language_code=language
+                                    )
                     self.group_command_versions[chat] = signature
-                    self.group_command_checked[chat] = time.monotonic()
-                except ChatMigrated:
-                    self.group_command_versions[chat] = signature
-                    self.group_command_checked[chat] = time.monotonic()
+                    self.group_command_checked[chat, enabled] = time.monotonic()
+                    self.group_command_retry.pop(chat, None)
                 except RetryAfter as exc:
                     delay = exc.retry_after
                     if hasattr(delay, "total_seconds"):
                         delay = delay.total_seconds()
-                    self.group_command_retry[chat] = time.monotonic() + float(delay) + 1
+                    self.group_command_retry[chat] = (
+                        time.monotonic() + float(delay) + 1,
+                        None,
+                    )
+                except (ChatMigrated, BadRequest, Forbidden) as exc:
+                    reason = (
+                        str(exc)
+                        .casefold()
+                        .removeprefix("bad request: ")
+                        .removeprefix("forbidden: ")
+                    )
+                    unavailable = isinstance(exc, ChatMigrated) or reason in {
+                        "chat not found",
+                        "group chat was upgraded to a supergroup chat",
+                        "bot is not a member of the supergroup chat",
+                        "bot is not a member of the group chat",
+                        "bot was kicked from the supergroup chat",
+                        "bot was kicked from the group chat",
+                    }
+                    retired = unavailable and not enabled
+                    self.group_command_retry[chat] = (
+                        time.monotonic() + (3600 if retired else 300),
+                        enabled,
+                    )
+                    if not retired:
+                        self.report("group_commands", exc)
                 except Exception as exc:
                     self.report("group_commands", exc)
 
@@ -716,6 +794,7 @@ class Main(Star):
                     await self.ads.tick(self.bot)
                 elif module.key == "game":
                     self.game.settle()
+                    self.store.post_due_awards()
                     self.game.tick_chases()
                 elif module.key == "moderation":
                     await self.moderation.tick()
@@ -805,6 +884,18 @@ class Main(Star):
         finished = asyncio.get_running_loop().create_future()
         self.active_updates.add(finished)
         try:
+            # A running updater does not establish that Telegram delivered updates.
+            if (
+                getattr(self, "authority_events_ready", False)
+                and time.monotonic() >= self.authority_checkpoint
+            ):
+                try:
+                    self.tenants.designation_continuity(True)
+                except Exception as exc:
+                    self.authority_events_ready = False
+                    self.report("authority_checkpoint", exc)
+                else:
+                    self.authority_checkpoint = time.monotonic() + 60
             return await self.receive_update(update, context)
         finally:
             clear_proof()
@@ -821,6 +912,28 @@ class Main(Star):
         """
         chat = update.effective_chat
         membership_update = getattr(update, "my_chat_member", None)
+        member_change = getattr(update, "chat_member", None)
+        if member_change and chat and chat.type == "supergroup" and self.store:
+            old, new = member_change.old_chat_member, member_change.new_chat_member
+            if old.status != new.status and (
+                old.status in {"administrator", "creator"} or new.status == "creator"
+            ):
+                uid = str(new.user.id)
+                at = member_change.date.timestamp()
+                self.tenants.invalidate_designations(
+                    chat.id,
+                    "owner_changed"
+                    if "creator" in {old.status, new.status}
+                    else "member_role_changed",
+                    owner=uid if old.status == "creator" else None,
+                    except_owner=uid if new.status == "creator" else None,
+                    target=uid
+                    if old.status == "administrator" and new.status != "creator"
+                    else None,
+                    until=at + 1,
+                    event=(uid, at, update.update_id),
+                )
+            return
         if (
             self.store
             and chat
@@ -850,7 +963,18 @@ class Main(Star):
             return
         if self.store and chat and chat.type in {"group", "supergroup"}:
             membership = getattr(update, "my_chat_member", None)
+            old_status = None
             if membership:
+                stamp = getattr(membership, "date", None)
+                identity = getattr(update, "update_id", None)
+                if stamp is not None and type(identity) is int:
+                    if not self.store.db.execute(
+                        "INSERT INTO group_bot_membership(chat,at,update_id) VALUES(?,?,?) "
+                        "ON CONFLICT(chat) DO UPDATE SET at=excluded.at,update_id=excluded.update_id "
+                        "WHERE (excluded.at,excluded.update_id)>(at,update_id)",
+                        (str(chat.id), stamp.timestamp(), identity),
+                    ).rowcount:
+                        return
                 old_status = getattr(
                     getattr(membership, "old_chat_member", None), "status", None
                 )
@@ -866,60 +990,61 @@ class Main(Star):
                     new_status,
                     actor,
                 )
-                if new_status in {"administrator", "creator"} and (
-                    old_status not in {"administrator", "creator"}
-                    or not self.store.db.execute(
-                        "SELECT 1 FROM mod_groups WHERE chat=?", (str(chat.id),)
-                    ).fetchone()
-                ):
-                    if old_status in {"left", "kicked"} and getattr(
-                        self, "semantic_review", None
-                    ):
-                        self.semantic_review.retire(str(chat.id))
-                    # Becoming an administrator is the explicit group consent
-                    # signal.  No private bind token is required for normal use.
-                    from .tenants import binding
-
-                    if not binding(self.store, str(chat.id)):
-                        administrators = await self.bot.get_chat_administrators(chat.id)
-                        creator = next(
-                            (
-                                m.user.id
-                                for m in administrators
-                                if m.status == "creator"
-                            ),
-                            None,
-                        )
-                        if creator is None:
-                            raise Rejected("无法核验真实群主，暂不登记经营归属。")
-                        actor = creator
-                    self.store.register_group(
-                        chat.id,
-                        chat.title or str(chat.id),
-                        actor,
-                        fresh=old_status in {"left", "kicked"},
-                    )
-                    if getattr(self, "activities", None):
-                        self.activities.register(chat.id)
-                elif new_status in {"member"}:
+                if new_status in {"administrator", "creator", "member"}:
+                    self.store.discover_group(chat.id, chat.title)
+                if new_status == "member":
                     if getattr(self, "semantic_review", None):
                         self.semantic_review.pause(str(chat.id), "bot_not_admin")
-                    self.store.db.execute(
-                        "INSERT INTO mod_groups(chat,title,enabled) VALUES(?,?,0) "
-                        "ON CONFLICT(chat) DO UPDATE SET title=excluded.title",
-                        (str(chat.id), chat.title or str(chat.id)),
-                    )
                 if new_status in {"left", "kicked"}:
                     if getattr(self, "semantic_review", None):
                         self.semantic_review.pause(str(chat.id), "bot_left")
                         self.semantic_review.retire(str(chat.id))
                     self.store.suspend_group(chat.id)
+                    self.tenants.invalidate_designations(chat.id, "bot_left")
             elif getattr(update, "message", None):
-                self.store.db.execute(
-                    "INSERT INTO mod_groups(chat,title,enabled) VALUES(?,?,0) "
-                    "ON CONFLICT(chat) DO UPDATE SET title=excluded.title",
-                    (str(chat.id), chat.title or str(chat.id)),
-                )
+                self.store.discover_group(chat.id, chat.title)
+            if (
+                chat.type == "supergroup"
+                and (not membership or new_status in {"administrator", "creator"})
+                and self.store.db.execute(
+                    "SELECT 1 FROM group_discoveries WHERE chat=?", (str(chat.id),)
+                ).fetchone()
+            ):
+                from .availability import refresh
+                from .group_authority import versions
+
+                try:
+                    observed = versions(self.store, chat.id)
+                    membership_cursor = self.store.db.execute(
+                        "SELECT at,update_id FROM group_bot_membership WHERE chat=?",
+                        (str(chat.id),),
+                    ).fetchone()
+                    permissions = await refresh(self, chat.id)
+                    if permissions["ready"]:
+                        admins = await self.bot.get_chat_administrators(chat.id)
+                        creator = next(
+                            (m.user.id for m in admins if m.status == "creator"), None
+                        )
+                        if (
+                            creator
+                            and versions(self.store, chat.id) == observed
+                            and membership_cursor
+                            == self.store.db.execute(
+                                "SELECT at,update_id FROM group_bot_membership WHERE chat=?",
+                                (str(chat.id),),
+                            ).fetchone()
+                            and self.store.db.execute(
+                                "SELECT 1 FROM group_discoveries WHERE chat=?",
+                                (str(chat.id),),
+                            ).fetchone()
+                        ):
+                            self.store.register_group(
+                                chat.id, chat.title, creator, activate_discovery=True
+                            )
+                            if getattr(self, "activities", None):
+                                self.activities.register(chat.id)
+                except (ConnectionError, TimeoutError, TelegramError) as exc:
+                    self.report("group_discovery", exc)
             if membership_update:
                 from .permission_notice import notify
 
@@ -1345,7 +1470,7 @@ class Main(Star):
             if avatar_handled:
                 self.chat_sessions.pop(chat_key, None)
                 raise ApplicationHandlerStop
-        if text in {"客服", "💬 客服"}:
+        if private and (text in {"客服", "💬 客服"} or command == "/service"):
             self.chat_sessions.pop(chat_key, None)
             await self.ui.action(update, {"action": "support"})
             raise ApplicationHandlerStop
@@ -1647,9 +1772,18 @@ class Main(Star):
                 event.stop_event()
                 return
         uid = str(event.get_sender_id())
-        if getattr(self, "tenants", None) and not self.tenants.resource_allowed(
-            uid, event.get_group_id() or None, "chat"
+        if (
+            not event.is_private_chat()
+            or not isinstance(raw, Update)
+            or raw.message is None
+            or message.from_user is None
+            or str(message.from_user.id) != uid
+            or message.chat.type != "private"
         ):
+            event.stop_event()
+            return
+        group = self.tenants.resource_context(uid, "chat")
+        if not group or not self.tenants.resource_allowed(uid, group, "chat"):
             event.stop_event()
             return
         key = (str(event.get_group_id() or uid), uid)
@@ -1662,15 +1796,32 @@ class Main(Star):
         if not session or session[0] <= time.monotonic() or session[1] != role:
             event.stop_event()
             return
+        op = f"support:{self.bot.id}:{message.chat_id}:{uid}:{message.message_id}"
+        try:
+            await self.tenants.reserve_chat(uid, group, op)
+        except Rejected:
+            event.stop_event()
+            return
+        if (
+            self.chat_sessions.get(key) != session
+            or self.tenants.resource_context(uid, "chat") != group
+        ):
+            event.stop_event()
+            return
         # Keep model context inside this opt-in window and authorization epoch.
         if session[2]:
             manager = self.context.conversation_manager
             cid = await manager.new_conversation(
                 event.unified_msg_origin, title="大海客服"
             )
-            req.conversation = await manager.get_conversation(
-                event.unified_msg_origin, cid
-            )
+            conversation = await manager.get_conversation(event.unified_msg_origin, cid)
+            if (
+                self.chat_sessions.get(key) != session
+                or self.tenants.resource_context(uid, "chat") != group
+            ):
+                event.stop_event()
+                return
+            req.conversation = conversation
             req.contexts = []
             self.chat_sessions[key] = (session[0], role, False)
         private_admin = event.is_private_chat() and bool(role)

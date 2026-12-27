@@ -85,20 +85,13 @@ async def action(ui, update, data):
             return await ui.render(
                 update, "AI咨询仅在私聊使用，请私聊打开「客服」并选择对应群。", []
             )
-        if owner and owner["tenant"] != "platform":
-            await runtime.tenants.select_resource(uid, chat, "chat")
         if not runtime.tenants.resource_allowed(uid, chat, "chat"):
             return await ui.render(
                 update,
                 "本群AI客服已关闭、暂停或达到总控显式限额；未调用模型。请使用静态帮助或联系管理员。",
                 back,
             )
-        if not owner or owner["tenant"] == "platform":
-            store.db.execute(
-                "INSERT INTO tenant_service_contexts(uid,resource,chat,expires) VALUES(?,'chat',?,?) "
-                "ON CONFLICT(uid,resource) DO UPDATE SET chat=excluded.chat,expires=excluded.expires",
-                (uid, chat, store.clock() + 1800),
-            )
+        await runtime.tenants.select_resource(uid, chat, "chat")
         return await ui.render(
             update,
             "已选择本群AI客服，默认使用总控统一模型和知识，不支持群级定制。请发送 /chat 开始AI咨询。",

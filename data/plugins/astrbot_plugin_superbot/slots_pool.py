@@ -27,7 +27,11 @@ def finish(engine, identity, cancel=False):
         if not table or table["status"] not in {"open", "locked"}:
             return
         if table["status"] == "open":
-            if not cancel and store.clock() < table["deadline"]:
+            if not cancel and (
+                not table["message"]
+                or not table["deadline"]
+                or store.clock() < table["deadline"]
+            ):
                 return
             people = db.execute(
                 "SELECT * FROM slots_players WHERE table_id=? AND status='active' ORDER BY ordinal",
@@ -127,7 +131,7 @@ def finish(engine, identity, cancel=False):
                 payout = pool - fee if p["uid"] == snapshot["winner"] else 0
             if payout:
                 kind = "refund" if refund else "payout"
-                store.credit(
+                store.credit_award(
                     db,
                     f"slots:{identity}:{p['uid']}:{kind}",
                     p["uid"],
@@ -206,8 +210,12 @@ def render(engine, table, summary=False):
     if table["status"] == "open":
         left = max(0, int(table["deadline"] - engine.store.clock()))
         text += (
-            f"⏳ 报名剩余 <b>{left}秒</b>\n"
-            "每人自选投入，胜率不加权。\n"
+            (
+                f"⏳ 报名剩余 <b>{left}秒</b>\n"
+                if table["deadline"]
+                else "⏳ 面板送达后开始50秒报名。\n"
+            )
+            + "每人自选投入，胜率不加权。\n"
             "多人：唯一胜者获总池90%，抽水10%；最高同牌型免费加赛，最多追加5轮仍平局全退。\n"
             "单人：散牌0倍／对子1倍／三连6.2倍，不额外抽水。\n"
         )
@@ -241,13 +249,13 @@ def render(engine, table, summary=False):
     elif table["status"] == "locked":
         text += "🔒 报名已锁定，结果已保存，正在派发。\n"
     elif table["status"] == "cancelled":
-        text += "↩️ <b>原投入已全额退还，不抽水。</b>\n" + escape(table["error"]) + "\n"
+        text += "↩️ <b>按原投入全额退款，不抽水。</b>\n" + escape(table["error"]) + "\n"
     else:
         text += f"🏁 <b>已结算 · {'单人模式' if snapshot['mode'] == 'solo' else '多人奖池'}</b>\n"
         winner = next((p for p in people if p["uid"] == snapshot["winner"]), None)
         if winner and snapshot["mode"] == "pool":
             text += f'🏆 <a href="tg://user?id={winner["uid"]}">{escape(winner["label"][:24])}</a> 独得 <b>{winner["payout"]}积分</b>\n'
-        text += f"抽水 {table['fee']} · 总返还 {sum(p['payout'] for p in people)}积分\n"
+        text += f"抽水 {table['fee']} · 总应返 {sum(p['payout'] for p in people)}积分\n"
     outcomes = engine.store.db.execute(
         "SELECT * FROM slots_v3_rounds WHERE table_id=? ORDER BY round,seq", (identity,)
     ).fetchall()
@@ -278,7 +286,11 @@ def render(engine, table, summary=False):
         previous = score
         text += f'<blockquote expandable>{"第" + str(place) + "名 · " if outcomes else ""}<a href="tg://user?id={p["uid"]}">{escape(p["label"][:24])}</a> · 投入{p["stake"]}'
         if table["status"] in {"settled", "cancelled"}:
-            text += f" · 返还{p['payout']} · 净增减{p['payout'] - p['stake']:+d}"
+            kind = "refund" if table["status"] == "cancelled" else "payout"
+            award = engine.store.award_text(
+                table["chat"], f"slots:{identity}:{p['uid']}:{kind}", p["payout"]
+            )
+            text += f" · {award} · 净增减{p['payout'] - p['stake']:+d}"
         for r in history.get(p["uid"], []):
             result = json.loads(r["result"])
             text += (

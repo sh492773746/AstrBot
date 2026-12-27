@@ -314,6 +314,10 @@ async def action(ui, update, data, token=""):
     if chat and name not in {
         "tenant_ad_group",
         "tenant_ad_packages",
+        "tenant_resources",
+        "tenant_resource_edit",
+        "tenant_resource_preview",
+        "tenant_resource_save",
     }:
         async with group_admin(
             ui.runtime,
@@ -354,8 +358,7 @@ async def _action(ui, update, data, token=""):
         name in {"tenant_ads", "tenant_errors", "tenant_address"}
         or (name == "tenant_edit" and data.get("field") in {"address", "package"})
     ):
-        current = binding(store, chat)
-        store.require(uid, chat=chat)
+        store.require(uid, "ads", chat=chat)
     if name in {"tenant_gift_direction", "tenant_gift_preview", "tenant_gift_save"}:
         await tenants.verify(uid, chat, "points")
         member = await gift_member(ui, chat, data["username"], data["target"])
@@ -415,14 +418,34 @@ async def _action(ui, update, data, token=""):
         from .group_visibility import visible_groups
 
         store.clear_dialog(uid)
-        page = max(0, min(10000, int(data.get("page", 0))))
+        # Page boundaries are the last verified group, not raw SQL offsets.
+        start = data.get("start", ["", ""])
+        scan = data.get("scan", start)
+        history = data.get("history", [])[-64:]
+        carry = data.get("carry", [])[:8]
+        select = (
+            "SELECT m.chat,COALESCE(g.status,'active') AS status,m.title,"
+            "COALESCE(g.tenant,'platform') AS tenant FROM mod_groups m "
+            "LEFT JOIN tenant_groups g ON m.chat=g.chat "
+        )
+        carried = (
+            store.db.execute(
+                select
+                + "WHERE m.chat IN (SELECT value FROM json_each(?)) ORDER BY m.title,m.chat",
+                (json.dumps(carry),),
+            ).fetchall()
+            if carry
+            else []
+        )
+        batch = max(1, 8 - len(carried))
         rows = store.db.execute(
-            "SELECT m.chat,COALESCE(g.status,'active') AS status,m.title,COALESCE(g.tenant,'platform') AS tenant "
-            "FROM mod_groups m LEFT JOIN tenant_groups g ON m.chat=g.chat "
-            "ORDER BY m.title,m.chat LIMIT 9 OFFSET ?",
-            (page * 8,),
+            select + "WHERE (m.title,m.chat)>(?,?) ORDER BY m.title,m.chat LIMIT ?",
+            (*scan, batch + 1),
         ).fetchall()
-        shown = await visible_groups(runtime, uid, rows[:8])
+        more = len(rows) > batch
+        verified = await visible_groups(runtime, uid, [*carried, *rows[:batch]])
+        unique = {r["chat"]: r for r in verified}
+        shown = sorted(unique.values(), key=lambda r: (r["title"], r["chat"]))[:8]
         buttons = [
             (
                 r["title"],
@@ -433,48 +456,74 @@ async def _action(ui, update, data, token=""):
             )
             for r in shown
         ]
-        if page:
-            buttons.append(("上一页", {"action": "tenant_home", "page": page - 1}))
-        if len(rows) > 8:
-            buttons.append(("下一页", {"action": "tenant_home", "page": page + 1}))
+        if history:
+            buttons.append(
+                (
+                    "上一页",
+                    {
+                        "action": "tenant_home",
+                        "start": history[-1],
+                        "history": history[:-1],
+                    },
+                )
+            )
+        if len(shown) == 8 and more:
+            buttons.append(
+                (
+                    "下一页",
+                    {
+                        "action": "tenant_home",
+                        "start": [shown[-1]["title"], shown[-1]["chat"]],
+                        "history": [*history, start],
+                    },
+                )
+            )
+        elif more:
+            buttons.append(
+                (
+                    "继续核验",
+                    {
+                        "action": "tenant_home",
+                        "start": start,
+                        "scan": [rows[batch - 1]["title"], rows[batch - 1]["chat"]],
+                        "history": history,
+                        "carry": [r["chat"] for r in shown],
+                    },
+                )
+            )
         buttons += [
+            ("刷新管理群", {"action": "tenant_home"}),
             ("接入到群聊", {"action": "tenant_join"}),
             ("广告投递指定群聊", {"action": "tenant_ad_search"}),
         ]
         return await ui.render(
             update,
-            f"🏪 **我的群 · 第{page + 1}页**\n每群独立配置、积分和广告订单。\n"
+            f"🏪 **我的群 · 第{len(history) + 1}页**\n每群独立配置、积分和广告订单。\n"
             + (
                 "\n".join(
                     f"{r['title']} · {'可管理' if r['status'] == 'active' else '暂停待核查'}"
                     for r in shown
                 )
-                or "尚未接入群。"
+                or (
+                    "正在分批核验；可点「继续核验」。"
+                    if more
+                    else "本次未核验到可管理的群。可刷新，或在目标群打开「管理」。"
+                )
             )
             + "\n\n📌 权限边界\n只能管理自己的群；本BOT总开关、授权和赔率不在本页修改。",
             buttons,
             fold_sections=True,
         )
     if name == "tenant_join":
-        policy = tenants.policy()
-        if not policy["public"] and uid not in {str(x) for x in policy["pilot_owners"]}:
-            return await ui.render(
-                update,
-                "🔒 **接入到群聊**\n"
-                "当前尚未对公众开放，请联系本BOT管理员申请测试资格。\n"
-                "已获资格的真实群主可将机器人设为管理员后重新进入本页。",
-                [("返回我的群", {"action": "tenant_home"})],
-                fold_sections=True,
-            )
         return await ui.render(
             update,
             "🔗 **接入自己的超级群**\n"
             "1. 将机器人加入目标超级群。\n"
             "2. 将机器人设为管理员并授予所需群管权限。\n"
             "3. Telegram确认后自动登记并启用默认功能。\n\n"
-            "群管理员可在「群管理」自行关闭功能或调整本群参数。"
+            "群主及其指定的 Telegram 管理员可在「我的群」管理本群参数。"
             "历史经营主体如需迁移，才使用绑定命令；新群不需要凭证。",
-            back,
+            [("返回我的群", {"action": "tenant_home"})] + back,
         )
     if name in {"tenant_status_preview", "tenant_status_save"}:
         store.require(uid, owner=True)
@@ -607,6 +656,15 @@ async def _action(ui, update, data, token=""):
             + back,
             fold_sections=True,
         )
+    if name == "tenant_chat_budget_select":
+        store.require(uid, owner=True)
+        store.dialog(uid, {"form": "tenant_input", "kind": "chat_budget_group"})
+        return await ui.render(
+            update,
+            "🔐 **AI客服预算**\n请发送已接入超级群的完整数字群ID，例如 -1001234567890。\n"
+            "只设置调用额度，不会获得该群的业务管理权限。/cancel 取消。",
+            [("返回本BOT总控", {"action": "bot_control"})],
+        )
     if name in {
         "tenant_resources",
         "tenant_resource_edit",
@@ -614,8 +672,22 @@ async def _action(ui, update, data, token=""):
         "tenant_resource_save",
     }:
         store.require(uid, owner=True)
-        if tenants.read(uid, chat)["owner"] != uid:
-            raise Rejected("仅本群经营群主且具备总控权限可设置服务限额。")
+        group = store.db.execute(
+            "SELECT title,version FROM mod_groups WHERE chat=?", (chat,)
+        ).fetchone()
+        if not group:
+            raise Rejected("该群尚未接入本BOT。")
+        current_binding = binding(store, chat)
+        avatar_owner = bool(
+            current_binding
+            and current_binding["tenant"] != "platform"
+            and current_binding["owner"] == uid
+        )
+        if data.get("resource") not in {None, "chat"} and not (
+            avatar_owner and data.get("resource") == "avatar"
+        ):
+            raise Rejected("仅本群经营群主且具备总控权限可设置制图限额。")
+        budget_back = [("返回本BOT总控", {"action": "bot_control"})]
         if name == "tenant_resource_edit":
             resource = data["resource"]
             if resource not in {"avatar", "chat"}:
@@ -636,7 +708,7 @@ async def _action(ui, update, data, token=""):
                 update,
                 f"🔐 **设置本群付费{('制图' if resource == 'avatar' else 'AI客服')}预算**\n"
                 "发送本群总调用上限（0—1000）。这是本BOT授权的次数上限，不是积分或金额；0表示停用。\n/cancel 取消。",
-                back,
+                budget_back,
             )
         rows = {
             row["resource"]: dict(row)
@@ -649,15 +721,25 @@ async def _action(ui, update, data, token=""):
             current = rows.get(resource)
             expected = current["version"] if current else 0
             if name == "tenant_resource_save":
-                tenants.resource_grant(
-                    uid, chat, resource, data["budget"], data["version"]
-                )
+                if data.get("group_version") != group["version"]:
+                    raise Rejected("群配置已变化，请重新预览。")
+                if resource == "avatar":
+                    from .tenants import group_admin
+
+                    async with group_admin(runtime, uid, chat):
+                        tenants.resource_grant(
+                            uid, chat, resource, data["budget"], data["version"]
+                        )
+                else:
+                    tenants.resource_grant(
+                        uid, chat, resource, data["budget"], data["version"]
+                    )
                 return await action(
                     ui, update, {"action": "tenant_resources", "chat": chat}
                 )
             return await ui.render(
                 update,
-                f"🔐 **确认本BOT付费服务授权**\n群：{await _chat_label(runtime, store, chat)}\n服务：{'制图' if resource == 'avatar' else 'AI客服'}\n"
+                f"🔐 **确认本BOT付费服务授权**\n群：{group['title']}（{chat}）\n服务：{'制图' if resource == 'avatar' else 'AI客服'}\n"
                 f"总上限：{data['budget']} 次\n当前已用：{current['used'] if current else 0} 次\n"
                 "保存后只影响后续请求；本BOT密钥不向群主开放，调用失败也计入已提交的调用预算。",
                 [
@@ -667,6 +749,7 @@ async def _action(ui, update, data, token=""):
                             **data,
                             "action": "tenant_resource_save",
                             "version": expected,
+                            "group_version": group["version"],
                         },
                     ),
                     ("返回预算", {"action": "tenant_resources", "chat": chat}),
@@ -674,26 +757,35 @@ async def _action(ui, update, data, token=""):
             )
         return await ui.render(
             update,
-            f"🔐 **{chat} · 本BOT付费服务授权**\n"
-            "AI客服和制图默认授权，复用总控内容；本页仅总控可设置显式限额，0表示禁用。未配置限额不代表关闭。\n"
+            f"🔐 **{group['title']} · 本BOT付费服务授权**\n"
+            "AI客服未授权时仅提供静态帮助。0表示停用；设置额度不会重置已用次数。\n"
             + "\n".join(
                 f"{label}："
                 + (
                     f"{'限额启用' if rows[key]['enabled'] else '显式停用'} · {rows[key]['used']}/{rows[key]['budget']}次"
                     if key in rows
-                    else "默认授权（沿用总控安全额度）"
+                    else "未授权"
+                    if key == "chat"
+                    else "沿用现有制图策略"
                 )
                 for key, label in (("avatar", "制图"), ("chat", "AI客服"))
+                if key == "chat" or avatar_owner
             ),
-            [
-                (
-                    "设置制图预算",
-                    {
-                        "action": "tenant_resource_edit",
-                        "chat": chat,
-                        "resource": "avatar",
-                    },
-                ),
+            (
+                [
+                    (
+                        "设置制图预算",
+                        {
+                            "action": "tenant_resource_edit",
+                            "chat": chat,
+                            "resource": "avatar",
+                        },
+                    )
+                ]
+                if avatar_owner
+                else []
+            )
+            + [
                 (
                     "设置AI客服预算",
                     {
@@ -703,7 +795,7 @@ async def _action(ui, update, data, token=""):
                     },
                 ),
             ]
-            + back,
+            + budget_back,
             fold_sections=True,
         )
     if name in {"tenant_catalog", "tenant_ad_search"}:
@@ -1501,7 +1593,7 @@ async def _action(ui, update, data, token=""):
                 else ""
             )
             + f"入口权限：{permissions['reason'] or '已核实（操作时仍会复查）'}\n"
-            "积分与订单按群独立。AI客服／制图默认授权，统一使用总控内容；赔率、概率和抽水由本BOT统一控制。",
+            "积分与订单按群独立。AI客服须配置调用限额；赔率、概率和抽水由本BOT统一控制。",
             [
                 (label, {"action": key, "chat": chat})
                 for label, key in [
@@ -1517,7 +1609,7 @@ async def _action(ui, update, data, token=""):
                         ("本群业务联系", "support_contact_edit"),
                         ("异常记录", "tenant_errors"),
                     ]
-                    if uid == owner["owner"]
+                    if uid == owner["owner"] and owner["status"] == "active"
                     else []
                 )
             ]
@@ -1604,7 +1696,7 @@ async def _action(ui, update, data, token=""):
             update,
             f"⚙️ **{group['title']} · 功能状态**\n"
             + "\n".join(lines)
-            + "\n\n仅控制六项娱乐、AI客服、制图；每日时段仅控制娱乐。\nAI客服和制图默认授权开启，统一使用总控模型、知识与模板，群内不可定制。\n总控停用、显式限制、供应商配置及全局安全额度仍生效。",
+            + "\n\n仅控制六项娱乐、AI客服、制图；每日时段仅控制娱乐。\nAI客服须本BOT配置正数调用限额；制图沿用本BOT的模板和限额，群内不可定制。",
             buttons + [("返回上一级", {"action": "tenant_group", "chat": chat})],
             fold_sections=True,
         )
@@ -1728,6 +1820,10 @@ async def _action(ui, update, data, token=""):
                     {"action": "tenant_edit", "chat": chat, "field": "package"},
                 )
             )
+        else:
+            buttons.append(
+                ("🔎 到账回执待核查", {"action": "tenant_chain_reviews", "chat": chat})
+            )
         return await ui.render(
             update,
             f"📋 **{group['title']} · {'异常核查' if name == 'tenant_errors' else '广告位与订单'}**\n"
@@ -1748,6 +1844,40 @@ async def _action(ui, update, data, token=""):
                 else ""
             ),
             buttons + back,
+            fold_sections=True,
+        )
+    if name in {"tenant_chain_reviews", "tenant_chain_review_retry"}:
+        if name.endswith("_retry"):
+            merchant.retry_scan_review(
+                uid, chat, data["address"], data["entry"], data["version"]
+            )
+        attempts = merchant.scan_reviews(uid, chat)
+        return await ui.render(
+            update,
+            "🔎 **到账回执待核查**\n这些记录尚未通过回执核验，不会因此发布广告。\n"
+            + (("已重新排队，仍需通过完整核验。\n") if name.endswith("_retry") else "")
+            + (
+                "\n".join(
+                    f"{item['tx'] or item['entry'][:12]} · 核验 {item['attempts']} 次\n{item['error']}"
+                    for item in attempts
+                )
+                or "暂无待核查回执。"
+            ),
+            [
+                (
+                    f"重新核验 {item['tx'][:12]}",
+                    {
+                        "action": "tenant_chain_review_retry",
+                        "chat": chat,
+                        "address": item["address"],
+                        "entry": item["entry"],
+                        "version": item["version"],
+                    },
+                )
+                for item in attempts
+                if item["retryable"]
+            ]
+            + [("返回异常记录", {"action": "tenant_errors", "chat": chat})],
             fold_sections=True,
         )
     if name == "tenant_address":
@@ -2031,7 +2161,14 @@ async def input_text(ui, update, dialog):
         ).fetchone()
         if order:
             chat = str(json.loads(order["package"])["target"])
-    if chat and binding(ui.store, chat):
+    if (
+        chat
+        and binding(ui.store, chat)
+        and not (
+            dialog.get("kind") == "resource_budget"
+            and payload.get("resource") == "chat"
+        )
+    ):
         async with group_admin(ui.runtime, str(update.effective_user.id), chat):
             return await _input_text(ui, update, dialog)
     return await _input_text(ui, update, dialog)
@@ -2046,6 +2183,13 @@ async def _input_text(ui, update, dialog):
             "积分派送流程已升级，请重新打开「派送积分给群员」，发送 @用户名或链接。"
         )
     payload = dialog.get("payload", {})
+    if kind == "chat_budget_group":
+        ui.store.require(uid, owner=True)
+        if not re.fullmatch(r"-100[0-9]{5,16}", text):
+            raise Rejected("请发送完整超级群数字ID，不要发送用户名或链接。")
+        result = await action(ui, update, {"action": "tenant_resources", "chat": text})
+        ui.store.clear_dialog(uid)
+        return result
     if kind in {"package", "pilot_owners"}:
         if kind == "package":
             await ui.runtime.tenants.verify(uid, str(payload["chat"]))

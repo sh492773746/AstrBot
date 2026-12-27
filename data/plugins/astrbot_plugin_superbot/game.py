@@ -1,6 +1,7 @@
 """Atomic betting, canonical draws, restart-safe settlement and chase plans."""
 
 import json
+import sqlite3
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -39,6 +40,8 @@ class Game:
                 fetch_ms REAL NOT NULL,process_ms REAL NOT NULL,
                 latest_issue INTEGER,status TEXT NOT NULL,error TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS keno_poll_age ON keno_poll_runs(finished);
+            CREATE TABLE IF NOT EXISTS game_settlement_review(
+                bet TEXT PRIMARY KEY,attempts INTEGER NOT NULL,next REAL NOT NULL,error TEXT NOT NULL);
         """)
         if "format" not in {
             row["name"] for row in self.store.db.execute("PRAGMA table_info(notices)")
@@ -247,7 +250,13 @@ class Game:
         with self.store.tx() as db:
             self._place(db, uid, room, issue, plays, amount, op, chat=chat)
 
-    def ingest(self, draws, *, historical=False):
+    def ingest(self, draws, *, historical=False, settle_now=True):
+        """Commit draw evidence before any independent settlement work."""
+        self.record_draws(draws, historical=historical)
+        if settle_now:
+            self.settle()
+
+    def record_draws(self, draws, *, historical=False):
         """Preserve canonical facts and stop on conflicts without rewriting history.
 
         Args:
@@ -338,59 +347,95 @@ class Game:
                     "keno_error",
                     "开奖证据冲突，需维护核查" if conflict or unresolved else "",
                 )
-        self.settle()
 
     def settle(self):
         self.store.db.execute(
             "INSERT OR IGNORE INTO game_backfill(issue) SELECT DISTINCT b.issue FROM bets b LEFT JOIN draws d ON d.issue=b.issue WHERE b.status='pending' AND d.issue IS NULL AND b.issue<(SELECT MAX(issue) FROM draws)"
         )
         self.store.db.execute(
-            "UPDATE game_backfill SET status='complete',error='' WHERE EXISTS(SELECT 1 FROM draws d WHERE d.issue=game_backfill.issue AND d.conflict=0)"
+            "UPDATE game_backfill SET status='complete',error='' WHERE status<>'complete' "
+            "AND EXISTS(SELECT 1 FROM draws d WHERE d.issue=game_backfill.issue AND d.conflict=0)"
         )
         pending = self.store.db.execute(
-            "SELECT b.id FROM bets b JOIN draws d ON d.issue=b.issue WHERE b.status='pending' AND d.conflict=0 LIMIT 500"
+            "SELECT b.id FROM bets b JOIN draws d ON d.issue=b.issue "
+            "LEFT JOIN game_settlement_review r ON r.bet=b.id "
+            "WHERE b.status='pending' AND d.conflict=0 AND coalesce(r.next,0)<=? LIMIT 500",
+            (self.store.clock(),),
         ).fetchall()
         for item in pending:
-            with self.store.tx() as db:
-                bet = db.execute(
-                    "SELECT * FROM bets WHERE id=? AND status='pending'", (item[0],)
-                ).fetchone()
-                if not bet:
-                    continue
-                draw = db.execute(
-                    "SELECT * FROM draws WHERE issue=? AND conflict=0", (bet["issue"],)
-                ).fetchone()
-                if not draw:
-                    continue
-                status, payout = evaluate(
-                    json.loads(bet["snapshot"]),
-                    bet["play"],
-                    bet["amount"],
-                    json.loads(draw["balls"]),
-                )
-                self.store.credit(
-                    db,
-                    "settle/" + bet["id"],
-                    bet["uid"],
-                    payout,
-                    "模拟28结算",
-                    chat=bet["points_chat"],
-                )
-                db.execute(
-                    "UPDATE bets SET status=?,payout=?,settled=? WHERE id=?",
-                    (status, payout, self.store.clock(), bet["id"]),
-                )
-                db.execute(
-                    "UPDATE draw_timing SET settled_at=? WHERE issue=? AND NOT EXISTS("
-                    "SELECT 1 FROM bets WHERE issue=? AND status='pending')",
-                    (self.store.clock(), bet["issue"], bet["issue"]),
-                )
-                if not bet["id"].startswith("gg:"):
-                    text = f"加拿大28开奖啦\n第 {bet['issue']} 期\n{PLAY_NAMES.get(bet['play'], '其他玩法')} · 投注{bet['amount']}积分 · {STATUS_NAMES.get(status, '待核查')}\n返还{payout}积分（含本金）"
+            try:
+                self._settle_bet(item[0])
+            except (sqlite3.IntegrityError, LookupError, TypeError, ValueError) as exc:
+                with self.store.tx() as db:
+                    error = type(exc).__name__
+                    if db.execute(
+                        "INSERT OR IGNORE INTO game_settlement_review VALUES(?,0,0,?)",
+                        (item[0], error),
+                    ).rowcount:
+                        self.store.audit(
+                            db,
+                            "system",
+                            "canada_settlement_review",
+                            {"bet": item[0], "error": error},
+                        )
                     db.execute(
-                        "INSERT OR IGNORE INTO notices(id,chat,text,format) VALUES(?,?,?,'HTML')",
-                        ("settle/" + bet["id"], bet["uid"], cards(text)[0][1]),
+                        "UPDATE game_settlement_review SET attempts=attempts+1,"
+                        "next=?+min(300,10*(attempts+1)),error=? WHERE bet=?",
+                        (self.store.clock(), error, item[0]),
                     )
+
+    def _settle_bet(self, identity):
+        """Isolate each accepted bet's outcome and credit in one transaction.
+
+        Args:
+            identity: Immutable accepted Canada28 bet ID.
+        """
+        with self.store.tx() as db:
+            bet = db.execute(
+                "SELECT * FROM bets WHERE id=? AND status='pending'", (identity,)
+            ).fetchone()
+            if not bet:
+                return
+            draw = db.execute(
+                "SELECT * FROM draws WHERE issue=? AND conflict=0", (bet["issue"],)
+            ).fetchone()
+            if not draw:
+                return
+            status, payout = evaluate(
+                json.loads(bet["snapshot"]),
+                bet["play"],
+                bet["amount"],
+                json.loads(draw["balls"]),
+            )
+            posted = self.store.credit_award(
+                db,
+                "settle/" + identity,
+                bet["uid"],
+                payout,
+                "模拟28结算",
+                chat=bet["points_chat"],
+            )
+            db.execute(
+                "UPDATE bets SET status=?,payout=?,settled=? WHERE id=?",
+                (status, payout, self.store.clock(), identity),
+            )
+            db.execute("DELETE FROM game_settlement_review WHERE bet=?", (identity,))
+            db.execute(
+                "UPDATE draw_timing SET settled_at=? WHERE issue=? AND NOT EXISTS("
+                "SELECT 1 FROM bets WHERE issue=? AND status='pending')",
+                (self.store.clock(), bet["issue"], bet["issue"]),
+            )
+            if not identity.startswith("gg:"):
+                text = (
+                    f"加拿大28开奖啦\n第 {bet['issue']} 期\n"
+                    f"{PLAY_NAMES.get(bet['play'], '其他玩法')} · 投注{bet['amount']}积分 · "
+                    f"{STATUS_NAMES.get(status, '待核查')}\n应返{payout}积分（含本金）"
+                    + ("" if posted else f" · 已到账0 · 待入账{payout}")
+                )
+                db.execute(
+                    "INSERT OR IGNORE INTO notices(id,chat,text,format) VALUES(?,?,?,'HTML')",
+                    ("settle/" + identity, bet["uid"], cards(text)[0][1]),
+                )
 
     def create_chase(
         self, uid, room, issue, plays, amount, periods, mode, stop_win, op

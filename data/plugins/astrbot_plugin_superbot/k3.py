@@ -5,6 +5,7 @@ import json
 import re
 from html import escape
 
+from telegram import ReplyParameters
 from telegram.error import BadRequest, RetryAfter
 
 from .game_switches import blocker
@@ -219,6 +220,13 @@ class K3:
                 status TEXT NOT NULL DEFAULT 'pending',message INTEGER,error TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY(chat,issue));
             CREATE INDEX IF NOT EXISTS k3_result_due ON k3_results(status,due);
+            CREATE TABLE IF NOT EXISTS k3_panel_delivery(
+                chat TEXT NOT NULL,issue INTEGER NOT NULL,phase TEXT NOT NULL,
+                status TEXT NOT NULL,next REAL NOT NULL,deadline REAL NOT NULL,
+                error TEXT NOT NULL DEFAULT '',PRIMARY KEY(chat,issue,phase));
+            CREATE TABLE IF NOT EXISTS k3_settlement_review(
+                chat TEXT NOT NULL,issue INTEGER NOT NULL,next REAL NOT NULL,
+                error TEXT NOT NULL,PRIMARY KEY(chat,issue));
             CREATE TABLE IF NOT EXISTS k3_rule_snapshots(
                 chat TEXT NOT NULL,issue INTEGER NOT NULL,value TEXT NOT NULL,PRIMARY KEY(chat,issue));
             CREATE TABLE IF NOT EXISTS k3_result_pages(
@@ -229,6 +237,26 @@ class K3:
             UPDATE k3_result_pages SET status='review',error='InterruptedSend' WHERE status='sending';
             UPDATE k3_results SET status='review',error='InterruptedSend' WHERE status='sending';
         """)
+        with self.store.tx() as db:
+            if db.execute(
+                "INSERT OR IGNORE INTO meta VALUES('k3_panels_v1','1')"
+            ).rowcount:
+                db.execute(
+                    "UPDATE k3_rounds SET status='review',version=version+1 "
+                    "WHERE status IN ('open','closing') AND message IS NULL AND "
+                    "(SELECT count(*) FROM k3_dice d WHERE (d.chat,d.issue)=(k3_rounds.chat,k3_rounds.issue) "
+                    "AND d.status='sent' AND d.message>0 AND d.value BETWEEN 1 AND 6)<3"
+                )
+            db.execute(
+                "UPDATE k3_panel_delivery SET status=CASE WHEN phase='open' THEN 'review' ELSE 'pending' END,"
+                "error='InterruptedSend' WHERE status='sending'"
+            )
+            db.execute(
+                "UPDATE k3_rounds SET status='review',version=version+1 "
+                "WHERE status IN ('open','closing') AND EXISTS("
+                "SELECT 1 FROM k3_panel_delivery p WHERE (p.chat,p.issue)=(k3_rounds.chat,k3_rounds.issue) "
+                "AND p.status='review')"
+            )
         columns = {
             row["name"] for row in self.store.db.execute("PRAGMA table_info(k3_dice)")
         }
@@ -323,19 +351,32 @@ class K3:
         if bets and row["status"] == "settled":
             details = []
             plays = {}
+            unpaid = {}
+            wallet = (
+                row["chat"] if self.store.get("group_points_enabled", False) else ""
+            )
             for bet in self.store.db.execute(
-                "SELECT uid,play,status,SUM(amount) amount,SUM(payout) payout "
-                "FROM k3_bets WHERE chat=? AND issue=? GROUP BY uid,play,status ORDER BY MIN(rowid)",
-                (row["chat"], row["issue"]),
+                "SELECT b.uid,b.play,b.status,SUM(b.amount) amount,SUM(b.payout) payout,"
+                "SUM(coalesce(d.amount,0)) pending FROM k3_bets b LEFT JOIN points_due d "
+                "ON (d.chat,d.op)=(?,b.id||':payout') AND d.posted IS NULL "
+                "WHERE b.chat=? AND b.issue=? GROUP BY b.uid,b.play,b.status ORDER BY MIN(b.rowid)",
+                (wallet, row["chat"], row["issue"]),
             ):
                 outcome = {
                     "won": "✅ 中奖",
                     "lost": "❌ 未中",
                     "refunded": "↩️ 退款",
                 }.get(bet["status"], "⚠️ 待核查")
-                plays.setdefault(str(bet["uid"]), []).append(
+                uid = str(bet["uid"])
+                unpaid[uid] = unpaid.get(uid, 0) + bet["pending"]
+                award = (
+                    f"应返<b>{bet['payout']}</b> · 待入账{bet['pending']}"
+                    if bet["pending"]
+                    else f"返还<b>{bet['payout']}</b>"
+                )
+                plays.setdefault(uid, []).append(
                     f"{escape(play_name(bet['play']))} · 投入{bet['amount']} · "
-                    f"{outcome} · 返还<b>{bet['payout']}</b>"
+                    f"{outcome} · {award}"
                 )
             ranked = sorted(
                 bets,
@@ -361,9 +402,17 @@ class K3:
                     else "<b>持平</b>"
                 )
                 icon = "🏆" if net > 0 else "▫️"
+                pending = unpaid.get(uid, 0)
+                award = (
+                    f"返还 <b>{player['payout']}</b>"
+                    if not pending
+                    else (
+                        f"应返 <b>{player['payout']}</b> · 已到账{player['payout'] - pending} · 待入账{pending}"
+                    )
+                )
                 details.append(
                     f"<blockquote expandable>{icon} <b>第{index}名</b> · {mention}\n"
-                    f"投入 {player['total']} · 返还 <b>{player['payout']}</b> · {outcome}\n"
+                    f"投入 {player['total']} · {award} · {outcome}\n"
                     + "\n".join(plays.get(uid, ()))
                     + "</blockquote>"
                 )
@@ -409,65 +458,91 @@ class K3:
             lines.append("参与者：" + "、".join(participant_labels))
         return ["\n".join(lines)] if paged else "\n".join(lines)
 
-    async def panel(self, row):
-        """Create or update the single public round panel; failures are reviewable."""
-        row = self.store.db.execute(
-            "SELECT * FROM k3_rounds WHERE chat=? AND issue=?",
-            (row["chat"], row["issue"]),
+    async def panel(self, row, phase):
+        """Attempt one durable phase, never sleep or replay an unknown send.
+
+        Args:
+            row: Latest round state under its lock.
+            phase: Initial send (`open`) or in-place lock confirmation (`close`).
+
+        Returns:
+            Confirmed public panel ID, or None while waiting or in review.
+        """
+        chat, issue, known = row["chat"], row["issue"], row["message"]
+        now = self.store.clock()
+        job = self.store.db.execute(
+            "SELECT * FROM k3_panel_delivery WHERE (chat,issue,phase)=(?,?,?)",
+            (chat, issue, phase),
         ).fetchone()
-        if not row:
+        if not job:
+            return known if phase == "open" else None
+        if job["status"] == "sent":
+            return known
+        if job["status"] != "pending" or min(job["next"], job["deadline"]) > now:
             return None
-        if row["status"] == "settled":
-            # Results have their own durable notification; never rewrite the betting panel.
-            return row["message"]
-        text = self._panel_text(row)
-        while True:
+        state, error, next_at, message = "sent", "", 0, known
+        if now >= job["deadline"] or (phase == "close" and not known):
+            state, error = "review", "PanelDeadlineOrMissingReceipt"
+        else:
+            self.store.db.execute(
+                "UPDATE k3_panel_delivery SET status='sending' WHERE (chat,issue,phase)=(?,?,?)",
+                (chat, issue, phase),
+            )
             try:
                 async with self.network_limit:
-                    if row["message"]:
+                    text = self._panel_text(row)
+                    if phase == "close":
                         await send_html(
                             self.runtime.bot.edit_message_text,
-                            chat_id=row["chat"],
-                            message_id=row["message"],
+                            chat_id=chat,
+                            message_id=known,
                             text=text,
+                            read_timeout=10,
                         )
-                        return row["message"]
-                    sent = await send_html(
-                        self.runtime.bot.send_message,
-                        chat_id=row["chat"],
-                        text=text,
-                    )
-                if not getattr(sent, "message_id", None):
-                    raise ValueError("MissingMessageId")
-                self.store.db.execute(
-                    "UPDATE k3_rounds SET message=? WHERE chat=? AND issue=?",
-                    (sent.message_id, row["chat"], row["issue"]),
-                )
-                return sent.message_id
+                    else:
+                        sent = await send_html(
+                            self.runtime.bot.send_message,
+                            chat_id=chat,
+                            text=text,
+                            read_timeout=10,
+                        )
+                        message = getattr(sent, "message_id", None)
+                        if type(message) is not int or message <= 0:
+                            raise ValueError("MissingMessageId")
             except RetryAfter as exc:
-                await asyncio.sleep(max(1, int(exc.retry_after)))
-                current = self.store.db.execute(
-                    "SELECT status FROM k3_rounds WHERE chat=? AND issue=?",
-                    (row["chat"], row["issue"]),
-                ).fetchone()
-                if not current or current["status"] not in {"open", "closing"}:
-                    return None
+                delay = exc.retry_after
+                delay = (
+                    delay.total_seconds() if hasattr(delay, "total_seconds") else delay
+                )
+                next_at = self.store.clock() + max(1, delay)
+                state, error = "pending", "RetryAfter"
             except BadRequest as exc:
-                if row["message"] and "message is not modified" in str(exc).lower():
-                    return row["message"]
-                self.store.db.execute(
-                    "UPDATE k3_rounds SET status='review',version=version+1 "
-                    "WHERE chat=? AND issue=? AND status IN ('open','closing')",
-                    (row["chat"], row["issue"]),
+                if (
+                    phase != "close"
+                    or "message is not modified" not in str(exc).lower()
+                ):
+                    state, error = "review", type(exc).__name__
+            except Exception as exc:
+                # Repeating the same edit is safe; repeating an initial send is not.
+                state = "pending" if phase == "close" else "review"
+                error, next_at = type(exc).__name__, self.store.clock() + 5
+        with self.store.tx() as db:
+            db.execute(
+                "UPDATE k3_panel_delivery SET status=?,next=?,error=? WHERE (chat,issue,phase)=(?,?,?)",
+                (state, next_at, error, chat, issue, phase),
+            )
+            if state == "sent" and phase == "open":
+                db.execute(
+                    "UPDATE k3_rounds SET message=? WHERE (chat,issue)=(?,?)",
+                    (message, chat, issue),
                 )
-                return None
-            except Exception:
-                self.store.db.execute(
+            if state == "review":
+                db.execute(
                     "UPDATE k3_rounds SET status='review',version=version+1 "
-                    "WHERE chat=? AND issue=? AND status IN ('open','closing')",
-                    (row["chat"], row["issue"]),
+                    "WHERE (chat,issue)=(?,?) AND status IN ('open','closing')",
+                    (chat, issue),
                 )
-                return None
+        return message if state == "sent" else None
 
     def refund_round(self, chat, issue, actor, reason):
         """Refund every pending stake exactly once for an unresolved round."""
@@ -482,13 +557,22 @@ class K3:
                 raise Rejected("期次不存在。")
             if row["status"] != "review":
                 raise Rejected("仅待核查期次可以执行异常退款。")
+            if (
+                db.execute(
+                    "SELECT count(DISTINCT message) FROM k3_dice WHERE chat=? AND issue=? "
+                    "AND seq BETWEEN 0 AND 2 AND status='sent' AND message>0 AND value BETWEEN 1 AND 6",
+                    (chat, issue),
+                ).fetchone()[0]
+                == 3
+            ):
+                raise Rejected("本期已有完整开奖证据，须核查并按原结果结算，不能退款。")
             bets = db.execute(
                 "SELECT id,uid,amount,status FROM k3_bets WHERE chat=? AND issue=?",
                 (chat, issue),
             ).fetchall()
             for bet in bets:
                 if bet["status"] == "pending":
-                    self.store.credit(
+                    self.store.credit_award(
                         db,
                         f"k3:{chat}:{issue}:{bet['id']}:refund",
                         bet["uid"],
@@ -568,6 +652,8 @@ class K3:
             ).fetchone()
             if row and (row["status"] != "open" or row["closes"] <= now):
                 raise Rejected("本期已封盘或正在核查，未下注。")
+            if row and not row["message"]:
+                raise Rejected("本期面板尚未确认，请稍候；这条未下注、未扣分。")
             from .tenants import local_config
 
             frozen = (
@@ -675,6 +761,11 @@ class K3:
                     "INSERT INTO k3_rule_snapshots(chat,issue,value) VALUES(?,?,?)",
                     (chat, issue, encode(rules)),
                 )
+                db.execute(
+                    "INSERT INTO k3_panel_delivery(chat,issue,phase,status,next,deadline) "
+                    "VALUES(?,?,'open','pending',?,?)",
+                    (chat, issue, now, now + 300),
+                )
                 row = db.execute(
                     "SELECT * FROM k3_rounds WHERE chat=? AND issue=?", (chat, issue)
                 ).fetchone()
@@ -719,6 +810,7 @@ class K3:
                 or len(evidence) != 3
                 or [item["seq"] for item in evidence] != [0, 1, 2]
                 or [item["value"] for item in evidence] != list(values)
+                or len({item["message"] for item in evidence}) != 3
                 or any(
                     item["status"] != "sent" or not item["message"] for item in evidence
                 )
@@ -731,6 +823,10 @@ class K3:
             db.execute(
                 "INSERT OR IGNORE INTO k3_results(chat,issue,due) VALUES(?,?,?)",
                 (row["chat"], row["issue"], self.store.clock() + 8),
+            )
+            db.execute(
+                "DELETE FROM k3_settlement_review WHERE (chat,issue)=(?,?)",
+                (row["chat"], row["issue"]),
             )
             bets = db.execute(
                 "SELECT * FROM k3_bets WHERE chat=? AND issue=? AND status='pending'",
@@ -792,49 +888,71 @@ class K3:
                     if win
                     else 0
                 )
-                self.store.credit(
-                    db,
-                    f"{bet['id']}:payout",
-                    bet["uid"],
-                    payout,
-                    "k3_payout",
-                    chat=row["chat"],
-                ) if payout else None
+                if payout:
+                    self.store.credit_award(
+                        db,
+                        f"{bet['id']}:payout",
+                        bet["uid"],
+                        payout,
+                        "k3_payout",
+                        chat=row["chat"],
+                    )
                 db.execute(
                     "UPDATE k3_bets SET payout=?,status=? WHERE id=?",
                     (payout, "won" if win else "lost", bet["id"]),
                 )
 
     async def loop(self):
-        while True:
-            try:
-                rows = self.store.db.execute(
-                    "SELECT * FROM k3_rounds WHERE "
-                    "(status='open' AND closes<=?) OR "
-                    "(status='closing' AND (NOT EXISTS("
-                    "SELECT 1 FROM k3_dice d WHERE d.chat=k3_rounds.chat "
-                    "AND d.issue=k3_rounds.issue AND d.status!='sent') OR EXISTS("
-                    "SELECT 1 FROM k3_dice d WHERE d.chat=k3_rounds.chat "
-                    "AND d.issue=k3_rounds.issue AND d.status='retry' AND d.next_retry<=?)))",
-                    (self.store.clock(), self.store.clock()),
-                ).fetchall()
-                if rows:
-                    await asyncio.gather(
-                        *(self.draw(row) for row in rows), return_exceptions=True
-                    )
-                notices = self.store.db.execute(
-                    "SELECT chat,issue FROM k3_results WHERE status='pending' AND due<=? ORDER BY due LIMIT 4",
-                    (self.store.clock(),),
-                ).fetchall()
-                await asyncio.gather(
-                    *(self.deliver_result(r["chat"], r["issue"]) for r in notices),
-                    return_exceptions=True,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self.runtime.report("k3_loop", exc)
-            await asyncio.sleep(1)
+        jobs = {}
+        try:
+            while True:
+                try:
+                    for chat, task in list(jobs.items()):
+                        if task.done():
+                            del jobs[chat]
+                            if not task.cancelled() and task.exception():
+                                self.runtime.report("k3_worker", task.exception())
+                    now = self.store.clock()
+                    rows = self.store.db.execute(
+                        "SELECT r.*,CASE WHEN r.message IS NULL AND o.status='pending' "
+                        "THEN min(o.next,o.deadline) ELSE r.closes END AS due "
+                        "FROM k3_rounds r LEFT JOIN k3_panel_delivery o "
+                        "ON (o.chat,o.issue,o.phase)=(r.chat,r.issue,'open') "
+                        "LEFT JOIN k3_panel_delivery c ON (c.chat,c.issue,c.phase)=(r.chat,r.issue,'close') "
+                        "WHERE r.status IN ('open','closing') AND due<=:now "
+                        "AND NOT EXISTS(SELECT 1 FROM k3_settlement_review s "
+                        "WHERE (s.chat,s.issue)=(r.chat,r.issue) AND s.next>:now) "
+                        "AND (c.status IS NULL OR c.status='sent' OR min(c.next,c.deadline)<=:now) "
+                        "AND NOT EXISTS(SELECT 1 FROM k3_dice d WHERE (d.chat,d.issue)=(r.chat,r.issue) "
+                        "AND d.status='retry' AND d.next_retry>:now AND r.closes+300>:now) "
+                        "ORDER BY due,chat LIMIT 16",
+                        {"now": now},
+                    ).fetchall()
+                    notices = self.store.db.execute(
+                        "SELECT chat,issue,due FROM k3_results WHERE status='pending' "
+                        "AND due<=? ORDER BY due LIMIT 16",
+                        (now,),
+                    ).fetchall()
+                    ready = [(r["due"], False, r) for r in rows] + [
+                        (r["due"], True, r) for r in notices
+                    ]
+                    for _, result, row in sorted(ready, key=lambda item: item[0]):
+                        if len(jobs) >= 4:
+                            break
+                        chat = row["chat"]
+                        if chat not in jobs:
+                            jobs[chat] = asyncio.create_task(
+                                self.deliver_result(chat, row["issue"])
+                                if result
+                                else self.draw(row)
+                            )
+                except Exception as exc:
+                    self.runtime.report("k3_loop", exc)
+                await asyncio.sleep(1)
+        finally:
+            for task in jobs.values():
+                task.cancel()
+            await asyncio.gather(*jobs.values(), return_exceptions=True)
 
     async def draw(self, row):
         lock = self.locks.setdefault((row["chat"], row["issue"]), asyncio.Lock())
@@ -843,20 +961,20 @@ class K3:
                 "SELECT * FROM k3_rounds WHERE chat=? AND issue=?",
                 (row["chat"], row["issue"]),
             ).fetchone()
-            if (
-                not row
-                or row["status"] not in {"open", "closing"}
-                or self.store.clock() < row["closes"]
-            ):
+            if not row or row["status"] not in {"open", "closing"}:
                 return
-            if row["status"] == "open":
-                self.store.db.execute(
-                    "UPDATE k3_rounds SET status='closing' WHERE chat=? AND issue=? "
-                    "AND status='open'",
-                    (row["chat"], row["issue"]),
-                )
-                if not await self.panel(row):
-                    return
+            chat, issue = row["chat"], row["issue"]
+            if self.store.clock() < row["closes"]:
+                if not row["message"]:
+                    await self.panel(row, "open")
+                return
+            self.store.db.execute(
+                "UPDATE k3_rounds SET status='closing' WHERE chat=? AND issue=? AND status='open'",
+                (chat, issue),
+            )
+            row = self.store.db.execute(
+                "SELECT * FROM k3_rounds WHERE chat=? AND issue=?", (chat, issue)
+            ).fetchone()
             evidence = self.store.db.execute(
                 "SELECT * FROM k3_dice WHERE chat=? AND issue=? ORDER BY seq",
                 (row["chat"], row["issue"]),
@@ -867,17 +985,40 @@ class K3:
                     (row["chat"], row["issue"]),
                 )
                 return
-            values = [item["value"] for item in evidence if item["status"] == "sent"]
-            if [item["seq"] for item in evidence if item["status"] == "sent"] != list(
-                range(len(values))
+            confirmed = [item for item in evidence if item["status"] == "sent"]
+            values = [item["value"] for item in confirmed]
+            if (
+                [item["seq"] for item in confirmed] != list(range(len(values)))
+                or len({item["message"] for item in confirmed}) != len(confirmed)
+                or any(
+                    not item["message"] or not 1 <= item["value"] <= 6
+                    for item in confirmed
+                )
             ):
                 self.store.db.execute(
                     "UPDATE k3_rounds SET status='review' WHERE chat=? AND issue=?",
                     (row["chat"], row["issue"]),
                 )
                 return
+            if len(values) < 3:
+                if not row["message"]:
+                    if not await self.panel(row, "open"):
+                        return
+                    row = self.store.db.execute(
+                        "SELECT * FROM k3_rounds WHERE chat=? AND issue=?",
+                        (chat, issue),
+                    ).fetchone()
+                self.store.db.execute(
+                    "INSERT OR IGNORE INTO k3_panel_delivery(chat,issue,phase,status,next,deadline) "
+                    "VALUES(?,?,'close','pending',?,?)",
+                    (chat, issue, self.store.clock(), row["closes"] + 300),
+                )
+                if not await self.panel(row, "close"):
+                    return
             for seq in range(len(values), 3):
                 try:
+                    if self.store.clock() >= row["closes"] + 300:
+                        raise TimeoutError("Draw phase exceeded its deadline")
                     prior = self.store.db.execute(
                         "SELECT * FROM k3_dice WHERE chat=? AND issue=? AND seq=?",
                         (row["chat"], row["issue"], seq),
@@ -901,13 +1042,21 @@ class K3:
                         )
                     async with self.network_limit:
                         sent = await self.runtime.bot.send_dice(
-                            chat_id=row["chat"], emoji="🎲"
+                            chat_id=chat,
+                            emoji="🎲",
+                            read_timeout=10,
+                            reply_parameters=ReplyParameters(
+                                message_id=row["message"],
+                                allow_sending_without_reply=False,
+                            ),
                         )
                     value = sent.dice.value
                     if (
                         type(value) is not int
                         or not 1 <= value <= 6
-                        or not sent.message_id
+                        or type(sent.message_id) is not int
+                        or sent.message_id <= 0
+                        or any(item["message"] == sent.message_id for item in evidence)
                     ):
                         raise ValueError("Invalid dice receipt")
                     self.store.db.execute(
@@ -922,8 +1071,15 @@ class K3:
                         ),
                     )
                     values.append(value)
+                    evidence = [*evidence, {"message": sent.message_id}]
                 except RetryAfter as exc:
-                    retry_after = max(1, int(exc.retry_after))
+                    delay = exc.retry_after
+                    retry_after = max(
+                        1,
+                        delay.total_seconds()
+                        if hasattr(delay, "total_seconds")
+                        else delay,
+                    )
                     self.store.db.execute(
                         "UPDATE k3_dice SET status='retry',next_retry=?,error='RetryAfter' "
                         "WHERE chat=? AND issue=? AND seq=?",
@@ -947,7 +1103,20 @@ class K3:
                         (row["chat"], row["issue"]),
                     )
                     return
-            self.settle(row, values)
+            try:
+                self.settle(row, values)
+            except Exception as exc:
+                self.store.db.execute(
+                    "INSERT INTO k3_settlement_review VALUES(?,?,?,?) "
+                    "ON CONFLICT(chat,issue) DO UPDATE SET next=excluded.next,error=excluded.error",
+                    (
+                        row["chat"],
+                        row["issue"],
+                        self.store.clock() + 60,
+                        type(exc).__name__,
+                    ),
+                )
+                self.runtime.report("k3_saved_dice_settlement", exc)
 
     async def deliver_result(self, chat, issue):
         """Claim and send one result after the persisted animation safety delay.

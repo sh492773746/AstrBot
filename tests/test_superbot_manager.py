@@ -98,7 +98,7 @@ async def test_manager_all_groups_still_requires_telegram_admin(setup):  # noqa:
     s = setup
     s.store.accept_grant("2", s.store.grant("1", "2", ["manager"], 30))
     assert not s.store.db.execute("SELECT 1 FROM mod_acl WHERE uid='2'").fetchone()
-    with pytest.raises(Rejected, match="Telegram"):
+    with pytest.raises(Rejected, match="群主指定的群管"):
         await s.mod.check("2", "-1001")
     s.members[2].status = "administrator"
     with pytest.raises(Rejected):

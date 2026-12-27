@@ -107,8 +107,9 @@ async def test_old_admin_navigation_opens_safe_group_selection(private_bot, payl
     markup = event.callback_query.edit_message_text.await_args.kwargs["reply_markup"]
     assert {
         bot.store.resolve(button.callback_data[3:], "777", "777")["action"]
-        for row in markup.inline_keyboard for button in row
-    } == {"tenant_join", "tenant_ad_search"}
+        for row in markup.inline_keyboard
+        for button in row
+    } == {"tenant_join", "tenant_ad_search", "tenant_home"}
     bot.bot.send_message.assert_awaited_once()
     assert bot.bot.send_message.await_args.kwargs["text"] == "菜单已更新。"
     assert bot.store.get("modules") == before

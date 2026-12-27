@@ -154,9 +154,12 @@ async def test_historical_gap_recovery_preserves_live_health_and_settles_once(en
     assert (
         store.db.execute("SELECT status FROM game_backfill").fetchone()[0] == "complete"
     )
+    assert store.db.execute("SELECT status FROM bets").fetchone()[0] == "pending"
+    game.settle()
     assert store.db.execute("SELECT status FROM bets").fetchone()[0] != "pending"
     balance = store.balance("2")
     await Main.backfill_once(runtime)
+    game.settle()
     assert store.balance("2") == balance
 
 

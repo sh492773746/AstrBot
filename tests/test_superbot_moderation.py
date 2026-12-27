@@ -428,6 +428,9 @@ async def test_revoked_admin_confirmation_does_not_pause_schedule_or_write(setup
     assert not s.store.db.execute("SELECT 1 FROM mod_ops").fetchone()
     s.bot.set_chat_permissions.assert_not_awaited()
     s.members[2].status = "administrator"
+    with pytest.raises(Rejected, match="群主指定的群管"):
+        await s.runtime.ui.action(update, confirm, "reinstated-without-designation")
+    await designate_admin(s.runtime, "2")
     with pytest.raises(Rejected, match="不一致"):
         await s.runtime.ui.action(
             update,

@@ -68,6 +68,13 @@ def migrate(store):
         CREATE TABLE IF NOT EXISTS group_admin_grants(
             chat TEXT NOT NULL,uid TEXT NOT NULL,owner TEXT NOT NULL,
             created REAL NOT NULL,PRIMARY KEY(chat,uid));
+        CREATE INDEX IF NOT EXISTS group_admin_grants_uid ON group_admin_grants(uid,chat);
+        CREATE TABLE IF NOT EXISTS group_admin_pending(
+            chat TEXT NOT NULL,uid TEXT NOT NULL,reason TEXT NOT NULL,
+            PRIMARY KEY(chat,uid));
+        CREATE TABLE IF NOT EXISTS group_admin_member_events(
+            chat TEXT NOT NULL,uid TEXT NOT NULL,at REAL NOT NULL,update_id INTEGER NOT NULL,
+            PRIMARY KEY(chat,uid));
         CREATE VIEW IF NOT EXISTS platform_mod_groups AS
             SELECT m.* FROM mod_groups m WHERE NOT EXISTS(
                 SELECT 1 FROM tenant_groups g WHERE g.chat=m.chat AND g.tenant<>'platform');
@@ -102,6 +109,20 @@ def migrate(store):
         db.execute(
             "CREATE INDEX IF NOT EXISTS ads_tenant_status ON ads(tenant,status,at)"
         )
+        if db.execute(
+            "INSERT OR IGNORE INTO meta(key,value) VALUES('group_admin_epochs_v1','1')"
+        ).rowcount:
+            db.execute(
+                "INSERT OR IGNORE INTO group_admin_pending SELECT chat,uid,'legacy' "
+                "FROM group_admin_grants"
+            )
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mod_groups'"
+            ).fetchone():
+                db.execute(
+                    "UPDATE mod_groups SET version=version+1 WHERE chat IN "
+                    "(SELECT chat FROM group_admin_pending)"
+                )
         if not db.execute(
             "SELECT 1 FROM meta WHERE key='tenant_legacy_groups'"
         ).fetchone():
@@ -181,6 +202,101 @@ class Tenants:
         self.runtime, self.store = runtime, runtime.store
         self.locks = {}
 
+    def designation_continuity(self, subscribed):
+        """Suspend unverified authorizations after a known polling gap.
+
+        Args:
+            subscribed: Whether the target polling adapter includes member updates.
+        """
+        now = self.store.clock()
+        with self.store.tx() as db:
+            row = db.execute(
+                "SELECT value FROM meta WHERE key='group_admin_heartbeat'"
+            ).fetchone()
+            gap = not subscribed or (
+                row and (float(row[0]) <= 0 or now - float(row[0]) >= 23 * 3600)
+            )
+            if gap:
+                db.execute(
+                    "UPDATE mod_groups SET version=version+1 WHERE chat IN "
+                    "(SELECT g.chat FROM group_admin_grants g LEFT JOIN group_admin_pending p "
+                    "ON (p.chat,p.uid)=(g.chat,g.uid) WHERE p.uid IS NULL)"
+                )
+                if db.execute(
+                    "INSERT OR IGNORE INTO group_admin_pending SELECT chat,uid,'polling_gap' "
+                    "FROM group_admin_grants"
+                ).rowcount:
+                    self.store.audit(
+                        db, self.store.owner, "group_admin_continuity_lost", {}
+                    )
+            db.execute(
+                "INSERT INTO meta(key,value) VALUES('group_admin_heartbeat',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(now if subscribed else 0),),
+            )
+
+    def invalidate_designations(
+        self,
+        chat,
+        reason,
+        *,
+        target=None,
+        owner=None,
+        except_owner=None,
+        until=None,
+        event=None,
+    ):
+        """Revoke confirmed grants and invalidate outstanding management actions.
+
+        Args:
+            chat: Exact group.
+            reason: Machine-readable cause.
+            target: Restrict revocation to a designated member.
+            owner: Restrict revocation to authorizations from this former owner.
+            except_owner: Keep authorizations from the reported current owner.
+            until: Do not revoke grants created after the event.
+            event: Optional ordered membership event tuple (uid, time, update ID).
+        """
+        chat = str(chat)
+        where, values = ["chat=?"], [chat]
+        for column, value in (("uid", target), ("owner", owner), ("created", until)):
+            if value is not None:
+                where.append("created<=?" if column == "created" else f"{column}=?")
+                values.append(value)
+        if except_owner is not None:
+            where.append("owner<>?")
+            values.append(except_owner)
+        with self.store.tx() as db:
+            if (
+                event
+                and not db.execute(
+                    "INSERT INTO group_admin_member_events VALUES(?,?,?,?) "
+                    "ON CONFLICT(chat,uid) DO UPDATE SET at=excluded.at,update_id=excluded.update_id "
+                    "WHERE (excluded.at,excluded.update_id)>(at,update_id)",
+                    (chat, *event),
+                ).rowcount
+            ):
+                return
+            revoked = db.execute(
+                "DELETE FROM group_admin_grants WHERE "
+                + " AND ".join(where)
+                + " RETURNING uid",
+                values,
+            ).fetchall()
+            if not revoked and owner is None and except_owner is None and not event:
+                return
+            db.executemany(
+                "DELETE FROM group_admin_pending WHERE chat=? AND uid=?",
+                [(chat, row["uid"]) for row in revoked],
+            )
+            db.execute("UPDATE mod_groups SET version=version+1 WHERE chat=?", (chat,))
+            self.store.audit(
+                db,
+                self.store.owner,
+                "group_admin_invalidated",
+                {"chat": chat, "reason": reason, "revoked": len(revoked)},
+            )
+
     async def verify_designation(self, uid, chat, status):
         """Require the current owner or an owner-designated live administrator.
 
@@ -195,11 +311,18 @@ class Tenants:
         if status == "creator":
             return
         grant = self.store.db.execute(
-            "SELECT owner FROM group_admin_grants WHERE chat=? AND uid=?",
+            "SELECT g.owner,g.created,p.reason FROM group_admin_grants g "
+            "LEFT JOIN group_admin_pending p ON (p.chat,p.uid)=(g.chat,g.uid) "
+            "WHERE g.chat=? AND g.uid=?",
             (str(chat), str(uid)),
         ).fetchone()
+        if grant and status in {"member", "restricted", "left", "kicked"}:
+            self.invalidate_designations(
+                chat, "member_no_longer_admin", target=str(uid), until=grant["created"]
+            )
         if status != "administrator" or not grant:
             raise Rejected("仅群主或群主指定的群管可管理本群，请联系群主授权。")
+        checked_at = self.store.clock()
         try:
             owner = await self.runtime.bot.get_chat_member(chat, int(grant["owner"]))
         except Exception as exc:
@@ -207,7 +330,28 @@ class Tenants:
 
             raise VerificationUnavailable("暂时无法核实授权群主，请稍后重试。") from exc
         if owner.status != "creator":
+            if owner.status in {
+                "administrator",
+                "member",
+                "restricted",
+                "left",
+                "kicked",
+            }:
+                self.invalidate_designations(
+                    chat, "owner_changed", owner=grant["owner"], until=checked_at
+                )
             raise Rejected("群主已变更，原群管授权失效，请新群主重新授权。")
+        stream = getattr(self.runtime, "authority_events_ready", None)
+        if grant["reason"] or stream is False:
+            raise Rejected("原授权待确认，请当前群主重新指定群管。")
+        if (
+            stream is True
+            and not self.store.db.execute(
+                "SELECT 1 FROM meta WHERE key='group_admin_heartbeat' AND CAST(value AS REAL)>?",
+                (self.store.clock() - 23 * 3600,),
+            ).fetchone()
+        ):
+            raise Rejected("群权限更新连续性待确认，请当前群主重新指定群管。")
 
     async def designate(self, uid, chat, target, enabled, expected):
         """Apply one owner-confirmed designation without granting global roles.
@@ -237,6 +381,8 @@ class Tenants:
             ):
                 raise Rejected("请选择其他Telegram真人管理员。")
             if enabled:
+                if getattr(self.runtime, "authority_events_ready", None) is False:
+                    raise Rejected("暂未收到群成员权限更新，不能启用指定群管。")
                 member = await self.runtime.bot.get_chat_member(chat, int(target))
                 if member.status != "administrator" or getattr(
                     getattr(member, "user", None), "is_bot", False
@@ -257,6 +403,10 @@ class Tenants:
                         "DELETE FROM group_admin_grants WHERE chat=? AND uid=?",
                         (str(chat), str(target)),
                     )
+                db.execute(
+                    "DELETE FROM group_admin_pending WHERE chat=? AND uid=?",
+                    (str(chat), str(target)),
+                )
                 db.execute(
                     "UPDATE mod_groups SET version=version+1 WHERE chat=?", (str(chat),)
                 )
@@ -744,7 +894,14 @@ class Tenants:
     def resource_grant(self, actor, chat, resource, budget, expected):
         """Authorize a bounded total call/task budget without changing global providers."""
         self.store.require(actor, owner=True)
-        if self.read(actor, chat)["owner"] != str(actor):
+        if (
+            resource == "chat"
+            and not self.store.db.execute(
+                "SELECT 1 FROM mod_groups WHERE chat=?", (str(chat),)
+            ).fetchone()
+        ):
+            raise Rejected("该群尚未接入本BOT。")
+        if resource == "avatar" and self.read(actor, chat)["owner"] != str(actor):
             raise Rejected("仅本群经营群主且具备总控权限可调整服务限额")
         if (
             resource not in {"avatar", "chat"}
@@ -776,10 +933,11 @@ class Tenants:
         """Require live membership before binding private service to one group budget."""
         if resource not in {"avatar", "chat"}:
             raise Rejected("服务不存在")
-        owner = binding(self.store, chat)
-        if not owner or owner["tenant"] == PLATFORM:
-            raise Rejected("请选择独立经营群")
-        await self.verify(owner["owner"], chat)
+        if resource == "avatar":
+            owner = binding(self.store, chat)
+            if not owner or owner["tenant"] == PLATFORM:
+                raise Rejected("请选择独立经营群")
+            await self.verify(owner["owner"], chat)
         member = await self.runtime.bot.get_chat_member(chat, int(uid))
         if member.status not in {"creator", "administrator", "member"} and not (
             member.status == "restricted" and getattr(member, "is_member", False)
@@ -794,7 +952,7 @@ class Tenants:
 
     def consume_resource(self, uid, chat, resource, op, db):
         """Reserve one call atomically; uncertain calls remain charged to the call cap."""
-        if platform_group(self.store, chat, db):
+        if resource == "avatar" and platform_group(self.store, chat, db):
             return
         existing = db.execute(
             "SELECT * FROM tenant_resource_uses WHERE op=?", (op,)
@@ -822,8 +980,34 @@ class Tenants:
             (op, str(chat), resource, self.store.clock()),
         )
 
+    async def reserve_chat(self, uid, chat, op):
+        """Charge a selected group's quota once before handing off to the model.
+
+        Args:
+            uid: Authenticated private chat user.
+            chat: The explicitly selected budget group.
+            op: Stable identity of the original Telegram message.
+
+        Raises:
+            Rejected: Membership, selection, or quota is no longer valid.
+        """
+        try:
+            member = await asyncio.wait_for(
+                self.runtime.bot.get_chat_member(chat, int(uid)), timeout=5
+            )
+        except Exception as exc:
+            raise Rejected("暂时无法核实本群成员身份。") from exc
+        if member.status not in {"creator", "administrator", "member"} and not (
+            member.status == "restricted" and getattr(member, "is_member", False)
+        ):
+            raise Rejected("仅本群当前成员可使用客服额度。")
+        with self.store.tx() as db:
+            if self.resource_context(uid, "chat") != str(chat):
+                raise Rejected("已切换客服群，请重新发送。")
+            self.consume_resource(uid, chat, "chat", op, db)
+
     def resource_allowed(self, uid, chat=None, resource="avatar", op=None):
-        """Use shared services by default while respecting explicit suspensions.
+        """Keep avatar compatibility; AI support requires an explicit available budget.
 
         Args:
             uid: Authenticated user ID.
@@ -834,6 +1018,19 @@ class Tenants:
         """
         if resource not in {"chat", "avatar"}:
             return False
+        if resource == "chat":
+            chat = chat if chat is not None else self.resource_context(uid, resource)
+            if chat is None or not local_config(self.store, chat, "chat_enabled", True):
+                return False
+            return bool(
+                self.store.db.execute(
+                    "SELECT 1 FROM tenant_resource_grants r JOIN mod_groups m ON m.chat=r.chat "
+                    "LEFT JOIN tenant_groups g ON g.chat=r.chat LEFT JOIN tenants t ON t.id=g.tenant "
+                    "WHERE r.chat=? AND r.resource='chat' AND r.enabled=1 AND r.used<r.budget "
+                    "AND m.enabled=1 AND (g.chat IS NULL OR (g.status='active' AND t.status='active'))",
+                    (str(chat),),
+                ).fetchone()
+            )
         if chat is None:
             chat = self.resource_context(uid, resource)
             if chat is None:

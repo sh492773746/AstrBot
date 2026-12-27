@@ -79,6 +79,18 @@ def require(store, uid, chat, scope=None, db=None):
         or proof.versions != versions(store, chat, db)
     ):
         raise Rejected("请重新打开本群管理，核实群主或指定群管身份。")
+    if scope == "ads" and proof.versions[2] not in {None, "platform"}:
+        owner = (
+            (db or store.db)
+            .execute(
+                "SELECT t.owner FROM tenant_groups g JOIN tenants t ON t.id=g.tenant "
+                "WHERE g.chat=?",
+                (proof.chat,),
+            )
+            .fetchone()
+        )
+        if proof.status != "creator" or not owner or owner["owner"] != proof.uid:
+            raise Rejected("独立收款、广告位和订单仅由当前经营群主处理。")
     return proof
 
 
@@ -144,6 +156,7 @@ class GroupAuthority:
             Verified, task-bound proof.
         """
         before = versions(self.store, chat)
+        checked_at = self.store.clock()
         try:
             info = await self.runtime.bot.get_chat(chat)
             actor = await self.runtime.bot.get_chat_member(chat, int(uid))
@@ -158,11 +171,22 @@ class GroupAuthority:
                 registered = await self.runtime.bot.get_chat_member(
                     chat, int(binding["owner"])
                 )
+                if versions(self.store, chat) != before:
+                    raise Rejected("核验期间群配置或授权已变化，请重新操作。")
                 if registered.status != "creator":
+                    if registered.status not in {
+                        "administrator",
+                        "member",
+                        "restricted",
+                        "left",
+                        "kicked",
+                    }:
+                        raise VerificationUnavailable("暂时无法核实经营群主身份。")
+                    self.runtime.tenants.invalidate_designations(
+                        chat, "owner_changed", owner=binding["owner"], until=checked_at
+                    )
                     self.store.suspend_group(chat, "ownership_or_bot_rights")
                     raise Rejected("群主已变化，原经营归属需核查；旧配置和订单未转移。")
-            if actor.status not in {"creator", "administrator"}:
-                raise Rejected("无权限：仅当前Telegram群主或群主指定的群管可管理本群。")
             await self.runtime.tenants.verify_designation(uid, chat, actor.status)
             if bot.status not in {"creator", "administrator"}:
                 raise Rejected("机器人不在群内或尚未设为管理员。")

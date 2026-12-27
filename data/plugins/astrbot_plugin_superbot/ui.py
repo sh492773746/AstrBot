@@ -1090,6 +1090,7 @@ class UI:
             if self.store.is_superadmin(uid):
                 choices += [
                     ("🏪 接入与收款规则", {"action": "tenant_platform"}),
+                    ("🔐 AI客服预算", {"action": "tenant_chat_budget_select"}),
                     ("🔐 授权管理", {"action": "bot_access"}),
                     ("语义复核", {"action": "semantic_global"}),
                 ]
@@ -1836,6 +1837,7 @@ class UI:
     async def input(self, update, dialog):
         if dialog.get("form") in {
             "activity_input",
+            "activity_winner",
             "activity_review",
             "activity_fulfil",
             "activity_cancel",
